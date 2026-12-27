@@ -535,6 +535,54 @@ impl Slot {
     }
 }
 
+/// Recurrent checkpoint stride during prefill. Gemini v0.12 review: the old
+/// 2048-token milestone left divergent prompts with no usable checkpoint
+/// between turn boundaries (50% prefix reuse collapsed to the 4 BOS tokens).
+/// 512 keeps worst-case re-prefill after divergence under one stride while
+/// the 16-entry stratified cap in `save_checkpoint_at` bounds RAM.
+pub const CHECKPOINT_STRIDE_TOKENS: usize = 512;
+
+pub fn crosses_checkpoint_stride(prev_pos: usize, next_pos: usize) -> bool {
+    prev_pos / CHECKPOINT_STRIDE_TOKENS < next_pos / CHECKPOINT_STRIDE_TOKENS
+}
+
+/// FNV-1a hash of the first `n` prompt tokens; sticky-routing affinity key.
+pub fn prefix_hash(tokens: &[u32], n: usize) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &t in tokens.iter().take(n) {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Non-mutating reuse estimate used for sticky routing: best reuse an idle
+/// slot (own LCP or cross-slot fork) can offer now vs. the best prefix a
+/// busy slot holds. Busy slots are swapped out of the pool during
+/// generation; the server leaves a lightweight placeholder carrying the
+/// busy slot's tokens + checkpoint positions so this stays accurate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReusePeek {
+    pub idle_reuse: usize,
+    pub busy_lcp: usize,
+    pub busy_slot: Option<usize>,
+}
+
+/// How long waiting for a busy high-LCP slot is worth it, in ms. Waiting
+/// pays only if the extra reused tokens save more prefill time than the
+/// wait; budget half the saved recompute time, capped at 30 s, and require
+/// at least one checkpoint stride of gain so trivial overlaps never wait.
+pub fn sticky_wait_budget_ms(busy_lcp: usize, idle_reuse: usize, prefill_tok_per_sec: f64) -> u64 {
+    let gain = busy_lcp.saturating_sub(idle_reuse);
+    if gain < CHECKPOINT_STRIDE_TOKENS || prefill_tok_per_sec <= 0.0 {
+        return 0;
+    }
+    let saved_ms = gain as f64 / prefill_tok_per_sec * 1000.0;
+    (saved_ms * 0.5).min(30_000.0) as u64
+}
+
 /// Cross-slot prefix fork performed by the most recent `acquire_slot_with_role`:
 /// `target` inherited the first `reuse` tokens of KV state from idle `donor`
 /// (donor cache left intact). The GPU layer must mirror this by sharing the
@@ -614,6 +662,58 @@ impl KvPool {
     /// whenever `-np >= 2` so `slot 0`'s hot main agent trajectory cache is never disturbed.
     pub fn take_last_fork(&mut self) -> Option<ForkInfo> {
         self.last_fork.take()
+    }
+
+    /// Estimate idle vs busy prefix reuse without acquiring (sticky routing).
+    pub fn peek_reuse(&self, prompt: &[u32], role: SlotRole) -> ReusePeek {
+        let multi = self.slots.len() >= 2;
+        let has_idle_aux = multi && self.slots.iter().any(|s| s.id >= 1 && !s.busy);
+        let mut peek = ReusePeek::default();
+        for s in &self.slots {
+            if role == SlotRole::Aux && has_idle_aux && s.id == 0 && !s.busy {
+                continue;
+            }
+            let max_cmp = s.tokens.len().min(prompt.len());
+            let mut lcp = 0usize;
+            while lcp < max_cmp && s.tokens[lcp] == prompt[lcp] {
+                lcp += 1;
+            }
+            let mut usable = lcp.min(prompt.len().saturating_sub(1));
+            for l in &s.layers {
+                if l.ring_cap > 0 && s.n_past > l.ring_cap {
+                    let max_rewind = l.ring_cap.saturating_sub(l.sliding_window);
+                    if s.n_past.saturating_sub(usable) > max_rewind {
+                        usable = 0;
+                        break;
+                    }
+                }
+            }
+            if s.has_recurrent && usable != s.n_past {
+                usable = s
+                    .checkpoints
+                    .iter()
+                    .map(|c| c.pos)
+                    .filter(|&pos| pos > 0 && pos <= usable)
+                    .max()
+                    .unwrap_or(0);
+            }
+            if s.busy {
+                if usable > peek.busy_lcp {
+                    peek.busy_lcp = usable;
+                    peek.busy_slot = Some(s.id);
+                }
+            } else {
+                // Own-slot reuse, or page-aligned fork donation to a peer.
+                let fork_r = usable - usable % FORK_PAGE_TOKENS;
+                let cand = if multi && fork_r >= FORK_MIN_TOKENS {
+                    usable.max(fork_r)
+                } else {
+                    usable
+                };
+                peek.idle_reuse = peek.idle_reuse.max(cand);
+            }
+        }
+        peek
     }
 
     pub fn acquire_slot(&mut self, prompt: &[u32]) -> Option<(usize, usize, f32)> {
@@ -929,6 +1029,39 @@ impl KvPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_stride_and_sticky_budget() {
+        assert_eq!(CHECKPOINT_STRIDE_TOKENS, 512);
+        assert!(!crosses_checkpoint_stride(0, 256));
+        assert!(crosses_checkpoint_stride(256, 512));
+        assert!(crosses_checkpoint_stride(511, 512));
+        assert!(!crosses_checkpoint_stride(512, 768));
+        assert!(crosses_checkpoint_stride(768, 1024));
+        // Gain below one stride never waits.
+        assert_eq!(sticky_wait_budget_ms(600, 200, 207.0), 0);
+        // 3315-token gain at 207 tok/s saves ~16 s; budget half, capped 30 s.
+        let b = sticky_wait_budget_ms(3319, 4, 207.0);
+        assert!((7_000..=8_100).contains(&b), "budget={b}");
+        assert_eq!(sticky_wait_budget_ms(200_000, 0, 207.0), 30_000);
+        assert_eq!(prefix_hash(&[1, 2, 3], 2), prefix_hash(&[1, 2, 9], 2));
+        assert_ne!(prefix_hash(&[1, 2, 3], 3), prefix_hash(&[1, 2, 9], 3));
+    }
+
+    #[test]
+    fn peek_reuse_reports_busy_prefix() {
+        let mut pool = KvPool::new(2, 8192, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        pool.slots[0].tokens = (0..4000).collect();
+        pool.slots[0].n_past = 4000;
+        pool.slots[0].busy = true;
+        let mut prompt: Vec<u32> = (0..3319).collect();
+        prompt.extend(9000..9700);
+        let peek = pool.peek_reuse(&prompt, SlotRole::Auto);
+        assert_eq!(peek.busy_lcp, 3319);
+        assert_eq!(peek.busy_slot, Some(0));
+        assert_eq!(peek.idle_reuse, 0);
+        assert!(sticky_wait_budget_ms(peek.busy_lcp, peek.idle_reuse, 207.0) > 0);
+    }
 
     #[test]
     fn unified_token_cap_eviction_and_checkpoint_prune() {

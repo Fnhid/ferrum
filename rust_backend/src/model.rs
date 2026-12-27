@@ -1337,8 +1337,16 @@ impl Model {
     pub fn ram_snapshot_slot(&self, slot: &Slot) {
         // Recurrent (DeltaNet/conv) state is not captured yet; restoring KV
         // alone would resume with stale recurrent state.
+        // Muse-Glimmer is global+SWA attention only (has_recurrent() is
+        // Qwen4Exp-only and non-Qwen4 layer specs carry zero-length
+        // ssm/conv/ple state), so KV-only snapshots are exact for it. The
+        // layer-state check below keeps that true even if a future arch is
+        // misclassified: any live recurrent state disables RAM capture.
         if self.opts.kv_ram_cache_mb == 0
             || self.cfg.arch.has_recurrent()
+            || slot.layers.iter().any(|l| {
+                !l.ssm_state.is_empty() || !l.conv_state.is_empty() || !l.ple_conv_state.is_empty()
+            })
             || slot.n_past < crate::ram_cache::RAM_CACHE_MIN_PREFIX
         {
             return;
@@ -1402,7 +1410,9 @@ impl Model {
             let mut guard = self.ram_cache_init();
             guard.as_mut()?.lookup(prompt)?
         };
-        if lcp <= reuse_n {
+        if lcp <= reuse_n || !entry.recurrent.is_empty() {
+            // Recurrent state is never captured; an entry claiming to hold
+            // some cannot be restored exactly, so refuse it.
             return None;
         }
         let ok = if let (Some(dual), Some((dev0, dev1))) =
@@ -1584,7 +1594,7 @@ impl Model {
                 let chunk = (tokens.len() - offset).min(max_chunk).min(remain_ctx);
                 let is_last = offset + chunk == tokens.len() || slot.n_past + chunk >= slot.n_ctx;
                 let next_is_single_tail = !is_last && (offset + chunk + 1 == tokens.len() || slot.n_past + chunk + 1 >= slot.n_ctx);
-                let crosses_milestone = !is_last && slot.has_recurrent && ((slot.n_past / 2048) < ((slot.n_past + chunk) / 2048));
+                let crosses_milestone = !is_last && slot.has_recurrent && crate::kv_cache::crosses_checkpoint_stride(slot.n_past, slot.n_past + chunk);
                 let pos0 = slot.n_past;
 
                 let t0 = std::time::Instant::now();

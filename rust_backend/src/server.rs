@@ -876,12 +876,33 @@ fn generate_for_prompt(
     let prompt_n = prompt_ids.len().max(1);
     let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
 
-    let (slot_id, reuse_n, sim, fork) = {
+    let sticky_wait_start = Instant::now();
+    let (slot_id, reuse_n, sim, fork) = loop {
         let mut pool = state.kv_pool.lock().unwrap();
         state.model.sync_kv_pool_before_acquire(&mut pool);
-        let acq = pool
-            .acquire_slot_with_role(&prompt_ids, slot_role)
-            .ok_or_else(|| "all inference slots busy".to_string())?;
+        // Prefix-hash sticky routing (Gemini v0.12 review): if a busy slot
+        // holds a much longer shared prefix than any idle slot / RAM entry,
+        // waiting for it can beat re-prefilling on a cold slot. Budget is
+        // half the saved recompute time (see sticky_wait_budget_ms).
+        {
+            let peek = pool.peek_reuse(&prompt_ids, slot_role);
+            let idle_best = peek.idle_reuse.max(state.model.ram_peek_lcp(&prompt_ids));
+            let tps = std::env::var("FERRUM_PREFILL_TPS_EST")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|&t| t > 0.0)
+                .unwrap_or(207.0);
+            let budget = crate::kv_cache::sticky_wait_budget_ms(peek.busy_lcp, idle_best, tps);
+            if budget > 0 && sticky_wait_start.elapsed().as_millis() < budget as u128 {
+                drop(pool);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+        }
+        let acq = match pool.acquire_slot_with_role(&prompt_ids, slot_role) {
+            Some(a) => a,
+            None => return Err("all inference slots busy".to_string()),
+        };
         let fork = pool.take_last_fork();
         let mut reuse_n = acq.1;
         let mut sim = acq.2;
@@ -930,7 +951,7 @@ fn generate_for_prompt(
         } else {
             state.model.notify_slot_acquired(acq.0, acq.1);
         }
-        (acq.0, reuse_n, sim, fork)
+        break (acq.0, reuse_n, sim, fork);
     };
     let f_keep = (reuse_n as f64) / (prompt_n.max(1) as f64);
     eprintln!("selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}", sim, f_keep);
@@ -943,7 +964,23 @@ fn generate_for_prompt(
     let mut slot = {
         let mut pool = state.kv_pool.lock().unwrap();
         let slot_n_ctx = pool.slots[slot_id].n_ctx;
-        let placeholder = crate::kv_cache::Slot::new(slot_id, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
+        let mut placeholder = crate::kv_cache::Slot::new(slot_id, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
+        // Retain the busy slot's prefix (tokens + checkpoint positions only,
+        // no recurrent payloads) so sticky routing can price waiting for it.
+        placeholder.tokens = pool.slots[slot_id].tokens.clone();
+        placeholder.n_past = pool.slots[slot_id].n_past;
+        placeholder.has_recurrent = pool.slots[slot_id].has_recurrent;
+        placeholder.checkpoints = pool.slots[slot_id]
+            .checkpoints
+            .iter()
+            .map(|c| crate::kv_cache::SlotCheckpoint {
+                pos: c.pos,
+                tokens: Vec::new(),
+                ple_token_hist: Vec::new(),
+                last_h_nextn: Vec::new(),
+                layers: Vec::new(),
+            })
+            .collect();
         let mut taken = std::mem::replace(&mut pool.slots[slot_id], placeholder);
         if taken.n_past > reuse_n {
             taken.n_past = reuse_n;

@@ -237,16 +237,25 @@ impl Fnv {
     }
 }
 
-/// Effective cap: never claim more than half of currently-available RAM, so a
-/// misconfigured `--kv-ram-cache-mb` cannot OOM the host. `mem_available` is
-/// injectable for tests; production reads /proc/meminfo.
+/// Hard cap regardless of `--kv-ram-cache-mb`: MemAvailable on the lab host
+/// is shared with the ~16.3 GB GGUF mmap page cache, so an oversized RAM
+/// KV cache would thrash the model file cache instead of helping.
+pub const RAM_CACHE_HARD_CAP_BYTES: usize = 16 * 1024 * 1024 * 1024;
+/// MemAvailable floor kept free after every insert (mmap cache headroom).
+pub const RAM_CACHE_WATERMARK_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+
+/// Effective cap: min(requested, 16 GiB hard cap, MemAvailable - 12 GiB
+/// watermark). `mem_available` is injectable for tests; production reads
+/// /proc/meminfo. Unknown MemAvailable still respects the hard cap.
 pub fn effective_cap_bytes(cap_mb: usize, mem_available: Option<u64>) -> usize {
     if cap_mb == 0 {
         return 0;
     }
-    let cap = cap_mb.saturating_mul(1024 * 1024);
+    let cap = cap_mb
+        .saturating_mul(1024 * 1024)
+        .min(RAM_CACHE_HARD_CAP_BYTES);
     match mem_available {
-        Some(avail) => cap.min((avail / 2) as usize),
+        Some(avail) => cap.min(avail.saturating_sub(RAM_CACHE_WATERMARK_BYTES) as usize),
         None => cap,
     }
 }
@@ -324,8 +333,9 @@ impl RamKvCache {
             return false;
         }
         if let Some(avail) = mem_available {
-            // Keep at least half of available RAM free after this insert.
-            if (bytes as u64).saturating_mul(2) > avail {
+            // Keep the 12 GiB watermark free after this insert so the GGUF
+            // mmap page cache is not thrashed (Gemini v0.12 review).
+            if avail < RAM_CACHE_WATERMARK_BYTES + bytes as u64 {
                 return false;
             }
         }
@@ -480,12 +490,18 @@ mod tests {
     #[test]
     fn oom_guard_and_cap() {
         assert_eq!(effective_cap_bytes(0, Some(1 << 30)), 0);
-        assert_eq!(effective_cap_bytes(8192, Some(4 << 30)), 2 << 30);
+        // Avail below the 12 GiB watermark -> cache stays off.
+        assert_eq!(effective_cap_bytes(8192, Some(4 << 30)), 0);
         assert_eq!(effective_cap_bytes(512, Some(64 << 30)), 512 << 20);
+        // Hard cap 16 GiB even when more is requested and available.
+        assert_eq!(effective_cap_bytes(65536, Some(64 << 30)), 16 << 30);
+        // Watermark: 20 GiB avail -> at most 8 GiB cache.
+        assert_eq!(effective_cap_bytes(65536, Some(20 << 30)), 8 << 30);
+        assert_eq!(effective_cap_bytes(65536, None), 16 << 30);
         let mut cache = RamKvCache::new(1_000_000, 1);
-        // Entry ~10 KB but only 15 KB available -> guard rejects.
-        assert!(!cache.insert_with_mem(entry(1, (0..600).collect(), 4000), Some(15_000)));
-        assert!(cache.insert_with_mem(entry(1, (0..600).collect(), 4000), Some(1 << 30)));
+        // Insert must leave the 12 GiB watermark free.
+        assert!(!cache.insert_with_mem(entry(1, (0..600).collect(), 4000), Some(12 << 30)));
+        assert!(cache.insert_with_mem(entry(1, (0..600).collect(), 4000), Some(13 << 30)));
         // Oversized single entry rejected even with RAM free.
         assert!(!cache.insert_with_mem(entry(1, (0..600).collect(), 600_000), None));
     }
