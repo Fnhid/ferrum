@@ -592,6 +592,11 @@ pub struct ForkInfo {
     pub donor: usize,
     pub target: usize,
     pub reuse: usize,
+    /// Donor `n_past` at fork time. The DFlash draft ring segment
+    /// `[reuse-W, reuse)` is only still resident in the donor ring when
+    /// `donor_n_past - reuse <= ring_cap - W`; past that it was overwritten
+    /// by wrap-around and the target ring must be zeroed instead of copied.
+    pub donor_n_past: usize,
 }
 
 /// GPU paged-KV page size in tokens; fork reuse is page-aligned so a shared
@@ -940,7 +945,7 @@ impl KvPool {
                 target.n_past = r;
                 target.n_decoded = 0;
                 target.pending_mtp_refresh.clear();
-                self.last_fork = Some(ForkInfo { donor: donor_id, target: target_id, reuse: r });
+                self.last_fork = Some(ForkInfo { donor: donor_id, target: target_id, reuse: r, donor_n_past: donor.n_past });
                 let sim = if prompt.is_empty() {
                     0.0
                 } else {
@@ -1225,7 +1230,7 @@ mod tests {
         let (sid, reuse, _sim) = pool.acquire_slot(&prompt).unwrap();
         assert_eq!(sid, 1);
         assert_eq!(reuse, 2816);
-        assert_eq!(pool.take_last_fork(), Some(ForkInfo { donor: 0, target: 1, reuse: 2816 }));
+        assert_eq!(pool.take_last_fork(), Some(ForkInfo { donor: 0, target: 1, reuse: 2816, donor_n_past: 4000 }));
         assert_eq!(pool.slots[0].n_past, donor_toks.len(), "donor trajectory preserved");
         assert_eq!(pool.slots[0].tokens, donor_toks);
         assert_eq!(pool.slots[1].n_past, 2816);
