@@ -132,26 +132,38 @@ impl ServerState {
 }
 
 pub fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), String> {
-    let addr = format!("{}:{}", host, port);
-    let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {} failed: {}", addr, e))?;
-    let actual = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
-    eprintln!(
-        "ferrum server listening on http://{} (model={}, backend={})",
-        actual,
-        state.model.model_alias,
-        state.model.engine.summary()
-    );
-    for stream in listener.incoming() {
-        match stream {
-            Ok(sock) => {
-                let st = Arc::clone(&state);
-                std::thread::spawn(move || {
-                    let _ = handle_conn(sock, st);
-                });
-            }
-            Err(e) => eprintln!("ferrum: accept error: {}", e),
-        }
+    // Accept comma-separated hosts (llama.cpp --host compatibility), e.g. "100.x.x.x,127.0.0.1".
+    let hosts: Vec<&str> = host.split(',').map(|h| h.trim()).filter(|h| !h.is_empty()).collect();
+    let mut listeners = Vec::new();
+    for h in &hosts {
+        let addr = format!("{}:{}", h, port);
+        let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {} failed: {}", addr, e))?;
+        eprintln!(
+            "ferrum server listening on http://{} (model={}, backend={})",
+            listener.local_addr().map(|a| a.to_string()).unwrap_or(addr),
+            state.model.model_alias,
+            state.model.engine.summary()
+        );
+        listeners.push(listener);
     }
+    let mut handles = Vec::new();
+    for listener in listeners {
+        let st = Arc::clone(&state);
+        handles.push(std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(sock) => {
+                        let st = Arc::clone(&st);
+                        std::thread::spawn(move || {
+                            let _ = handle_conn(sock, st);
+                        });
+                    }
+                    Err(e) => eprintln!("ferrum: accept error: {}", e),
+                }
+            }
+        }));
+    }
+    for h in handles { let _ = h.join(); }
     Ok(())
 }
 
@@ -405,7 +417,8 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
 
         if let Some(expected_key) = &state.api_key {
             let got = auth_hdr.strip_prefix("Bearer ").unwrap_or(&auth_hdr);
-            if got != expected_key {
+            // api-key-file may hold one key per line (llama.cpp compatibility).
+            if !expected_key.lines().map(|k| k.trim()).any(|k| !k.is_empty() && k == got) {
                 write_http_conn(&mut writer, 401, "Unauthorized", "application/json", br#"{"error":{"message":"invalid api key"}}"#, false);
                 return Ok(());
             }
