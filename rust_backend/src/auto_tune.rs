@@ -87,20 +87,10 @@ impl HardwareProfile {
 }
 
 fn detect_ram() -> (u64, u64) {
-    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
-        let (mut tot, mut avail) = (0u64, 0u64);
-        for ln in txt.lines() {
-            if let Some(r) = ln.strip_prefix("MemTotal:") {
-                tot = r.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1024;
-            } else if let Some(r) = ln.strip_prefix("MemAvailable:") {
-                avail = r.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1024;
-            }
-        }
-        if tot > 0 {
-            return (tot, avail);
-        }
-    }
-    (0, 0) // Windows: unknown here; RAM-cache recommendation stays 0 (safe).
+    // Shared zero-crate detection: /proc/meminfo on unix,
+    // GlobalMemoryStatusEx on Windows (previously 0/0 there, which
+    // zeroed the RAM-cache recommendation and the dry-run report).
+    crate::os::system_ram_bytes()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,6 +533,13 @@ mod tests {
         assert_eq!(p.prefill, PrefillPath::Fp8Wmma, "Ada has FP8");
         assert_eq!(p.kv_ram_cache_mb, 0);
         assert_ne!(cands[p.candidate].label, "model-Q8_0.gguf");
+    }
+
+    #[test]
+    fn detect_ram_reports_host_ram() {
+        let (tot, avail) = detect_ram();
+        assert!(tot > 0, "--auto RAM total must be detected (was 0/0 on Windows)");
+        assert!(avail <= tot, "avail {avail} > total {tot}");
     }
 
     #[test]

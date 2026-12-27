@@ -542,6 +542,24 @@ fn jsv(s: &str) -> json::Val {
     json::Val::Str(s.to_string())
 }
 
+/// Record a successful release check in the persisted state.
+///
+/// A success must clear `last_error`: it is only ever set by a failed
+/// check/update, and after a daemon handoff the successor inherits the
+/// predecessor's state file, so an error from before a successful
+/// update otherwise stays "stale" forever (only a later update cycle
+/// cleared it). Likewise, when the latest tag is already installed
+/// (`wanted == false`), a leftover `pending_tag` for that same tag is
+/// stale and dropped; a pending tag for a different release is kept.
+fn note_successful_release_check(st: &mut State, tag: &str, wanted: bool, now: &str) {
+    sset(st, "last_check", jsv(now));
+    sset(st, "latest_tag", jsv(tag));
+    sset(st, "last_error", json::Val::Null);
+    if !wanted && st.get("pending_tag").and_then(|v| v.as_str()) == Some(tag) {
+        st.remove("pending_tag");
+    }
+}
+
 fn jnv(n: f64) -> json::Val {
     json::Val::Num(n)
 }
@@ -2415,9 +2433,8 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
             next_poll = Instant::now() + poll;
             match fetch_release(cfg) {
                 Ok(rel) => {
-                    sset(&mut st, "last_check", jsv(&iso_timestamp_now()));
-                    sset(&mut st, "latest_tag", jsv(&rel.tag));
                     let wanted = reinstall || daemon_needs_update(cfg, &rel, &binary);
+                    note_successful_release_check(&mut st, &rel.tag, wanted, &iso_timestamp_now());
                     let blocked = !reinstall && failed_tag.as_deref() == Some(rel.tag.as_str());
                     if wanted && !blocked {
                         if pending.as_ref().map(|p| p.tag != rel.tag).unwrap_or(true) {
@@ -2692,6 +2709,34 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_check_clears_stale_last_error_and_pending_tag() {
+        // State inherited across a handoff after v0.13.0 went live:
+        // last_error from an earlier failed check + pending_tag for the
+        // already-installed release must not survive a successful check.
+        let mut st = State::new();
+        sset(&mut st, "last_error", jsv("release JSON: unexpected EOF in JSON"));
+        sset(&mut st, "pending_tag", jsv("v0.13.0"));
+        note_successful_release_check(&mut st, "v0.13.0", false, "2026-12-27T14:45:53Z");
+        assert_eq!(st.get("last_error"), Some(&json::Val::Null));
+        assert!(!st.contains_key("pending_tag"), "stale pending_tag kept: {st:?}");
+        assert_eq!(st.get("latest_tag").and_then(|v| v.as_str()), Some("v0.13.0"));
+        assert_eq!(st.get("last_check").and_then(|v| v.as_str()), Some("2026-12-27T14:45:53Z"));
+    }
+
+    #[test]
+    fn successful_check_keeps_pending_tag_when_update_wanted() {
+        let mut st = State::new();
+        sset(&mut st, "last_error", jsv("boom"));
+        sset(&mut st, "pending_tag", jsv("v0.14.0"));
+        note_successful_release_check(&mut st, "v0.14.0", true, "2026-12-28T00:00:00Z");
+        assert_eq!(st.get("last_error"), Some(&json::Val::Null));
+        assert_eq!(st.get("pending_tag").and_then(|v| v.as_str()), Some("v0.14.0"));
+        // A pending tag for a different release is not ours to drop.
+        note_successful_release_check(&mut st, "v0.13.0", false, "2026-12-28T00:30:00Z");
+        assert_eq!(st.get("pending_tag").and_then(|v| v.as_str()), Some("v0.14.0"));
+    }
 
     type Routes = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 

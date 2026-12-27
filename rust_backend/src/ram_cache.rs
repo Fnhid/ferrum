@@ -270,14 +270,15 @@ pub fn effective_cap_bytes(cap_mb: usize, mem_available: Option<u64>) -> usize {
 }
 
 pub fn mem_available_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            return Some(kb * 1024);
-        }
+    // /proc/meminfo on unix, GlobalMemoryStatusEx ullAvailPhys on
+    // Windows (previously None there, so the watermark cap never
+    // applied and only the 16 GiB hard cap bounded the cache).
+    let (tot, avail) = crate::os::system_ram_bytes();
+    if tot > 0 {
+        Some(avail)
+    } else {
+        None
     }
-    None
 }
 
 /// Estimated restore time vs prefill recompute for `tokens`/`bytes`.

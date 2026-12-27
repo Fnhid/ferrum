@@ -15,6 +15,72 @@ pub fn cpu_threads() -> usize {
         .max(1)
 }
 
+/// Parse `MemTotal:` / `MemAvailable:` (kB) out of /proc/meminfo text.
+/// Returns `(total_bytes, avail_bytes)`; missing fields stay 0.
+#[cfg(any(unix, test))]
+fn parse_meminfo_ram(txt: &str) -> (u64, u64) {
+    let (mut tot, mut avail) = (0u64, 0u64);
+    for ln in txt.lines() {
+        if let Some(r) = ln.strip_prefix("MemTotal:") {
+            tot = r.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        } else if let Some(r) = ln.strip_prefix("MemAvailable:") {
+            avail = r.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        }
+    }
+    (tot, avail)
+}
+
+/// System RAM `(total_bytes, avail_bytes)`, zero-crate on every platform:
+/// Windows via kernel32 `GlobalMemoryStatusEx` (`ullTotalPhys` /
+/// `ullAvailPhys`, the latter includes standby lists, comparable to
+/// Linux MemAvailable), unix via /proc/meminfo. `(0, 0)` = unknown;
+/// callers must treat that as "no headroom", never as infinite RAM.
+pub fn system_ram_bytes() -> (u64, u64) {
+    #[cfg(windows)]
+    unsafe {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp: *mut MemoryStatusEx) -> i32;
+        }
+        let mut ms = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if GlobalMemoryStatusEx(&mut ms) != 0 && ms.ull_total_phys > 0 {
+            return (ms.ull_total_phys, ms.ull_avail_phys.min(ms.ull_total_phys));
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+            let ram = parse_meminfo_ram(&txt);
+            if ram.0 > 0 {
+                return ram;
+            }
+        }
+    }
+    (0, 0)
+}
+
 pub fn cache_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -1856,6 +1922,24 @@ mod tests {
         assert!(k1[3..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(k2[3..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn parse_meminfo_ram_extracts_total_and_available() {
+        let txt = "MemTotal:       32570496 kB\nMemFree:          401872 kB\nMemAvailable:   12345678 kB\nBuffers: 1 kB\n";
+        assert_eq!(parse_meminfo_ram(txt), (32570496 * 1024, 12345678 * 1024));
+        assert_eq!(parse_meminfo_ram(""), (0, 0));
+        assert_eq!(parse_meminfo_ram("MemTotal: bogus kB\n"), (0, 0));
+    }
+
+    #[test]
+    fn system_ram_bytes_reports_host_ram() {
+        // Regression: --auto on Windows used to report RAM 0/0 GiB because
+        // detection only read /proc/meminfo. On any supported host the
+        // total must be nonzero and avail must not exceed it.
+        let (tot, avail) = system_ram_bytes();
+        assert!(tot > 0, "RAM total must be detected on this host");
+        assert!(avail <= tot, "avail {avail} > total {tot}");
     }
 
     #[test]
