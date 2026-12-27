@@ -68,10 +68,11 @@ impl SlotLive {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum KvQuant {
-    F32,
-    F16,
-    Q8_0,
+    F32 = 0,
+    F16 = 1,
+    Q8_0 = 2,
 }
 
 impl KvQuant {

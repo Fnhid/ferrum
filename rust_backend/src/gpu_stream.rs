@@ -5826,6 +5826,182 @@ impl GpuStreamPlan {
         }
     }
 
+
+    fn kv_row_bytes_local(&self) -> usize {
+        if self.kv_is_q8 {
+            self.local_cfg.n_kv_heads * (self.local_cfg.head_dim / 32) * 34
+        } else {
+            self.local_cfg.kv_dim() * 2
+        }
+    }
+
+    /// Copy this rank's KV for `sid`/`n_tokens` to host RAM blobs.
+    /// Global layers: logical pages in order (page-padded). SWA layers: the
+    /// slot's whole ring segment, so restore is a verbatim copy back.
+    pub fn snapshot_slot_kv(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        rank: u8,
+        sid: usize,
+        n_tokens: usize,
+    ) -> Option<Vec<crate::ram_cache::RamLayerBlob>> {
+        let _g = self.mu.lock().unwrap();
+        dev.set_device_active();
+        let row = self.kv_row_bytes_local();
+        if row == 0 || n_tokens == 0 {
+            return None;
+        }
+        let pages: Vec<i32> = {
+            let pa = self.page_alloc.lock().unwrap();
+            pa.slot_pages.get(sid)?.clone()
+        };
+        let need_pages = (n_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        if pages.len() < need_pages {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (l, lp) in self.shared_layers.iter().enumerate() {
+            if lp.k_pool_ptr.is_null() || lp.v_pool_ptr.is_null() {
+                continue;
+            }
+            let (k, v) = if lp.ring_cap > 0 {
+                let bytes = lp.ring_cap * row;
+                let mut k = vec![0u8; bytes];
+                let mut v = vec![0u8; bytes];
+                unsafe {
+                    let base = sid * lp.ring_cap * row;
+                    if dev.raw_d2h_async(k.as_mut_ptr() as *mut _, (lp.k_pool_ptr as *const u8).add(base) as *const _, bytes) != 0
+                        || dev.raw_d2h_async(v.as_mut_ptr() as *mut _, (lp.v_pool_ptr as *const u8).add(base) as *const _, bytes) != 0
+                    {
+                        return None;
+                    }
+                }
+                (k, v)
+            } else {
+                let page_bytes = KV_PAGE_SIZE * row;
+                let mut k = vec![0u8; need_pages * page_bytes];
+                let mut v = vec![0u8; need_pages * page_bytes];
+                unsafe {
+                    for (i, &phys) in pages[..need_pages].iter().enumerate() {
+                        if phys < 0 {
+                            return None;
+                        }
+                        let src = phys as usize * page_bytes;
+                        let dst = i * page_bytes;
+                        if dev.raw_d2h_async(k.as_mut_ptr().add(dst) as *mut _, (lp.k_pool_ptr as *const u8).add(src) as *const _, page_bytes) != 0
+                            || dev.raw_d2h_async(v.as_mut_ptr().add(dst) as *mut _, (lp.v_pool_ptr as *const u8).add(src) as *const _, page_bytes) != 0
+                        {
+                            return None;
+                        }
+                    }
+                }
+                (k, v)
+            };
+            out.push(crate::ram_cache::RamLayerBlob {
+                rank,
+                layer: l as u32,
+                ring_cap: lp.ring_cap as u32,
+                k,
+                v,
+            });
+        }
+        let _ = dev.raw_stream_sync();
+        Some(out)
+    }
+
+    /// Restore RAM blobs for this rank into `sid`, allocating pages for
+    /// `lcp` tokens. Only the first `lcp` logical positions are written;
+    /// SWA ring segments are copied verbatim (valid because the stored
+    /// prefix matches and ring addressing is position-modulo).
+    pub fn restore_slot_kv(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        rank: u8,
+        sid: usize,
+        entry: &crate::ram_cache::RamEntry,
+        lcp: usize,
+    ) -> bool {
+        let _g = self.mu.lock().unwrap();
+        dev.set_device_active();
+        let row = self.kv_row_bytes_local();
+        if row == 0 || lcp == 0 || lcp > entry.tokens.len() {
+            return false;
+        }
+        // Validate all blobs for this rank before touching device memory.
+        for blob in entry.layers.iter().filter(|b| b.rank == rank) {
+            let Some(lp) = self.shared_layers.get(blob.layer as usize) else {
+                return false;
+            };
+            if lp.k_pool_ptr.is_null() || blob.ring_cap as usize != lp.ring_cap {
+                return false;
+            }
+            let expect = if lp.ring_cap > 0 {
+                lp.ring_cap * row
+            } else {
+                ((entry.tokens.len() + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE) * KV_PAGE_SIZE * row
+            };
+            if blob.k.len() != expect || blob.v.len() != expect {
+                return false;
+            }
+            // SWA ring holds the last ring_cap positions of the snapshot;
+            // rewinding more than ring_cap - window would read overwritten
+            // rows for the window preceding lcp.
+            if lp.ring_cap > 0 && entry.tokens.len() - lcp > lp.ring_cap / 2 {
+                return false;
+            }
+        }
+        unsafe {
+            if self.ensure_and_sync_slot_pt(dev, sid, lcp).is_err() {
+                return false;
+            }
+        }
+        let pages: Vec<i32> = {
+            let pa = self.page_alloc.lock().unwrap();
+            match pa.slot_pages.get(sid) {
+                Some(p) => p.clone(),
+                None => return false,
+            }
+        };
+        let need_pages = (lcp + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+        if pages.len() < need_pages {
+            return false;
+        }
+        for blob in entry.layers.iter().filter(|b| b.rank == rank) {
+            let lp = &self.shared_layers[blob.layer as usize];
+            unsafe {
+                if lp.ring_cap > 0 {
+                    let bytes = lp.ring_cap * row;
+                    let base = sid * lp.ring_cap * row;
+                    if dev.raw_h2d_async((lp.k_pool_ptr as *mut u8).add(base) as *mut _, blob.k.as_ptr() as *const _, bytes) != 0
+                        || dev.raw_h2d_async((lp.v_pool_ptr as *mut u8).add(base) as *mut _, blob.v.as_ptr() as *const _, bytes) != 0
+                    {
+                        return false;
+                    }
+                } else {
+                    let page_bytes = KV_PAGE_SIZE * row;
+                    for i in 0..need_pages {
+                        let phys = pages[i];
+                        if phys < 0 {
+                            return false;
+                        }
+                        let dst = phys as usize * page_bytes;
+                        let src = i * page_bytes;
+                        // Last page may be partial: copy only rows < lcp.
+                        let rows = KV_PAGE_SIZE.min(lcp - i * KV_PAGE_SIZE);
+                        let bytes = rows * row;
+                        if dev.raw_h2d_async((lp.k_pool_ptr as *mut u8).add(dst) as *mut _, blob.k.as_ptr().add(src) as *const _, bytes) != 0
+                            || dev.raw_h2d_async((lp.v_pool_ptr as *mut u8).add(dst) as *mut _, blob.v.as_ptr().add(src) as *const _, bytes) != 0
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = dev.raw_stream_sync();
+        true
+    }
+
     pub fn reset_slot_state(&self, rocm: &dyn StreamGpuDevice, sid: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
         let _g = self.mu.lock().unwrap();
@@ -9274,6 +9450,50 @@ impl DualStreamPlan {
         if w > 0 {
             std::thread::yield_now();
             std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+    }
+
+
+    pub fn snapshot_slot_kv(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        sid: usize,
+        n_tokens: usize,
+    ) -> Option<Vec<crate::ram_cache::RamLayerBlob>> {
+        match self {
+            Self::Tp2(t) => {
+                let mut a = t.ranks[0].snapshot_slot_kv(dev0, 0, sid, n_tokens)?;
+                let b = t.ranks[1].snapshot_slot_kv(dev1, 1, sid, n_tokens)?;
+                a.extend(b);
+                Some(a)
+            }
+            Self::Pp2(p) => {
+                let mut a = p.stage0.snapshot_slot_kv(dev0, 0, sid, n_tokens)?;
+                let b = p.stage1.snapshot_slot_kv(dev1, 1, sid, n_tokens)?;
+                a.extend(b);
+                Some(a)
+            }
+        }
+    }
+
+    pub fn restore_slot_kv(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        sid: usize,
+        entry: &crate::ram_cache::RamEntry,
+        lcp: usize,
+    ) -> bool {
+        match self {
+            Self::Tp2(t) => {
+                t.ranks[0].restore_slot_kv(dev0, 0, sid, entry, lcp)
+                    && t.ranks[1].restore_slot_kv(dev1, 1, sid, entry, lcp)
+            }
+            Self::Pp2(p) => {
+                p.stage0.restore_slot_kv(dev0, 0, sid, entry, lcp)
+                    && p.stage1.restore_slot_kv(dev1, 1, sid, entry, lcp)
+            }
         }
     }
 

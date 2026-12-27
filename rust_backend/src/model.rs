@@ -142,6 +142,7 @@ pub struct LoadOptions {
     pub unified_kv: bool,
     pub ctk: KvQuant,
     pub ctv: KvQuant,
+    pub kv_ram_cache_mb: usize,
     pub spec_type: SpecType,
     pub spec_draft_n_max: usize,
     pub spec_draft_p_min: f32,
@@ -162,6 +163,7 @@ impl Default for LoadOptions {
             unified_kv: true,
             ctk: KvQuant::F16,
             ctv: KvQuant::F16,
+            kv_ram_cache_mb: 0,
             spec_type: SpecType::None,
             spec_draft_n_max: 0,
             spec_draft_p_min: 0.5,
@@ -681,6 +683,7 @@ pub struct Model {
     dual_stream: Option<DualStreamPlan>,
     dflash: Option<DFlash2Engine>,
     dual_step_mu: std::sync::Mutex<()>,
+    ram_cache: std::sync::Mutex<Option<crate::ram_cache::RamKvCache>>,
     pub gpu_bytes_uploaded: u64,
     pub cpu_bytes_resident: u64,
     pub n_gpu_tensors: usize,
@@ -1024,6 +1027,7 @@ impl Model {
             dual_stream,
             dflash,
             dual_step_mu: std::sync::Mutex::new(()),
+            ram_cache: std::sync::Mutex::new(None),
             gpu_bytes_uploaded,
             cpu_bytes_resident,
             n_gpu_tensors,
@@ -1270,6 +1274,154 @@ impl Model {
             for (sid, cap) in plan.take_evicted_caps() {
                 pool.apply_token_cap(sid, cap);
             }
+        }
+    }
+
+
+    fn ram_fingerprint(&self) -> u64 {
+        let total_layers = self.cfg.n_layers + self.cfg.n_nextn_layers;
+        let ring_caps: Vec<usize> = (0..total_layers)
+            .map(|l| {
+                let sw = self.cfg.layer_sliding_window(l);
+                if sw > 0 && sw < self.opts.n_ctx {
+                    sw.saturating_mul(2).min(self.opts.n_ctx)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let kv_is_q8 = self.opts.ctk == KvQuant::Q8_0 && self.opts.ctv == KvQuant::Q8_0;
+        let kv_row_bytes = if kv_is_q8 {
+            self.cfg.n_kv_heads * (self.cfg.head_dim / 32) * 34
+        } else {
+            self.cfg.kv_dim() * 2
+        };
+        crate::ram_cache::RamFingerprint {
+            model_tag: format!(
+                "{}:{}:{}:{}",
+                self.cfg.arch_str, self.model_alias, self.cfg.vocab_size, self.cfg.n_embd
+            ),
+            n_layers: total_layers,
+            n_kv_heads: self.cfg.n_kv_heads,
+            head_dim: self.cfg.head_dim,
+            ctk: self.opts.ctk as u8,
+            ctv: self.opts.ctv as u8,
+            kv_row_bytes,
+            ring_caps,
+        }
+        .hash()
+    }
+
+    fn ram_cache_init(&self) -> std::sync::MutexGuard<'_, Option<crate::ram_cache::RamKvCache>> {
+        let mut guard = self.ram_cache.lock().unwrap();
+        if guard.is_none() && self.opts.kv_ram_cache_mb > 0 {
+            let cap = crate::ram_cache::effective_cap_bytes(
+                self.opts.kv_ram_cache_mb,
+                crate::ram_cache::mem_available_bytes(),
+            );
+            if cap > 0 {
+                eprintln!(
+                    "ferrum ram-kv-cache: enabled cap={} MiB (requested {} MiB)",
+                    cap / (1024 * 1024),
+                    self.opts.kv_ram_cache_mb
+                );
+                *guard = Some(crate::ram_cache::RamKvCache::new(cap, self.ram_fingerprint()));
+            }
+        }
+        guard
+    }
+
+    /// Checkpoint a finished slot's KV prefix into RAM (no-op when disabled).
+    /// Called on slot release, before the slot returns to the idle pool, so a
+    /// later eviction of this slot cannot lose the prefix.
+    pub fn ram_snapshot_slot(&self, slot: &Slot) {
+        // Recurrent (DeltaNet/conv) state is not captured yet; restoring KV
+        // alone would resume with stale recurrent state.
+        if self.opts.kv_ram_cache_mb == 0
+            || self.cfg.arch.has_recurrent()
+            || slot.n_past < crate::ram_cache::RAM_CACHE_MIN_PREFIX
+        {
+            return;
+        }
+        let n_tokens = slot.n_past.min(slot.tokens.len());
+        if n_tokens < crate::ram_cache::RAM_CACHE_MIN_PREFIX {
+            return;
+        }
+        let layers = if let (Some(dual), Some((dev0, dev1))) =
+            (&self.dual_stream, self.stream_gpu_pair())
+        {
+            dual.snapshot_slot_kv(dev0, dev1, slot.id, n_tokens)
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.snapshot_slot_kv(rocm, 0, slot.id, n_tokens)
+        } else {
+            return; // CPU path: KvVec rows are already host-resident in the slot.
+        };
+        let Some(layers) = layers else { return };
+        if layers.is_empty() {
+            return;
+        }
+        let entry = crate::ram_cache::RamEntry {
+            fingerprint: self.ram_fingerprint(),
+            tokens: slot.tokens[..n_tokens].to_vec(),
+            layers,
+            recurrent: Vec::new(),
+            last_used_seq: 0,
+        };
+        let bytes = entry.byte_len();
+        let mut guard = self.ram_cache_init();
+        if let Some(cache) = guard.as_mut() {
+            if cache.insert(entry) {
+                eprintln!(
+                    "ferrum ram-kv-cache: stored slot {} prefix {} tok ({} MiB, total {} MiB / {} entries)",
+                    slot.id,
+                    n_tokens,
+                    bytes / (1024 * 1024),
+                    cache.total_bytes() / (1024 * 1024),
+                    cache.entry_count()
+                );
+            }
+        }
+    }
+
+    /// If RAM holds a longer usable prefix for `prompt` than `reuse_n`,
+    /// restore it into `slot_id` and return the new reuse length.
+    /// RAM-resident usable prefix length for the prompt (0 when disabled).
+    pub fn ram_peek_lcp(&self, prompt: &[u32]) -> usize {
+        if self.opts.kv_ram_cache_mb == 0 || self.cfg.arch.has_recurrent() {
+            return 0;
+        }
+        let guard = self.ram_cache_init();
+        guard.as_ref().map(|c| c.peek_lcp(prompt)).unwrap_or(0)
+    }
+
+    pub fn ram_try_restore(&self, slot_id: usize, prompt: &[u32], reuse_n: usize) -> Option<usize> {
+        if self.opts.kv_ram_cache_mb == 0 || self.cfg.arch.has_recurrent() {
+            return None;
+        }
+        let (entry, lcp) = {
+            let mut guard = self.ram_cache_init();
+            guard.as_mut()?.lookup(prompt)?
+        };
+        if lcp <= reuse_n {
+            return None;
+        }
+        let ok = if let (Some(dual), Some((dev0, dev1))) =
+            (&self.dual_stream, self.stream_gpu_pair())
+        {
+            dual.restore_slot_kv(dev0, dev1, slot_id, &entry, lcp)
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.restore_slot_kv(rocm, 0, slot_id, &entry, lcp)
+        } else {
+            false
+        };
+        if ok {
+            eprintln!(
+                "ferrum ram-kv-cache: restored {} tok into slot {} (was reuse {})",
+                lcp, slot_id, reuse_n
+            );
+            Some(lcp)
+        } else {
+            None
         }
     }
 

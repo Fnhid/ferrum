@@ -18,6 +18,7 @@ mod model;
 mod os;
 mod ota;
 mod quant;
+mod ram_cache;
 mod gpu_stream;
 mod sampler;
 mod server;
@@ -86,6 +87,7 @@ fn print_help() {
            -c, --ctx-size N          Context size (or path to ferrum-server.json)\n\
            -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | f32 (default: f16)\n\
            -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | f32 (default: f16)\n\
+           --kv-ram-cache-mb N       RAM checkpoint cache for evicted KV prefixes in MiB (default: 0 = off)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
            -md, --model-draft PATH   DFlash2 draft GGUF model path\n\
@@ -256,6 +258,9 @@ fn main() {
                 if let Some(ctv) = v.get("cache_type_v").and_then(|x| x.as_str()) {
                     opts.ctv = KvQuant::parse(ctv);
                 }
+                if let Some(mb) = v.get("kv_ram_cache_mb").and_then(|x| x.as_usize()) {
+                    opts.kv_ram_cache_mb = mb;
+                }
                 if let Some(st) = v.get("spec_type").and_then(|x| x.as_str()) {
                     opts.spec_type = SpecType::parse(st);
                     opts.spec_ngram_fallback = st.to_ascii_lowercase().contains("ngram");
@@ -330,6 +335,7 @@ fn main() {
             }
             "-ctk" | "--cache-type-k" => opts.ctk = KvQuant::parse(&next(&mut i)),
             "-ctv" | "--cache-type-v" => opts.ctv = KvQuant::parse(&next(&mut i)),
+            "--kv-ram-cache-mb" => opts.kv_ram_cache_mb = next(&mut i).parse().unwrap_or(0),
             "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
             "--no-reasoning-preserve" => opts.preserve_thinking = false,
             "--no-mmproj" | "--jinja" => {}

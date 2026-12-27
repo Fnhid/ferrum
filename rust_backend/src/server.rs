@@ -884,7 +884,38 @@ fn generate_for_prompt(
             .ok_or_else(|| "all inference slots busy".to_string())?;
         let fork = pool.take_last_fork();
         let mut reuse_n = acq.1;
-        if let Some(f) = fork {
+        let mut sim = acq.2;
+        // Cross-slot fork and RAM restore both mutate the target slot's GPU
+        // pages, and a RAM H2D into fork-shared pages would corrupt the
+        // donor. Pick whichever prefix is longer, never apply both.
+        let ram_lcp = state.model.ram_peek_lcp(&prompt_ids);
+        if ram_lcp > reuse_n {
+            // RAM wins: drop the slot's own pages before paging KV back in.
+            state.model.notify_slot_acquired(acq.0, 0);
+            if let Some(lcp) = state.model.ram_try_restore(acq.0, &prompt_ids, reuse_n) {
+                let slot = &mut pool.slots[acq.0];
+                slot.tokens = prompt_ids[..lcp].to_vec();
+                slot.ple_token_hist = prompt_ids[..lcp].to_vec();
+                slot.n_past = lcp;
+                slot.n_decoded = 0;
+                slot.pending_mtp_refresh.clear();
+                slot.checkpoints.retain(|c| c.pos <= lcp);
+                state.model.notify_slot_acquired(acq.0, lcp);
+                reuse_n = lcp;
+                sim = lcp as f32 / prompt_ids.len().max(1) as f32;
+            } else if let Some(f) = fork {
+                // Restore failed after all: fall back to the fork share.
+                let shared = state.model.notify_slot_forked(f);
+                if shared < reuse_n {
+                    reuse_n = if pool.slots[acq.0].has_recurrent { 0 } else { shared };
+                    if reuse_n == 0 {
+                        state.model.notify_slot_acquired(acq.0, 0);
+                    }
+                }
+            } else {
+                state.model.notify_slot_acquired(acq.0, reuse_n);
+            }
+        } else if let Some(f) = fork {
             // GPU mirror of the CPU fork: share donor pages + copy SWA ring.
             // If the donor held fewer GPU pages than claimed, shrink reuse to
             // what was actually shared (recurrent state is only valid at the
@@ -899,7 +930,7 @@ fn generate_for_prompt(
         } else {
             state.model.notify_slot_acquired(acq.0, acq.1);
         }
-        (acq.0, reuse_n, acq.2, fork)
+        (acq.0, reuse_n, sim, fork)
     };
     let f_keep = (reuse_n as f64) / (prompt_n.max(1) as f64);
     eprintln!("selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}", sim, f_keep);
@@ -1387,6 +1418,10 @@ fn generate_for_prompt(
             );
         }
     }
+
+    // Checkpoint the finished prefix to RAM before releasing the slot, so a
+    // later eviction does not force a full re-prefill (no-op when disabled).
+    state.model.ram_snapshot_slot(&slot);
 
     // Restore slot, mark idle, and emit `slot release` last.
     {
