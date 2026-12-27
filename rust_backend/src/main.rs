@@ -18,6 +18,7 @@ mod model;
 mod os;
 mod ota;
 mod quant;
+mod quant_opt;
 mod ram_cache;
 mod gpu_stream;
 mod sampler;
