@@ -1031,8 +1031,8 @@ fn generate_for_prompt(
     };
     let use_gpu_stream = state.model.has_gpu_stream();
     let mut res = (|| {
-        if fork.is_some() && reuse_n > 0 {
-            state.model.sync_gpu_slot_after_fork(&slot);
+        if let Some(f) = fork.filter(|_| reuse_n > 0) {
+            state.model.sync_gpu_slot_after_fork(&slot, f, reuse_n);
         } else {
             state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
         }

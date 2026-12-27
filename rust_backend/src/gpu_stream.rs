@@ -87,6 +87,79 @@ pub trait StreamGpuDevice: Send + Sync {
     fn raw_event_destroy(&self, ev: *mut core::ffi::c_void);
 }
 
+/// Whether the Q4_K prefill N_TILE=32 GEMM dispatch (`b32`/`b32_m16`/`qkvg_b32`,
+/// added in v0.12.0 / 78f57bb) may be used on `backend_tag`.
+///
+/// The b32 kernels were only ever verified on CUDA (lab dual RTX 2080 Ti,
+/// `prefill_q4k_b32_matches_b16`). On ROCm (RX 9070 XT / gfx1201) the first
+/// DFlash request after the v0.12.0 OTA died in `hipStreamSynchronize`
+/// (719, launch failure) and returned a single token, while
+/// `--spec-type none` recovered: the trunk weights are IQ4_XS, so the b32
+/// dispatch is first reached from the DFlash prefill inject
+/// (`launch_inject_pre_ar`/`launch_inject_post_ar`, chunk-sized Q4_K GEMMs),
+/// not from trunk prefill. Keep b32 off by default on ROCm until it is
+/// verified there; `FERRUM_PREFILL_B32=1` forces it on (A/B verification),
+/// `=0` forces it off on every backend. CUDA behavior is unchanged.
+pub fn prefill_b32_enabled(backend_tag: &str, env: Option<&str>) -> bool {
+    match env {
+        Some("0") => false,
+        Some("1") => true,
+        _ => backend_tag != "rocm",
+    }
+}
+
+fn prefill_b32_env() -> Option<&'static str> {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok())
+        .as_deref()
+}
+
+/// Contiguous `(ring_offset, run_len)` runs covering logical positions
+/// `[reuse - window, reuse)` in a ring of capacity `ring_cap`, split at
+/// wrap boundaries. Empty when there is nothing to copy.
+pub fn ring_segment_runs(reuse: usize, window: usize, ring_cap: usize) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    if ring_cap == 0 || reuse == 0 {
+        return runs;
+    }
+    let w = window.min(reuse);
+    let mut pos = reuse - w;
+    while pos < reuse {
+        let ring_off = pos % ring_cap;
+        let run = (ring_cap - ring_off).min(reuse - pos);
+        runs.push((ring_off, run));
+        pos += run;
+    }
+    runs
+}
+
+/// True when the donor ring segment `[reuse - window, reuse)` has not been
+/// overwritten by wrap-around yet, i.e. the donor advanced at most
+/// `ring_cap - window` positions past `reuse`.
+pub fn ring_segment_resident(donor_n_past: usize, reuse: usize, window: usize, ring_cap: usize) -> bool {
+    ring_cap > 0
+        && donor_n_past >= reuse
+        && donor_n_past - reuse <= ring_cap.saturating_sub(window)
+}
+
+/// Env-gated (`FERRUM_GPU_DEBUG_SYNC=1`) stream-sync checkpoint for bisecting
+/// async launch failures (HIP 719): the first FAIL label names the phase whose
+/// kernels faulted. Off by default; zero cost when unset.
+pub fn debug_sync_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_GPU_DEBUG_SYNC").ok().as_deref() == Some("1"))
+}
+
+pub fn debug_sync_checkpoint(dev: &dyn StreamGpuDevice, label: &str) {
+    if !debug_sync_on() {
+        return;
+    }
+    match dev.raw_stream_sync() {
+        Ok(()) => eprintln!("ferrum-debug-sync ok {}", label),
+        Err(e) => eprintln!("ferrum-debug-sync FAIL {}: {}", label, e),
+    }
+}
+
 pub const MAX_BATCH: usize = 256;
 pub const MAX_LOGIT_B: usize = 16;
 const IN_RING_SLOTS: usize = 4;
@@ -5374,21 +5447,17 @@ fn prefill_path_effective() -> crate::auto_tune::PrefillPath {
                 want.label(), eff.label()
             );
         } else if eff.forces_b32() {
-            eprintln!("ferrum: prefill path {} (dp4a W4A8, b32 tile forced)", eff.label());
+            eprintln!("ferrum: prefill path {} (dp4a W4A8; b32 tile subject to backend gate)", eff.label());
         }
         eff
     })
 }
 
-/// b32 prefill tile: forced by an explicit int8/fp8 prefill path,
-/// otherwise on unless FERRUM_PREFILL_B32=0.
-fn prefill_b32_enabled() -> bool {
-    if prefill_path_effective().forces_b32() {
-        return true;
-    }
-    static B32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B32.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok().as_deref() != Some("0"))
-}
+// NOTE: prefill_b32_enabled(backend_tag, env) at the top of this file is
+// the single gate for the b32 tile. An explicit int8-w4a8/fp8-wmma
+// prefill path (prefill_path_effective) selects the dp4a W4A8 GEMM but
+// does not force b32 past the ROCm gate or FERRUM_PREFILL_B32=0; on CUDA
+// b32 is already the default, so no behavior is lost there.
 
 fn choose_gqa_split_k(eff_attend: usize, base_ctas: usize, max_sk: usize) -> usize {
     if max_sk <= 1 || eff_attend < 32 {
@@ -6238,38 +6307,45 @@ impl GpuStreamPlan {
             return shared;
         }
         dev.set_device_active();
+        let mut copy_rc = 0i32;
         for lp in &self.shared_layers {
             if lp.ring_cap == 0 || lp.k_pool_ptr.is_null() || lp.v_pool_ptr.is_null() {
                 continue;
             }
-            let w = lp.swa_win.min(shared);
-            if w == 0 {
-                continue;
-            }
             // Copy logical positions [shared-w, shared) as contiguous runs
             // split at ring wrap boundaries, for both K and V pools.
-            let mut pos = shared - w;
-            while pos < shared {
-                let ring_off = pos % lp.ring_cap;
-                let run = (lp.ring_cap - ring_off).min(shared - pos);
+            for (ring_off, run) in ring_segment_runs(shared, lp.swa_win, lp.ring_cap) {
                 let bytes = run * self.kv_row_bytes;
                 for pool in [lp.k_pool_ptr, lp.v_pool_ptr] {
                     let src_ptr = (pool as *mut u8)
                         .wrapping_add((src * lp.ring_cap + ring_off) * self.kv_row_bytes);
                     let dst_ptr = (pool as *mut u8)
                         .wrapping_add((dst * lp.ring_cap + ring_off) * self.kv_row_bytes);
-                    unsafe {
-                        let _ = dev.raw_d2d_async(
+                    let rc = unsafe {
+                        dev.raw_d2d_async(
                             dst_ptr as *mut core::ffi::c_void,
                             src_ptr as *const core::ffi::c_void,
                             bytes,
-                        );
+                        )
+                    };
+                    if rc != 0 && copy_rc == 0 {
+                        copy_rc = rc;
                     }
                 }
-                pos += run;
             }
         }
-        let _ = dev.raw_stream_sync();
+        // Never swallow a failed ring copy: a poisoned stream would otherwise
+        // surface later as an unrelated sync failure (hipStreamSynchronize
+        // 719) inside the first DFlash step. Report 0 shared so the caller
+        // shrinks reuse and cold-prefills instead of trusting a half copy.
+        if copy_rc != 0 {
+            eprintln!("ferrum fork: SWA ring D2D copy failed rc={} (dst={} src={} shared={})", copy_rc, dst, src, shared);
+            return 0;
+        }
+        if let Err(e) = dev.raw_stream_sync() {
+            eprintln!("ferrum fork: SWA ring copy sync failed: {} (dst={} src={} shared={})", e, dst, src, shared);
+            return 0;
+        }
         shared
     }
 
@@ -6918,9 +6994,9 @@ impl GpuStreamPlan {
         let use_b8 = b_cnt >= 5;
         let use_b16 = b_cnt >= 9;
         // Prefill-sized batches: N_TILE=32 halves weight re-reads vs b16.
-        // FERRUM_PREFILL_PATH=int8-w4a8/fp8-wmma forces it; default path
-        // opts out with FERRUM_PREFILL_B32=0.
-        let use_b32 = b_cnt > 16 && prefill_b32_enabled();
+        // ROCm-gated (see prefill_b32_enabled): an int8-w4a8/fp8-wmma
+        // prefill path does not override the ROCm gate or FERRUM_PREFILL_B32=0.
+        let use_b32 = b_cnt > 16 && prefill_b32_enabled(rocm.backend_tag(), prefill_b32_env());
         let (fn_ptr, use_q8, gx, gy, bx) = match w.qtype {
             GgmlType::IQ4XS => {
                 if use_b8 { (self.k.gemm_iq4_xs_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
@@ -7003,6 +7079,12 @@ impl GpuStreamPlan {
                 }
             }
         };
+        if use_q8 && x_q8.is_null() {
+            // A quantized kernel reading xq from address 0 faults the whole
+            // stream (HIP 719); fail loudly instead of launching it.
+            eprintln!("ferrum-gpu-stream: launch_gemm qtype={} rows={} cols={} b={} with null Q8_1 input; skipping", w.qtype as u32, w.rows, w.cols, b_cnt);
+            return;
+        }
         let mut wp = w.ptr;
         let mut xp = if use_q8 { x_q8 } else { x_f32 };
         let mut yp = y;
@@ -7019,7 +7101,13 @@ impl GpuStreamPlan {
             &mut bc as *mut _ as *mut _,
             &mut os as *mut _ as *mut _,
         ];
+        if debug_sync_on() && b_cnt <= 8 {
+            eprintln!("ferrum-debug-gemm qtype={} rows={} cols={} b={} out_stride={} gx={} gy={} bx={} mapped={} w={:p} x={:p} y={:p} fn={:p}", w.qtype as u32, w.rows, w.cols, b_cnt, out_stride, gx, gy, bx, w.is_mapped, w.ptr, xp, y, fn_ptr);
+        }
         let _ = rocm.raw_launch(fn_ptr, gx, gy, 1, bx, 1, 1, 0, &mut ps);
+        if debug_sync_on() && b_cnt <= 8 {
+            debug_sync_checkpoint(rocm, &format!("gemm qtype={} rows={} cols={} b={}", w.qtype as u32, w.rows, w.cols, b_cnt));
+        }
     }
 
     unsafe fn try_launch_multi4_q4k(
@@ -7047,7 +7135,7 @@ impl GpuStreamPlan {
         if present < 2 || b_cnt == 0 {
             return false;
         }
-        let use_b32 = b_cnt > 16 && prefill_b32_enabled();
+        let use_b32 = b_cnt > 16 && prefill_b32_enabled(rocm.backend_tag(), prefill_b32_env());
         let (fn_ptr, m_tile, gy, bx) = if b_cnt == 1 && cols <= 10240 {
             (self.k.qkvg_q4_k_b1_lds, 8usize, 1u32, 256u32)
         } else if use_b32 {
@@ -7091,6 +7179,9 @@ impl GpuStreamPlan {
             &mut r2 as *mut _ as *mut _, &mut r3 as *mut _ as *mut _,
             &mut bc as *mut _ as *mut _,
         ];
+        if debug_sync_on() {
+            eprintln!("ferrum-debug-multi4 cols={} rows=[{},{},{},{}] b={} gx={} gy={} bx={} mapped=[{:?}] w=[{:p},{:p},{:p},{:p}] y=[{:p},{:p},{:p},{:p}] xq={:p} fn={:p}", cols, rs[0], rs[1], rs[2], rs[3], b_cnt, gx, gy, bx, entries.map(|e| e.0.map(|w| w.is_mapped)), wp[0], wp[1], wp[2], wp[3], yp[0], yp[1], yp[2], yp[3], xq_dev, fn_ptr);
+        }
         let _ = rocm.raw_launch(fn_ptr, gx as u32, gy, 1, bx, 1, 1, 0, &mut ps);
         true
     }
@@ -7512,6 +7603,7 @@ impl GpuStreamPlan {
                 &mut ps,
             );
         }
+        debug_sync_checkpoint(rocm, &format!("trunk_gqa b={} split_k={}", b_cnt, split_k));
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.sc.fa_pm;
@@ -13197,18 +13289,106 @@ impl DFlash2Rank {
         }, tap_entries))
     }
 
-    fn reset_slot_state(&self, dev: &dyn StreamGpuDevice, slot_id: usize) {
-        if slot_id >= self.n_slots {
+    fn kv_row_bytes(&self, cfg: &DFlash2Config) -> usize {
+        if self.kv_is_q8 {
+            self.n_kv_local * (cfg.head_dim / 32) * 34
+        } else {
+            self.n_kv_local * cfg.head_dim * 2
+        }
+    }
+
+    /// Zero this slot's draft ring KV. This used to be a no-op stub, which
+    /// the v0.12 cross-slot fork relied on ("reset it, draft KV rebuilds
+    /// from trunk taps"): after a fork the target slot's ring still held the
+    /// previous occupant's KV for the whole shared prefix, because prefill
+    /// inject only covers the eval suffix. Draft attention then read stale
+    /// KV for `[reuse-W, reuse)`.
+    fn reset_slot_state(&self, dev: &dyn StreamGpuDevice, cfg: &DFlash2Config, slot_id: usize) {
+        if slot_id >= self.n_slots || self.ring_cap == 0 {
             return;
         }
         dev.set_device_active();
-        let kv_row_bytes = if self.kv_is_q8 {
-            // Note: ring bytes per slot = ring_cap * kv_row_bytes
-            self.n_kv_local * 4 // unused; compute via pool size in caller if needed
-        } else {
-            self.n_kv_local * 2
-        };
-        let _ = kv_row_bytes;
+        let row = self.kv_row_bytes(cfg);
+        if row == 0 {
+            return;
+        }
+        let bytes = self.ring_cap * row;
+        let base = slot_id * bytes;
+        for pool in self.k_pools.iter().chain(self.v_pools.iter()) {
+            if pool.is_null() {
+                continue;
+            }
+            unsafe {
+                let _ = dev.raw_memset_async(
+                    (*pool as *mut u8).add(base) as *mut core::ffi::c_void,
+                    0,
+                    bytes,
+                );
+            }
+        }
+        if let Err(e) = dev.raw_stream_sync() {
+            eprintln!("ferrum-dflash2: draft ring reset sync failed: {} (slot={})", e, slot_id);
+        }
+    }
+
+    /// Mirror a cross-slot prefix fork into the draft ring: copy the donor's
+    /// `[reuse-W, reuse)` segment into the target slot when it is still
+    /// resident, otherwise zero the target ring so draft attention never
+    /// reads the previous occupant's KV for the shared prefix.
+    fn fork_slot_ring(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        cfg: &DFlash2Config,
+        donor: usize,
+        target: usize,
+        reuse: usize,
+        donor_n_past: usize,
+    ) {
+        if target >= self.n_slots || donor >= self.n_slots || donor == target || reuse == 0 {
+            self.reset_slot_state(dev, cfg, target);
+            return;
+        }
+        if !ring_segment_resident(donor_n_past, reuse, cfg.swa_win, self.ring_cap) {
+            self.reset_slot_state(dev, cfg, target);
+            return;
+        }
+        dev.set_device_active();
+        let row = self.kv_row_bytes(cfg);
+        if row == 0 {
+            return;
+        }
+        let mut copy_rc = 0i32;
+        for (ring_off, run) in ring_segment_runs(reuse, cfg.swa_win, self.ring_cap) {
+            let bytes = run * row;
+            for pool in self.k_pools.iter().chain(self.v_pools.iter()) {
+                if pool.is_null() {
+                    continue;
+                }
+                let src_ptr = (*pool as *mut u8).wrapping_add((donor * self.ring_cap + ring_off) * row);
+                let dst_ptr = (*pool as *mut u8).wrapping_add((target * self.ring_cap + ring_off) * row);
+                let rc = unsafe {
+                    dev.raw_d2d_async(
+                        dst_ptr as *mut core::ffi::c_void,
+                        src_ptr as *const core::ffi::c_void,
+                        bytes,
+                    )
+                };
+                if rc != 0 && copy_rc == 0 {
+                    copy_rc = rc;
+                }
+            }
+        }
+        if copy_rc != 0 {
+            eprintln!(
+                "ferrum-dflash2: draft ring fork copy failed rc={} (donor={} target={} reuse={}); zeroing target ring",
+                copy_rc, donor, target, reuse
+            );
+            self.reset_slot_state(dev, cfg, target);
+            return;
+        }
+        if let Err(e) = dev.raw_stream_sync() {
+            eprintln!("ferrum-dflash2: draft ring fork copy sync failed: {} (donor={} target={} reuse={})", e, donor, target, reuse);
+        }
     }
 
     unsafe fn launch_inject_pre_ar(
@@ -13219,9 +13399,11 @@ impl DFlash2Rank {
         b_cnt: usize,
     ) {
         target.launch_quant(dev, self.dflash_feat_dev, self.fc_in_q, b_cnt * self.in_cols_local);
+        debug_sync_checkpoint(dev, &format!("inject_pre_quant b={}", b_cnt));
         if let Some(&wfc) = self.weights.get("fc.weight") {
             target.launch_gemm(dev, wfc, self.dflash_feat_dev, self.fc_in_q, self.block_out, b_cnt, cfg.n_embd);
         }
+        debug_sync_checkpoint(dev, &format!("inject_pre_fc b={} in_cols={} rows={}", b_cnt, self.in_cols_local, cfg.n_embd));
     }
 
     unsafe fn launch_inject_post_ar(
@@ -13252,6 +13434,7 @@ impl DFlash2Rank {
             ];
             let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
+        debug_sync_checkpoint(dev, &format!("inject_post_norm b={}", b_cnt));
         let kv_dim_l = self.n_kv_local * cfg.head_dim;
         let ring_base = (slot_id * self.ring_cap) as i32;
         for l in 0..cfg.n_layers {
@@ -13306,6 +13489,7 @@ impl DFlash2Rank {
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(target.k.qkv_prep_std_kv, (2 * self.n_kv_local) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            debug_sync_checkpoint(dev, &format!("inject_post_layer{} b={} pos0={} fused_kv={}", l, b_cnt, pos0, fused_kv));
         }
     }
 
@@ -13364,7 +13548,11 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.attn_conv_proj.weight", p)),
             self.weights.get(&format!("{}.attn_conv_base", p)),
         ) {
-            target.launch_gemm(dev, wcp, self.norm_buf, std::ptr::null_mut(), self.conv_dyn, b_cnt, wcp.rows);
+            // conv_proj is Q4_K: launch_gemm reads the Q8_1 input, so quantize
+            // norm_buf first. Passing null here made the kernel read xq from
+            // address 0 (hipStreamSynchronize 719 on ROCm).
+            target.launch_quant(dev, self.norm_buf, self.norm_buf_q, b_cnt * d);
+            target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         } else {
@@ -13377,6 +13565,7 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.attn_v.weight", p)),
             self.weights.get(&format!("{}.attn_output.weight", p)),
         ) else { return };
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_norm_conv b={}", l, b_cnt));
         let fused_qkv = target.try_launch_multi4_q4k(
             dev,
             [(Some(wq), self.fa_q), (Some(wk), self.fa_k), (Some(wv), self.fa_v), (None, std::ptr::null_mut())],
@@ -13389,6 +13578,7 @@ impl DFlash2Rank {
             target.launch_gemm(dev, wv, act_f, act_q, self.fa_v, b_cnt, kv_dim_l);
         }
 
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_gemm b={} fused={}", l, b_cnt, fused_qkv));
         let qnw = self.weights.get(&format!("{}.attn_q_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let knw = self.weights.get(&format!("{}.attn_k_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let ring_base = (slot_id * self.ring_cap) as i32;
@@ -13431,6 +13621,7 @@ impl DFlash2Rank {
             let _ = dev.raw_launch(target.k.qkv_prep_std_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
 
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_prep b={} pos0={}", l, b_cnt, pos0));
         let end_pos = pos0 + b_cnt;
         let eff_attend = end_pos.min(cfg.swa_win);
         let group = (self.n_heads_local / self.n_kv_local).max(1);
@@ -13480,6 +13671,7 @@ impl DFlash2Rank {
                 1, 1, 0, &mut ps,
             );
         }
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_gqa b={} pos0={} eff_attend={} split_k={} group={}", l, b_cnt, pos0, eff_attend, split_k, group));
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.fa_pm;
@@ -13504,6 +13696,7 @@ impl DFlash2Rank {
             target.launch_quant(dev, self.fa_out, self.fa_out_q, b_cnt * q_dim_l);
         }
         target.launch_gemm(dev, wo, self.fa_out, self.fa_out_q, self.block_out, b_cnt, d);
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_o_gemm b={}", l, b_cnt));
     }
 
     unsafe fn launch_draft_layer_post_add(
@@ -13553,7 +13746,11 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.ffn_conv_proj.weight", p)),
             self.weights.get(&format!("{}.ffn_conv_base", p)),
         ) {
-            target.launch_gemm(dev, wcp, self.norm_buf, std::ptr::null_mut(), self.conv_dyn, b_cnt, wcp.rows);
+            // conv_proj is Q4_K: launch_gemm reads the Q8_1 input, so quantize
+            // norm_buf first. Passing null here made the kernel read xq from
+            // address 0 (hipStreamSynchronize 719 on ROCm).
+            target.launch_quant(dev, self.norm_buf, self.norm_buf_q, b_cnt * d);
+            target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         } else {
@@ -13887,11 +14084,34 @@ impl DFlash2Engine {
 
     pub fn reset_slot_state(&self, dev0: &dyn StreamGpuDevice, dev1: Option<&dyn StreamGpuDevice>, slot_id: usize) {
         match &self.inner {
-            DFlash2Inner::Single { rank0, .. } => rank0.reset_slot_state(dev0, slot_id),
-            DFlash2Inner::DualTp2 { ranks, .. } => {
-                ranks[0].reset_slot_state(dev0, slot_id);
+            DFlash2Inner::Single { cpu, rank0 } => rank0.reset_slot_state(dev0, &cpu.cfg, slot_id),
+            DFlash2Inner::DualTp2 { cpu, ranks } => {
+                ranks[0].reset_slot_state(dev0, &cpu.cfg, slot_id);
                 if let Some(d1) = dev1 {
-                    ranks[1].reset_slot_state(d1, slot_id);
+                    ranks[1].reset_slot_state(d1, &cpu.cfg, slot_id);
+                }
+            }
+        }
+    }
+
+    /// Cross-slot fork mirror for the draft ring (see `DFlash2Rank::fork_slot_ring`).
+    pub fn fork_slot_ring(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: Option<&dyn StreamGpuDevice>,
+        donor: usize,
+        target: usize,
+        reuse: usize,
+        donor_n_past: usize,
+    ) {
+        match &self.inner {
+            DFlash2Inner::Single { cpu, rank0 } => {
+                rank0.fork_slot_ring(dev0, &cpu.cfg, donor, target, reuse, donor_n_past)
+            }
+            DFlash2Inner::DualTp2 { cpu, ranks } => {
+                ranks[0].fork_slot_ring(dev0, &cpu.cfg, donor, target, reuse, donor_n_past);
+                if let Some(d1) = dev1 {
+                    ranks[1].fork_slot_ring(d1, &cpu.cfg, donor, target, reuse, donor_n_past);
                 }
             }
         }
@@ -13916,6 +14136,7 @@ impl DFlash2Engine {
                     rank0.launch_inject_pre_ar(dev, plan, &cpu.cfg, b_cnt);
                     rank0.launch_inject_post_ar(dev, plan, &cpu.cfg, slot_id, pos0, b_cnt);
                 }
+                debug_sync_checkpoint(dev, &format!("inject_kv_done b={} pos0={} slot={}", b_cnt, pos0, slot_id));
                 Ok(())
             }
             DFlash2Inner::DualTp2 { cpu, ranks } => {
@@ -13968,16 +14189,20 @@ impl DFlash2Engine {
                 let (plan, dev) = target_single.ok_or("missing single target for DFlash2 draft")?;
                 dev.set_device_active();
                 rank0.stage_block_input(dev, plan, &cpu.cfg, cur_tok_emb, eff_d);
+                debug_sync_checkpoint(dev, &format!("draft_stage b={} pos={}", b_cnt, cur_pos));
                 unsafe {
                     for l in 0..cpu.cfg.n_layers {
                         rank0.launch_draft_layer_attn(dev, plan, &cpu.cfg, l, slot_id, cur_pos, b_cnt);
                         rank0.launch_draft_layer_post_add(dev, plan, &cpu.cfg, l, "attn", b_cnt);
+                        debug_sync_checkpoint(dev, &format!("draft_layer{}_attn_post b={}", l, b_cnt));
                         rank0.launch_draft_layer_ffn(dev, plan, &cpu.cfg, l, b_cnt);
                         rank0.launch_draft_layer_post_add(dev, plan, &cpu.cfg, l, "ffn", b_cnt);
+                        debug_sync_checkpoint(dev, &format!("draft_layer{}_ffn_post b={}", l, b_cnt));
                     }
                     let ke = rank0
                         .launch_head_and_topk(dev, plan, &cpu.cfg, eff_d, true)
                         .ok_or("DFlash2 launch_topk unsupported for vocab/k")?;
+                    debug_sync_checkpoint(dev, &format!("draft_head_topk eff_d={}", eff_d));
                     dev.raw_stream_sync()?;
                     let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, eff_d * ke);
                     let mut cands = Vec::with_capacity(eff_d);
@@ -14438,6 +14663,40 @@ mod tests {
             }
         }
         dev.module_unload(module);
+    }
+
+    #[test]
+    fn prefill_b32_dispatch_is_rocm_gated() {
+        // v0.12.0 regression: b32 was CUDA-verified only; ROCm must not
+        // dispatch it by default, CUDA behavior must stay unchanged.
+        assert!(!prefill_b32_enabled("rocm", None));
+        assert!(prefill_b32_enabled("cuda", None));
+        assert!(prefill_b32_enabled("vulkan", None));
+        // Explicit env overrides win on every backend (PC A/B verification).
+        assert!(prefill_b32_enabled("rocm", Some("1")));
+        assert!(!prefill_b32_enabled("cuda", Some("0")));
+        assert!(!prefill_b32_enabled("rocm", Some("0")));
+        // Unknown values fall back to the backend default.
+        assert!(!prefill_b32_enabled("rocm", Some("yes")));
+        assert!(prefill_b32_enabled("cuda", Some("")));
+    }
+
+    #[test]
+    fn ring_segment_runs_and_residency() {
+        // No wrap: [2816-1024, 2816) in a 4096 ring is one run.
+        assert_eq!(ring_segment_runs(2816, 1024, 4096), vec![(1792, 1024)]);
+        // Wrap: [3584, 4608) in a 4096 ring splits at the boundary.
+        assert_eq!(ring_segment_runs(4608, 1024, 4096), vec![(3584, 512), (0, 512)]);
+        // Window larger than reuse clamps to [0, reuse).
+        assert_eq!(ring_segment_runs(300, 2048, 4096), vec![(0, 300)]);
+        assert!(ring_segment_runs(0, 1024, 4096).is_empty());
+        assert!(ring_segment_runs(1024, 1024, 0).is_empty());
+        // Residency: donor may advance at most ring_cap - window past reuse.
+        assert!(ring_segment_resident(2816, 2816, 2048, 4096));
+        assert!(ring_segment_resident(2816 + 2048, 2816, 2048, 4096));
+        assert!(!ring_segment_resident(2816 + 2049, 2816, 2048, 4096));
+        assert!(!ring_segment_resident(2000, 2816, 2048, 4096));
+        assert!(!ring_segment_resident(2816, 2816, 2048, 0));
     }
 
     #[test]

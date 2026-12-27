@@ -1488,22 +1488,25 @@ impl Model {
 
     /// Post-acquire GPU sync for a forked slot: recurrent state was copied
     /// from the donor checkpoint on the CPU side and must be uploaded; the
-    /// DFlash draft ring still holds the target slot's previous occupant, so
-    /// reset it (draft KV rebuilds from trunk taps, correctness over speed).
-    pub fn sync_gpu_slot_after_fork(&self, slot: &Slot) {
+    /// DFlash draft ring still holds the target slot's previous occupant for
+    /// the shared prefix (prefill inject only covers the eval suffix), so
+    /// mirror the donor's ring segment into it, or zero it when that segment
+    /// was already overwritten in the donor ring. `reuse_n` is the effective
+    /// reuse after any GPU page-share shrink, which may be below `fork.reuse`.
+    pub fn sync_gpu_slot_after_fork(&self, slot: &Slot, fork: crate::kv_cache::ForkInfo, reuse_n: usize) {
         if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             if slot.has_recurrent {
                 dual.restore_slot_recurrent_from_host(dev0, dev1, slot);
             }
             if let Some(df) = &self.dflash {
-                df.reset_slot_state(dev0, Some(dev1), slot.id);
+                df.fork_slot_ring(dev0, Some(dev1), fork.donor, slot.id, reuse_n, fork.donor_n_past);
             }
         } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             if slot.has_recurrent {
                 plan.restore_slot_recurrent_from_host(rocm, slot);
             }
             if let Some(df) = &self.dflash {
-                df.reset_slot_state(rocm, None, slot.id);
+                df.fork_slot_ring(rocm, None, fork.donor, slot.id, reuse_n, fork.donor_n_past);
             }
         }
     }
@@ -3536,6 +3539,9 @@ impl Model {
         } else {
             Vec::new()
         };
+        if let Some((_, rocm)) = single_ctx {
+            crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_after_draft pos={} eff_max={} nodes={}", pos, eff_max, tree_nodes.len()));
+        }
         let t_after_draft = t0.map(|_| std::time::Instant::now());
 
         let mut used_ngram_fallback = false;
@@ -3649,6 +3655,9 @@ impl Model {
             }
         };
 
+        if let Some((_, rocm)) = single_ctx {
+            crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_after_verify pos={} b_cnt={}", pos, b_cnt));
+        }
         let draft_proposed = tree_nodes.len();
         let draft_depth_max = tree_nodes.iter().map(|n| n.depth).max().unwrap_or(0);
         let mut accepted = 0usize;
@@ -3774,6 +3783,9 @@ impl Model {
         let t_after_verify = t0.map(|_| std::time::Instant::now());
         // Inject the `keep_b` committed tokens (`cur_tok` + accepted drafts) into DFlash2 SWA KV!
         let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+        if let Some((_, rocm)) = single_ctx {
+            crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_before_inject pos={} keep_b={} accepted={}", pos, keep_b, accepted));
+        }
         if let Err(e) = df.inject_kv(single_ctx, t_dual, slot.id, pos, keep_b) {
             drop(step_guard);
             drop(_dual_guard);
