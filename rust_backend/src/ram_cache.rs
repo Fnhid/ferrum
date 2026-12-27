@@ -108,6 +108,15 @@ impl RamEntry {
             // Recurrent state cannot be rewound to a mid-prefix position.
             return 0;
         }
+        // SWA ring snapshot only retains the last ring_cap positions;
+        // rewinding deeper than ring_cap/2 would read overwritten rows
+        // (restore_slot_kv rejects it), so do not claim such a prefix.
+        // Milestone snapshots (every 2048 tok during prefill) cover the
+        // deep-divergence case with a shallower entry instead.
+        let ring_cap = self.layers.iter().map(|l| l.ring_cap as usize).max().unwrap_or(0);
+        if ring_cap > 0 && self.tokens.len() - lcp > ring_cap / 2 {
+            return 0;
+        }
         if lcp < RAM_CACHE_MIN_PREFIX {
             return 0;
         }
@@ -522,6 +531,16 @@ mod tests {
         p3.extend(9000..9300);
         assert_eq!(er.usable_lcp(&p3), 0);
         assert_eq!(er.usable_lcp(&prompt), 600);
+        // Deep partial rewind beyond SWA ring_cap/2 is not claimable;
+        // a milestone entry at the divergence depth covers it instead.
+        let mut es = entry(1, (0..6000).collect(), 10);
+        es.layers[0].ring_cap = 4096;
+        let mut p4: Vec<u32> = (0..3000).collect();
+        p4.extend(20000..23000);
+        assert_eq!(es.usable_lcp(&p4), 0);
+        let mut p5: Vec<u32> = (0..5000).collect();
+        p5.extend(20000..21000);
+        assert_eq!(es.usable_lcp(&p5), 5000);
     }
 
     #[test]

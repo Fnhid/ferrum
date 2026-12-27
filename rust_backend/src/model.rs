@@ -1792,6 +1792,20 @@ impl Model {
                 }
                 slot.n_past += chunk;
                 offset += chunk;
+                // RAM milestone snapshot: a release-time snapshot can only
+                // restore near its full length (SWA ring rewind limit), so
+                // checkpoint every 2048 tokens during prefill to cover
+                // prompts that diverge mid-prefix. No-op when RAM cache is
+                // disabled or the arch is recurrent (guarded inside).
+                if !is_last && self.opts.kv_ram_cache_mb > 0 && !slot.has_recurrent {
+                    let stride = std::env::var("FERRUM_RAM_SNAPSHOT_STRIDE")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(2048);
+                    if stride > 0 && pos0 / stride < slot.n_past / stride {
+                        self.ram_snapshot_slot(slot);
+                    }
+                }
                 if let Some(live) = &slot.live {
                     let proc_tok = (slot.n_prompt_tokens_cache + offset).min(slot.n_prompt_tokens.max(slot.n_past));
                     let elapsed_s = t_prefill0.elapsed().as_secs_f64();
