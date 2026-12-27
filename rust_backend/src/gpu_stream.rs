@@ -142,6 +142,24 @@ pub fn ring_segment_resident(donor_n_past: usize, reuse: usize, window: usize, r
         && donor_n_past - reuse <= ring_cap.saturating_sub(window)
 }
 
+/// Env-gated (`FERRUM_GPU_DEBUG_SYNC=1`) stream-sync checkpoint for bisecting
+/// async launch failures (HIP 719): the first FAIL label names the phase whose
+/// kernels faulted. Off by default; zero cost when unset.
+pub fn debug_sync_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_GPU_DEBUG_SYNC").ok().as_deref() == Some("1"))
+}
+
+pub fn debug_sync_checkpoint(dev: &dyn StreamGpuDevice, label: &str) {
+    if !debug_sync_on() {
+        return;
+    }
+    match dev.raw_stream_sync() {
+        Ok(()) => eprintln!("ferrum-debug-sync ok {}", label),
+        Err(e) => eprintln!("ferrum-debug-sync FAIL {}: {}", label, e),
+    }
+}
+
 pub const MAX_BATCH: usize = 256;
 pub const MAX_LOGIT_B: usize = 16;
 const IN_RING_SLOTS: usize = 4;
@@ -6588,6 +6606,12 @@ impl GpuStreamPlan {
                 }
             }
         };
+        if use_q8 && x_q8.is_null() {
+            // A quantized kernel reading xq from address 0 faults the whole
+            // stream (HIP 719); fail loudly instead of launching it.
+            eprintln!("ferrum-gpu-stream: launch_gemm qtype={} rows={} cols={} b={} with null Q8_1 input; skipping", w.qtype as u32, w.rows, w.cols, b_cnt);
+            return;
+        }
         let mut wp = w.ptr;
         let mut xp = if use_q8 { x_q8 } else { x_f32 };
         let mut yp = y;
@@ -6604,7 +6628,13 @@ impl GpuStreamPlan {
             &mut bc as *mut _ as *mut _,
             &mut os as *mut _ as *mut _,
         ];
+        if debug_sync_on() && b_cnt <= 8 {
+            eprintln!("ferrum-debug-gemm qtype={} rows={} cols={} b={} out_stride={} gx={} gy={} bx={} mapped={} w={:p} x={:p} y={:p} fn={:p}", w.qtype as u32, w.rows, w.cols, b_cnt, out_stride, gx, gy, bx, w.is_mapped, w.ptr, xp, y, fn_ptr);
+        }
         let _ = rocm.raw_launch(fn_ptr, gx, gy, 1, bx, 1, 1, 0, &mut ps);
+        if debug_sync_on() && b_cnt <= 8 {
+            debug_sync_checkpoint(rocm, &format!("gemm qtype={} rows={} cols={} b={}", w.qtype as u32, w.rows, w.cols, b_cnt));
+        }
     }
 
     unsafe fn try_launch_multi4_q4k(
@@ -6676,6 +6706,9 @@ impl GpuStreamPlan {
             &mut r2 as *mut _ as *mut _, &mut r3 as *mut _ as *mut _,
             &mut bc as *mut _ as *mut _,
         ];
+        if debug_sync_on() {
+            eprintln!("ferrum-debug-multi4 cols={} rows=[{},{},{},{}] b={} gx={} gy={} bx={} mapped=[{:?}] w=[{:p},{:p},{:p},{:p}] y=[{:p},{:p},{:p},{:p}] xq={:p} fn={:p}", cols, rs[0], rs[1], rs[2], rs[3], b_cnt, gx, gy, bx, entries.map(|e| e.0.map(|w| w.is_mapped)), wp[0], wp[1], wp[2], wp[3], yp[0], yp[1], yp[2], yp[3], xq_dev, fn_ptr);
+        }
         let _ = rocm.raw_launch(fn_ptr, gx as u32, gy, 1, bx, 1, 1, 0, &mut ps);
         true
     }
@@ -7097,6 +7130,7 @@ impl GpuStreamPlan {
                 &mut ps,
             );
         }
+        debug_sync_checkpoint(rocm, &format!("trunk_gqa b={} split_k={}", b_cnt, split_k));
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.sc.fa_pm;
@@ -12870,9 +12904,11 @@ impl DFlash2Rank {
         b_cnt: usize,
     ) {
         target.launch_quant(dev, self.dflash_feat_dev, self.fc_in_q, b_cnt * self.in_cols_local);
+        debug_sync_checkpoint(dev, &format!("inject_pre_quant b={}", b_cnt));
         if let Some(&wfc) = self.weights.get("fc.weight") {
             target.launch_gemm(dev, wfc, self.dflash_feat_dev, self.fc_in_q, self.block_out, b_cnt, cfg.n_embd);
         }
+        debug_sync_checkpoint(dev, &format!("inject_pre_fc b={} in_cols={} rows={}", b_cnt, self.in_cols_local, cfg.n_embd));
     }
 
     unsafe fn launch_inject_post_ar(
@@ -12903,6 +12939,7 @@ impl DFlash2Rank {
             ];
             let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
+        debug_sync_checkpoint(dev, &format!("inject_post_norm b={}", b_cnt));
         let kv_dim_l = self.n_kv_local * cfg.head_dim;
         let ring_base = (slot_id * self.ring_cap) as i32;
         for l in 0..cfg.n_layers {
@@ -12957,6 +12994,7 @@ impl DFlash2Rank {
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(target.k.qkv_prep_std_kv, (2 * self.n_kv_local) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            debug_sync_checkpoint(dev, &format!("inject_post_layer{} b={} pos0={} fused_kv={}", l, b_cnt, pos0, fused_kv));
         }
     }
 
@@ -13015,7 +13053,11 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.attn_conv_proj.weight", p)),
             self.weights.get(&format!("{}.attn_conv_base", p)),
         ) {
-            target.launch_gemm(dev, wcp, self.norm_buf, std::ptr::null_mut(), self.conv_dyn, b_cnt, wcp.rows);
+            // conv_proj is Q4_K: launch_gemm reads the Q8_1 input, so quantize
+            // norm_buf first. Passing null here made the kernel read xq from
+            // address 0 (hipStreamSynchronize 719 on ROCm).
+            target.launch_quant(dev, self.norm_buf, self.norm_buf_q, b_cnt * d);
+            target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         } else {
@@ -13028,6 +13070,7 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.attn_v.weight", p)),
             self.weights.get(&format!("{}.attn_output.weight", p)),
         ) else { return };
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_norm_conv b={}", l, b_cnt));
         let fused_qkv = target.try_launch_multi4_q4k(
             dev,
             [(Some(wq), self.fa_q), (Some(wk), self.fa_k), (Some(wv), self.fa_v), (None, std::ptr::null_mut())],
@@ -13040,6 +13083,7 @@ impl DFlash2Rank {
             target.launch_gemm(dev, wv, act_f, act_q, self.fa_v, b_cnt, kv_dim_l);
         }
 
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_gemm b={} fused={}", l, b_cnt, fused_qkv));
         let qnw = self.weights.get(&format!("{}.attn_q_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let knw = self.weights.get(&format!("{}.attn_k_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let ring_base = (slot_id * self.ring_cap) as i32;
@@ -13082,6 +13126,7 @@ impl DFlash2Rank {
             let _ = dev.raw_launch(target.k.qkv_prep_std_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
 
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_prep b={} pos0={}", l, b_cnt, pos0));
         let end_pos = pos0 + b_cnt;
         let eff_attend = end_pos.min(cfg.swa_win);
         let group = (self.n_heads_local / self.n_kv_local).max(1);
@@ -13131,6 +13176,7 @@ impl DFlash2Rank {
                 1, 1, 0, &mut ps,
             );
         }
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_gqa b={} pos0={} eff_attend={} split_k={} group={}", l, b_cnt, pos0, eff_attend, split_k, group));
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.fa_pm;
@@ -13153,6 +13199,7 @@ impl DFlash2Rank {
             target.launch_quant(dev, self.fa_out, self.fa_out_q, b_cnt * q_dim_l);
         }
         target.launch_gemm(dev, wo, self.fa_out, self.fa_out_q, self.block_out, b_cnt, d);
+        debug_sync_checkpoint(dev, &format!("draft_attn{}_o_gemm b={}", l, b_cnt));
     }
 
     unsafe fn launch_draft_layer_post_add(
@@ -13202,7 +13249,11 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.ffn_conv_proj.weight", p)),
             self.weights.get(&format!("{}.ffn_conv_base", p)),
         ) {
-            target.launch_gemm(dev, wcp, self.norm_buf, std::ptr::null_mut(), self.conv_dyn, b_cnt, wcp.rows);
+            // conv_proj is Q4_K: launch_gemm reads the Q8_1 input, so quantize
+            // norm_buf first. Passing null here made the kernel read xq from
+            // address 0 (hipStreamSynchronize 719 on ROCm).
+            target.launch_quant(dev, self.norm_buf, self.norm_buf_q, b_cnt * d);
+            target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         } else {
@@ -13588,6 +13639,7 @@ impl DFlash2Engine {
                     rank0.launch_inject_pre_ar(dev, plan, &cpu.cfg, b_cnt);
                     rank0.launch_inject_post_ar(dev, plan, &cpu.cfg, slot_id, pos0, b_cnt);
                 }
+                debug_sync_checkpoint(dev, &format!("inject_kv_done b={} pos0={} slot={}", b_cnt, pos0, slot_id));
                 Ok(())
             }
             DFlash2Inner::DualTp2 { cpu, ranks } => {
@@ -13640,16 +13692,20 @@ impl DFlash2Engine {
                 let (plan, dev) = target_single.ok_or("missing single target for DFlash2 draft")?;
                 dev.set_device_active();
                 rank0.stage_block_input(dev, plan, &cpu.cfg, cur_tok_emb, eff_d);
+                debug_sync_checkpoint(dev, &format!("draft_stage b={} pos={}", b_cnt, cur_pos));
                 unsafe {
                     for l in 0..cpu.cfg.n_layers {
                         rank0.launch_draft_layer_attn(dev, plan, &cpu.cfg, l, slot_id, cur_pos, b_cnt);
                         rank0.launch_draft_layer_post_add(dev, plan, &cpu.cfg, l, "attn", b_cnt);
+                        debug_sync_checkpoint(dev, &format!("draft_layer{}_attn_post b={}", l, b_cnt));
                         rank0.launch_draft_layer_ffn(dev, plan, &cpu.cfg, l, b_cnt);
                         rank0.launch_draft_layer_post_add(dev, plan, &cpu.cfg, l, "ffn", b_cnt);
+                        debug_sync_checkpoint(dev, &format!("draft_layer{}_ffn_post b={}", l, b_cnt));
                     }
                     let ke = rank0
                         .launch_head_and_topk(dev, plan, &cpu.cfg, eff_d, true)
                         .ok_or("DFlash2 launch_topk unsupported for vocab/k")?;
+                    debug_sync_checkpoint(dev, &format!("draft_head_topk eff_d={}", eff_d));
                     dev.raw_stream_sync()?;
                     let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, eff_d * ke);
                     let mut cands = Vec::with_capacity(eff_d);

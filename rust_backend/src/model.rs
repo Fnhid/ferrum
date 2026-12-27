@@ -3543,6 +3543,9 @@ impl Model {
         } else {
             Vec::new()
         };
+        if let Some((_, rocm)) = single_ctx {
+            crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_after_draft pos={} eff_max={} nodes={}", pos, eff_max, tree_nodes.len()));
+        }
         let t_after_draft = t0.map(|_| std::time::Instant::now());
 
         let mut used_ngram_fallback = false;
@@ -3656,6 +3659,9 @@ impl Model {
             }
         };
 
+        if let Some((_, rocm)) = single_ctx {
+            crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_after_verify pos={} b_cnt={}", pos, b_cnt));
+        }
         let draft_proposed = tree_nodes.len();
         let draft_depth_max = tree_nodes.iter().map(|n| n.depth).max().unwrap_or(0);
         let mut accepted = 0usize;
@@ -3781,6 +3787,9 @@ impl Model {
         let t_after_verify = t0.map(|_| std::time::Instant::now());
         // Inject the `keep_b` committed tokens (`cur_tok` + accepted drafts) into DFlash2 SWA KV!
         let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+        if let Some((_, rocm)) = single_ctx {
+            crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_before_inject pos={} keep_b={} accepted={}", pos, keep_b, accepted));
+        }
         if let Err(e) = df.inject_kv(single_ctx, t_dual, slot.id, pos, keep_b) {
             drop(step_guard);
             drop(_dual_guard);

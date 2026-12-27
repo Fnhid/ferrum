@@ -1016,7 +1016,11 @@ impl RocmBackend {
     #[inline]
     pub unsafe fn raw_memset_async(&self, dst: *mut core::ffi::c_void, val: i32, bytes: usize) -> i32 {
         if let Some(ms) = self.api.memset_async {
-            ms(dst, val, bytes, self.stream)
+            let rc = ms(dst, val, bytes, self.stream);
+            if rc != 0 {
+                eprintln!("ferrum-rocm: hipMemsetAsync rc={} dst={:p} val={} bytes={}", rc, dst, val, bytes);
+            }
+            rc
         } else {
             0
         }
@@ -1041,7 +1045,11 @@ impl RocmBackend {
         smem: u32,
         params: &mut [*mut core::ffi::c_void],
     ) -> i32 {
-        (self.api.launch)(func, gx, gy, gz, bx, by, bz, smem, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
+        let rc = (self.api.launch)(func, gx, gy, gz, bx, by, bz, smem, self.stream, params.as_mut_ptr(), std::ptr::null_mut());
+        if rc != 0 {
+            eprintln!("ferrum-rocm: hipModuleLaunchKernel rc={} func={:p} grid=({},{},{}) block=({},{},{}) smem={}", rc, func, gx, gy, gz, bx, by, bz, smem);
+        }
+        rc
     }
 
     pub fn raw_event_create(&self) -> Option<*mut core::ffi::c_void> {
