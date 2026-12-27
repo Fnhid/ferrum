@@ -88,8 +88,8 @@ fn print_help() {
            -np, --parallel N         Number of concurrent KV slots (default: 1)\n\
            -kvu, --kv-unified        Share unified KV pool across slots\n\
            -c, --ctx-size N          Context size (or path to ferrum-server.json)\n\
-           -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | f32 (default: f16)\n\
-           -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | f32 (default: f16)\n\
+           -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | q5_rot | q4_rot | f32 (default: f16)\n\
+           -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | q5_rot | q4_rot | f32 (default: f16)\n\
            --kv-ram-cache-mb N       RAM checkpoint cache for evicted KV prefixes in MiB (default: 0 = off)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::quant::{f16_to_f32, f32_to_f16};
+use crate::quant_opt::{kv_rot_decode, kv_rot_encode, rot_block_bytes};
 
 /// Explicit multi-slot scheduling role affinity.
 /// `Main` anchors cold trajectories on `slot 0`; `Aux` isolates critic, probe,
@@ -73,6 +74,10 @@ pub enum KvQuant {
     F32 = 0,
     F16 = 1,
     Q8_0 = 2,
+    /// 5-bit symmetric group-32 + Hadamard rotation (quant_opt codec).
+    Q5Rot = 3,
+    /// 4-bit symmetric group-32 + Hadamard rotation (quant_opt codec).
+    Q4Rot = 4,
 }
 
 impl KvQuant {
@@ -80,8 +85,56 @@ impl KvQuant {
         match s.trim().to_ascii_lowercase().as_str() {
             "f32" => Self::F32,
             "q8_0" | "q8" => Self::Q8_0,
+            "q5_rot" | "q5+rot" | "q5rot" | "q5" => Self::Q5Rot,
+            "q4_rot" | "q4+rot" | "q4rot" | "q4" => Self::Q4Rot,
             _ => Self::F16,
         }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q5Rot => "q5_rot",
+            Self::Q4Rot => "q4_rot",
+        }
+    }
+    /// Bits for the rotated codec; 0 for non-rotated types.
+    pub fn rot_bits(&self) -> u32 {
+        match self {
+            Self::Q5Rot => 5,
+            Self::Q4Rot => 4,
+            _ => 0,
+        }
+    }
+}
+
+/// GPU KV storage mode shared by K and V pools (gpu_stream kernels):
+/// 0 = f16, 1 = q8_0, 2 = q5+rot, 3 = q4+rot. Mixed ctk/ctv
+/// pairs and head dims the codec cannot tile fall back to f16, matching
+/// the previous q8_0-only behavior. Rotated modes need a power-of-two
+/// head dim (Hadamard) that is a multiple of the 32-wide quant group.
+pub fn kv_gpu_mode(ctk: KvQuant, ctv: KvQuant, head_dim: usize) -> i32 {
+    if ctk != ctv || head_dim < 32 || head_dim % 32 != 0 || head_dim > 256 {
+        return 0;
+    }
+    match ctk {
+        KvQuant::Q8_0 => 1,
+        KvQuant::Q5Rot if head_dim.is_power_of_two() => 2,
+        KvQuant::Q4Rot if head_dim.is_power_of_two() => 3,
+        _ => 0,
+    }
+}
+
+/// Bytes per token row (all KV heads) for a GPU KV mode. Rotated blocks
+/// are f16 scale + packed codes per 32 elems: q5 = 22 B, q4 = 18 B.
+pub fn kv_row_bytes(mode: i32, n_kv_heads: usize, head_dim: usize) -> usize {
+    let blocks = n_kv_heads * (head_dim / 32);
+    match mode {
+        1 => blocks * 34,
+        2 => blocks * 22,
+        3 => blocks * 18,
+        _ => n_kv_heads * head_dim * 2,
     }
 }
 
@@ -89,6 +142,18 @@ pub enum KvVec {
     F32(Vec<f32>),
     F16(Vec<u16>),
     Q8 { scales: Vec<f32>, qs: Vec<i8>, stride: usize },
+    /// Hadamard-rotated q5/q4 (quant_opt codec), encoded per `chunk`
+    /// elements (power of two, multiple of 32); row padded to chunk.
+    Rot { data: Vec<u8>, bits: u32, stride: usize, chunk: usize, row_bytes: usize },
+}
+
+fn rot_chunk(stride: usize) -> usize {
+    for c in [256usize, 128, 64] {
+        if stride % c == 0 {
+            return c;
+        }
+    }
+    32
 }
 
 impl KvVec {
@@ -103,6 +168,13 @@ impl KvVec {
                     qs: vec![0; max_pos * nb * 32],
                     stride,
                 }
+            }
+            KvQuant::Q5Rot | KvQuant::Q4Rot => {
+                let bits = kind.rot_bits();
+                let chunk = rot_chunk(stride);
+                let padded = stride.div_ceil(chunk) * chunk;
+                let row_bytes = padded / 32 * rot_block_bytes(bits);
+                Self::Rot { data: vec![0; max_pos * row_bytes], bits, stride, chunk, row_bytes }
             }
         }
     }
@@ -151,6 +223,23 @@ impl KvVec {
                     }
                 }
             }
+            Self::Rot { data, bits, stride: st, chunk, row_bytes } => {
+                if *st == 0 || (pos + 1) * *row_bytes > data.len() {
+                    return;
+                }
+                let (bits, chunk, row_bytes, st) = (*bits, *chunk, *row_bytes, *st);
+                let mut buf = vec![0.0f32; chunk];
+                let chunk_bytes = chunk / 32 * rot_block_bytes(bits);
+                for (ci, coff) in (0..st).step_by(chunk).enumerate() {
+                    buf.fill(0.0);
+                    let n = chunk.min(st - coff).min(stride.saturating_sub(coff));
+                    if n > 0 {
+                        buf[..n].copy_from_slice(&src[coff..coff + n]);
+                    }
+                    let dst = &mut data[pos * row_bytes + ci * chunk_bytes..pos * row_bytes + (ci + 1) * chunk_bytes];
+                    kv_rot_encode(&buf, bits, dst);
+                }
+            }
         }
     }
 
@@ -186,6 +275,19 @@ impl KvVec {
                 if ds + nb <= dsc.len() && ss + nb <= ssc.len() && dq + nb * 32 <= dqs.len() && sq + nb * 32 <= sqs.len() {
                     dsc[ds..ds + nb].copy_from_slice(&ssc[ss..ss + nb]);
                     dqs[dq..dq + nb * 32].copy_from_slice(&sqs[sq..sq + nb * 32]);
+                }
+            }
+            (
+                Self::Rot { data: d, bits: db, row_bytes: drb, .. },
+                Self::Rot { data: s, bits: sb, row_bytes: srb, .. },
+            ) => {
+                if db != sb || drb != srb || *drb == 0 {
+                    return;
+                }
+                let rb = *drb;
+                let (ds, ss) = (dst_pos * rb, src_pos * rb);
+                if ds + rb <= d.len() && ss + rb <= s.len() {
+                    d[ds..ds + rb].copy_from_slice(&s[ss..ss + rb]);
                 }
             }
             _ => {}
@@ -235,6 +337,26 @@ impl KvVec {
                     let bi = elem / 32;
                     let j = elem % 32;
                     *o = scales[sb + bi] * qs[qb + bi * 32 + j] as f32;
+                }
+            }
+            Self::Rot { data, bits, chunk, row_bytes, .. } => {
+                if *row_bytes == 0 || (pos + 1) * *row_bytes > data.len() {
+                    out.fill(0.0);
+                    return;
+                }
+                let (bits, chunk, row_bytes) = (*bits, *chunk, *row_bytes);
+                let chunk_bytes = chunk / 32 * rot_block_bytes(bits);
+                let mut buf = vec![0.0f32; chunk];
+                let mut done = 0usize;
+                while done < len {
+                    let elem = off + done;
+                    let ci = elem / chunk;
+                    let within = elem % chunk;
+                    let src = &data[pos * row_bytes + ci * chunk_bytes..pos * row_bytes + (ci + 1) * chunk_bytes];
+                    kv_rot_decode(src, bits, &mut buf);
+                    let n = (chunk - within).min(len - done);
+                    out[done..done + n].copy_from_slice(&buf[within..within + n]);
+                    done += n;
                 }
             }
         }
@@ -1298,5 +1420,31 @@ mod tests {
         let (sid2, reuse2, _) = pool.acquire_slot(&prompt2).unwrap();
         assert_eq!(sid2, 1);
         assert_eq!(reuse2, 2560);
+    }
+
+    #[test]
+    fn kv_rot_cpu_vec_roundtrip_and_copy() {
+        for kind in [KvQuant::Q5Rot, KvQuant::Q4Rot] {
+            let mut kv = KvVec::new(kind, 4, 256);
+            let src: Vec<f32> = (0..256).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
+            kv.write(2, &src);
+            let mut out = vec![0.0f32; 128];
+            kv.read_head_into(2, 256, 128, &mut out);
+            let err: f64 = out.iter().zip(&src[128..]).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>() / 128.0;
+            assert!(err < 0.01, "{kind:?} mse={err}");
+            let mut kv2 = KvVec::new(kind, 4, 256);
+            kv2.copy_pos_from(1, &kv, 2, 256);
+            let mut out2 = vec![0.0f32; 128];
+            kv2.read_head_into(1, 256, 128, &mut out2);
+            assert_eq!(out, out2);
+        }
+        assert_eq!(KvQuant::parse("q5_rot"), KvQuant::Q5Rot);
+        assert_eq!(KvQuant::parse("q4+rot"), KvQuant::Q4Rot);
+        assert_eq!(kv_gpu_mode(KvQuant::Q5Rot, KvQuant::Q5Rot, 128), 2);
+        assert_eq!(kv_gpu_mode(KvQuant::Q4Rot, KvQuant::Q4Rot, 256), 3);
+        assert_eq!(kv_gpu_mode(KvQuant::Q5Rot, KvQuant::Q8_0, 128), 0);
+        assert_eq!(kv_gpu_mode(KvQuant::Q5Rot, KvQuant::Q5Rot, 96), 0);
+        assert_eq!(kv_row_bytes(2, 2, 128), 2 * 4 * 22);
+        assert_eq!(kv_row_bytes(3, 2, 128), 2 * 4 * 18);
     }
 }

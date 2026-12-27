@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::gguf::{GgufModelFile, TensorInfo};
-use crate::kv_cache::KvQuant;
+use crate::kv_cache::{kv_gpu_mode, kv_row_bytes as kv_row_bytes_for, KvQuant};
 use crate::model::ModelConfig;
 use crate::quant::GgmlType;
 
@@ -280,6 +280,98 @@ __device__ __forceinline__ int warp_sum_i_all(int v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += FERRUM_SHFL_XOR(v, off);
     return v;
+}
+
+// ---- Hadamard-rotated KV codec (kv_mode 2 = q5+rot, 3 = q4+rot) ----
+// Layout per 32 elems: f16 scale + packed codes (q5 22 B, q4 18 B),
+// identical to quant_opt::kv_rot_encode. Q/K/V head vectors are rotated
+// with H*diag(s) (seed "FERRUMKV") before quantize; attention runs in
+// rotated space and the output is unrotated before the gate.
+__device__ __forceinline__ float kv_rot_sign(int i) {
+    uint64_t z = 0x46455252554D4B56ULL + (uint64_t)i * 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return (z & 1ULL) ? -1.0f : 1.0f;
+}
+
+__device__ __forceinline__ void kv_fwht_buf(float* buf, int hd, int lane) {
+    for (int h = 1; h < hd; h <<= 1) {
+        for (int i = lane; i < hd; i += 32) {
+            if ((i & h) == 0) {
+                float a = buf[i];
+                float b = buf[i + h];
+                buf[i] = a + b;
+                buf[i + h] = a - b;
+            }
+        }
+        __syncwarp();
+    }
+    float s = rsqrtf((float)hd);
+    for (int i = lane; i < hd; i += 32) buf[i] *= s;
+    __syncwarp();
+}
+
+__device__ __forceinline__ void kv_rotate_buf(float* buf, int hd, int lane) {
+    for (int i = lane; i < hd; i += 32) buf[i] *= kv_rot_sign(i);
+    __syncwarp();
+    kv_fwht_buf(buf, hd, lane);
+}
+
+__device__ __forceinline__ void kv_unrotate_buf(float* buf, int hd, int lane) {
+    kv_fwht_buf(buf, hd, lane);
+    for (int i = lane; i < hd; i += 32) buf[i] *= kv_rot_sign(i);
+    __syncwarp();
+}
+
+// Write one rotated head vector (in buf) as q5/q4 blocks at dst.
+__device__ __forceinline__ void kv_write_rot_head(uint8_t* dst, const float* buf, int hd, int kv_mode, int lane) {
+    int bits = (kv_mode == 2) ? 5 : 4;
+    int bb = (kv_mode == 2) ? 22 : 18;
+    float levels = (kv_mode == 2) ? 15.0f : 7.0f;
+    int nb_h = hd / 32;
+    for (int bi = 0; bi < nb_h; ++bi) {
+        float v = buf[bi * 32 + lane];
+        float amax = warp_max_all(v < 0.0f ? -v : v);
+        float d = amax / levels;
+        float id = (amax > 0.0f) ? (levels / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        if (q > (int)levels) q = (int)levels;
+        if (q < -(int)levels) q = -(int)levels;
+        int code = q + (int)levels;
+        uint8_t* blk = dst + bi * bb;
+        if (lane == 0) *(uint16_t*)blk = f32_to_f16(d);
+        // Shuffles must be warp-uniform: compute packed bytes on every
+        // lane first, then let lanes < bb-2 store theirs.
+        if (bits == 4) {
+            int c0 = FERRUM_SHFL(code, (lane & 15) * 2);
+            int c1 = FERRUM_SHFL(code, (lane & 15) * 2 + 1);
+            if (lane < 16) blk[2 + lane] = (uint8_t)(c0 | (c1 << 4));
+        } else {
+            int bitpos = (lane < 20 ? lane : 19) * 8;
+            int elem = bitpos / 5;
+            int shift = bitpos % 5;
+            int c0 = FERRUM_SHFL(code, elem);
+            int c1 = FERRUM_SHFL(code, elem + 1 < 32 ? elem + 1 : 31);
+            int c2 = FERRUM_SHFL(code, elem + 2 < 32 ? elem + 2 : 31);
+            // shift >= 3: the byte also holds the head of code elem+2.
+            int packed = (c0 >> shift) | (c1 << (5 - shift)) | (shift >= 3 ? (c2 << (10 - shift)) : 0);
+            if (lane < 20) blk[2 + lane] = (uint8_t)packed;
+        }
+    }
+}
+
+// Decode element `lane` of one rotated block.
+__device__ __forceinline__ float kv_read_rot_elem(const uint8_t* blk, int kv_mode, int lane) {
+    int bits = (kv_mode == 2) ? 5 : 4;
+    int levels = (kv_mode == 2) ? 15 : 7;
+    int bit = lane * bits;
+    int byte = 2 + bit / 8;
+    int shift = bit % 8;
+    uint32_t w = (uint32_t)blk[byte] >> shift;
+    if (shift + bits > 8) w |= (uint32_t)blk[byte + 1] << (8 - shift);
+    int code = (int)(w & ((1u << bits) - 1u));
+    return f16_to_f32(*(const uint16_t*)blk) * (float)(code - levels);
 }
 
 __device__ __forceinline__ float silu_f(float x) {
@@ -2888,7 +2980,7 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
     uint8_t* __restrict__ k_cache,
     uint8_t* __restrict__ v_cache,
     int n_heads, int n_kv_heads, int hd, int rope_dim, float freq_base, float eps,
-    int pos0, int b_cnt, int kv_is_q8, int q_has_gate, int kv_only
+    int pos0, int b_cnt, int kv_mode, int q_has_gate, int kv_only
 ) {
     int h = (int)blockIdx.x + (kv_only ? n_heads : 0);
     int b = blockIdx.y;
@@ -2928,6 +3020,13 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
             qo[i]        = x0 * cs - x1 * sn;
             qo[i + half] = x0 * sn + x1 * cs;
         }
+        if (kv_mode >= 2) {
+            __shared__ float qbuf[256];
+            for (int i = lane; i < hd; i += 32) qbuf[i] = qo[i];
+            __syncwarp();
+            kv_rotate_buf(qbuf, hd, lane);
+            for (int i = lane; i < hd; i += 32) qo[i] = qbuf[i];
+        }
     } else if (h < n_heads + n_kv_heads) {
         // K head: RMSNorm + IMRoPE + write paged cache (compact 34B Q8_0 = 2B f16 scale + 32B i8)
         int kvh = h - n_heads;
@@ -2954,7 +3053,13 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
             kbuf[i + half] = x0 * sn + x1 * cs;
         }
         __syncwarp();
-        if (kv_is_q8) {
+        if (kv_mode >= 2) {
+            kv_rotate_buf(kbuf, hd, lane);
+            int bb = (kv_mode == 2) ? 22 : 18;
+            size_t row_bytes = (size_t)n_kv_heads * (hd / 32) * bb;
+            uint8_t* dst = k_cache + (size_t)phys_pos * row_bytes + kvh * (hd / 32) * bb;
+            kv_write_rot_head(dst, kbuf, hd, kv_mode, lane);
+        } else if (kv_mode == 1) {
             int nb_h = hd / 32;
             size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
             uint8_t* dst = k_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
@@ -2979,7 +3084,16 @@ extern "C" __global__ void qkv_prep_imrope_kv_k(
         int kvh = h - n_heads - n_kv_heads;
         int kv_dim = n_kv_heads * hd;
         const float* src = v_in + (size_t)b * kv_dim + kvh * hd;
-        if (kv_is_q8) {
+        if (kv_mode >= 2) {
+            __shared__ float vbuf[256];
+            for (int i = lane; i < hd; i += 32) vbuf[i] = src[i];
+            __syncwarp();
+            kv_rotate_buf(vbuf, hd, lane);
+            int bb = (kv_mode == 2) ? 22 : 18;
+            size_t row_bytes = (size_t)n_kv_heads * (hd / 32) * bb;
+            uint8_t* dst = v_cache + (size_t)phys_pos * row_bytes + kvh * (hd / 32) * bb;
+            kv_write_rot_head(dst, vbuf, hd, kv_mode, lane);
+        } else if (kv_mode == 1) {
             int nb_h = hd / 32;
             size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
             uint8_t* dst = v_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
@@ -3017,7 +3131,7 @@ extern "C" __global__ void qkv_prep_std_kv_k(
     uint8_t* __restrict__ k_cache,
     uint8_t* __restrict__ v_cache,
     int n_heads, int n_kv_heads, int hd, int rope_dim, float freq_base, float eps,
-    int pos0, int b_cnt, int kv_is_q8, int rope_mode, int ring_cap, int ring_base,
+    int pos0, int b_cnt, int kv_mode, int rope_mode, int ring_cap, int ring_base,
     uint64_t tree_depths_packed, uint64_t tree_anc_packed
 ) {
     int h = (int)blockIdx.x;
@@ -3075,6 +3189,7 @@ extern "C" __global__ void qkv_prep_std_kv_k(
             }
         }
         __syncthreads();
+        if (kv_mode >= 2) kv_rotate_buf(sbuf, hd, lane);
         for (int i = lane; i < hd; i += 32) qo[i] = sbuf[i];
     } else if (h < n_heads + n_kv_heads) {
         int kvh = h - n_heads;
@@ -3117,7 +3232,13 @@ extern "C" __global__ void qkv_prep_std_kv_k(
             }
         }
         __syncthreads();
-        if (kv_is_q8) {
+        if (kv_mode >= 2) {
+            kv_rotate_buf(sbuf, hd, lane);
+            int bb = (kv_mode == 2) ? 22 : 18;
+            size_t row_bytes = (size_t)n_kv_heads * (hd / 32) * bb;
+            uint8_t* dst = k_cache + (size_t)phys_pos * row_bytes + kvh * (hd / 32) * bb;
+            kv_write_rot_head(dst, sbuf, hd, kv_mode, lane);
+        } else if (kv_mode == 1) {
             int nb_h = hd / 32;
             size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
             uint8_t* dst = k_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
@@ -3141,7 +3262,17 @@ extern "C" __global__ void qkv_prep_std_kv_k(
         int kvh = h - n_heads - n_kv_heads;
         int kv_dim = n_kv_heads * hd;
         const float* src = v_in + (size_t)b * kv_dim + kvh * hd;
-        if (kv_is_q8) {
+        if (kv_mode >= 2) {
+            for (int i = lane; i < hd; i += 32) {
+                sbuf[i] = src[i] + (v_bias ? v_bias[kvh * hd + i] : 0.0f);
+            }
+            __syncthreads();
+            kv_rotate_buf(sbuf, hd, lane);
+            int bb = (kv_mode == 2) ? 22 : 18;
+            size_t row_bytes = (size_t)n_kv_heads * (hd / 32) * bb;
+            uint8_t* dst = v_cache + (size_t)phys_pos * row_bytes + kvh * (hd / 32) * bb;
+            kv_write_rot_head(dst, sbuf, hd, kv_mode, lane);
+        } else if (kv_mode == 1) {
             int nb_h = hd / 32;
             size_t row_bytes = (size_t)n_kv_heads * nb_h * 34;
             uint8_t* dst = v_cache + (size_t)phys_pos * row_bytes + kvh * nb_h * 34;
@@ -3577,7 +3708,7 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     float* __restrict__ part_l,
     float* __restrict__ part_acc,
     float* __restrict__ out_direct,
-    int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_is_q8, int sel_stride,
+    int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_mode, int sel_stride,
     int swa_win, int ring_cap, int ring_base, int non_causal_end,
     uint64_t tree_depths_packed, uint64_t tree_anc_packed
 ) {
@@ -3650,7 +3781,16 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
             int phys_pos = (ring_cap > 0)
                 ? (ring_base + (t % ring_cap))
                 : ((page_table[t >> 8] << 8) | (t & 255));
-            if (kv_is_q8) {
+            if (kv_mode >= 2) {
+                int bb = (kv_mode == 2) ? 22 : 18;
+                size_t rot_stride = (size_t)n_kv_heads * nb_h * bb;
+                const uint8_t* kp = k_cache + (size_t)phys_pos * rot_stride + kvh * nb_h * bb;
+                const uint8_t* vp = v_cache + (size_t)phys_pos * rot_stride + kvh * nb_h * bb;
+                for (int bi = 0; bi < nb_h; ++bi) {
+                    sk_lds[s][bi * 32 + lane] = kv_read_rot_elem(kp + bi * bb, kv_mode, lane);
+                    sv_lds[s][bi * 32 + lane] = kv_read_rot_elem(vp + bi * bb, kv_mode, lane);
+                }
+            } else if (kv_mode == 1) {
                 const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
                 const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
                 for (int d = lane; d < hd; d += 32) {
@@ -3696,6 +3836,32 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
         __syncthreads();
     }
 
+    if (kv_mode >= 2 && split_k == 1) {
+        // Accumulator lives in rotated V space: stage per-warp into LDS
+        // (8 tile rows, so warps go in waves of 8), unrotate, then apply
+        // gate in original space. All warps join the barriers.
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        for (int base_wid = 0; base_wid < n_warps; base_wid += 8) {
+            __syncthreads();
+            if (valid_h && wid >= base_wid && wid < base_wid + 8) {
+                int row = wid - base_wid;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    int d = k * 32 + lane;
+                    if (k < per_lane && d < hd) sv_lds[row][d] = acc[k] * inv_l;
+                }
+                __syncwarp();
+                kv_unrotate_buf(sv_lds[row], hd, lane);
+                float* od = out_direct + ((size_t)b * n_heads + h) * hd;
+                const float* gd = gate_all ? (gate_all + ((size_t)b * n_heads + h) * hd) : nullptr;
+                for (int d = lane; d < hd; d += 32) {
+                    float gm = gd ? sigmoid_f(gd[d]) : 1.0f;
+                    od[d] = sv_lds[row][d] * gm;
+                }
+            }
+        }
+        return;
+    }
     if (!valid_h) return;
     if (split_k == 1) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
@@ -3728,7 +3894,7 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
     const float* __restrict__ gate_all,
     float* __restrict__ out,
     block_q8_1* __restrict__ out_q,
-    int n_heads, int hd, int split_k
+    int n_heads, int hd, int split_k, int kv_mode
 ) {
     int h = blockIdx.x;
     int b = blockIdx.y;
@@ -3755,6 +3921,22 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
         }
     }
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    if (kv_mode >= 2) {
+        __shared__ float abuf[256];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int d = k * 32 + lane;
+            if (k < per_lane && d < hd) abuf[d] = acc[k] * inv_l;
+        }
+        __syncwarp();
+        kv_unrotate_buf(abuf, hd, lane);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int d = k * 32 + lane;
+            if (k < per_lane && d < hd) acc[k] = abuf[d];
+        }
+        inv_l = 1.0f;
+    }
     float* od = out + ((size_t)b * n_heads + h) * hd;
     const float* gd = gate_all ? (gate_all + ((size_t)b * n_heads + h) * hd) : nullptr;
     if (out_q != nullptr && (hd & 31) == 0 && hd <= 256) {
@@ -5144,7 +5326,7 @@ pub struct GpuStreamPlan {
     ev_b: Option<*mut core::ffi::c_void>,
     ev_in_done: [*mut core::ffi::c_void; IN_RING_SLOTS],
     in_ring_seq: AtomicUsize,
-    kv_is_q8: bool,
+    kv_mode: i32,
     kv_row_bytes: usize,
     slot_ctx: usize,
     hc_dim: usize,
@@ -5177,6 +5359,37 @@ pub struct PrefillChunkGuard<'a> {
 }
 
 #[inline]
+/// Effective prefill GEMM path from FERRUM_PREFILL_PATH (set by --auto
+/// or the user). No FP8 WMMA kernel exists yet, so fp8-wmma resolves to
+/// the INT8 dp4a W4A8 tiled GEMM (auto_tune::PrefillPath::effective).
+fn prefill_path_effective() -> crate::auto_tune::PrefillPath {
+    static PATH: std::sync::OnceLock<crate::auto_tune::PrefillPath> = std::sync::OnceLock::new();
+    *PATH.get_or_init(|| {
+        let req = std::env::var("FERRUM_PREFILL_PATH").unwrap_or_default();
+        let want = crate::auto_tune::PrefillPath::parse(&req);
+        let eff = want.effective(false, true);
+        if want != eff {
+            eprintln!(
+                "ferrum: FERRUM_PREFILL_PATH={} has no FP8 WMMA kernel on this build; using {} (dp4a W4A8 tiled GEMM)",
+                want.label(), eff.label()
+            );
+        } else if eff.forces_b32() {
+            eprintln!("ferrum: prefill path {} (dp4a W4A8, b32 tile forced)", eff.label());
+        }
+        eff
+    })
+}
+
+/// b32 prefill tile: forced by an explicit int8/fp8 prefill path,
+/// otherwise on unless FERRUM_PREFILL_B32=0.
+fn prefill_b32_enabled() -> bool {
+    if prefill_path_effective().forces_b32() {
+        return true;
+    }
+    static B32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B32.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok().as_deref() != Some("0"))
+}
+
 fn choose_gqa_split_k(eff_attend: usize, base_ctas: usize, max_sk: usize) -> usize {
     if max_sk <= 1 || eff_attend < 32 {
         return 1;
@@ -5394,16 +5607,15 @@ impl GpuStreamPlan {
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
-        let kv_is_q8 = ctk == KvQuant::Q8_0
-            && ctv == KvQuant::Q8_0
-            && cfg.head_dim >= 32
-            && cfg.head_dim % 32 == 0;
+        let kv_mode = kv_gpu_mode(ctk, ctv, cfg.head_dim);
+        if (ctk.rot_bits() > 0 || ctv.rot_bits() > 0) && kv_mode < 2 {
+            eprintln!(
+                "ferrum: rotated KV ({}/{}) needs matching ctk=ctv and power-of-two head_dim in 32..=256 (got {}); falling back to f16 KV",
+                ctk.label(), ctv.label(), cfg.head_dim
+            );
+        }
         let kv_dim = cfg.kv_dim();
-        let kv_row_bytes = if kv_is_q8 {
-            cfg.n_kv_heads * (cfg.head_dim / 32) * 34
-        } else {
-            kv_dim * 2
-        };
+        let kv_row_bytes = kv_row_bytes_for(kv_mode, cfg.n_kv_heads, cfg.head_dim);
 
         // 1. Allocate ONE unified paged KV + QSA pool across all slots (`-kvu` reclaims ~792 MiB VRAM!),
         //    per-slot recurrent states, and ONE shared rollback snapshot pair!
@@ -5858,7 +6070,7 @@ impl GpuStreamPlan {
             ext_wddm_bytes as f64 / (1024.0 * 1024.0),
             vram_moe_set.len(),
             pcie_moe_set.len(),
-            if kv_is_q8 { "q8_0" } else { "f16" },
+            match kv_mode { 1 => "q8_0", 2 => "q5_rot", 3 => "q4_rot", _ => "f16" },
             total_pages,
             KV_PAGE_SIZE,
             qsa_layers,
@@ -5919,7 +6131,7 @@ impl GpuStreamPlan {
             prefill_snap: Mutex::new(None),
             snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, ev_in_done,
             in_ring_seq: AtomicUsize::new(0),
-            kv_is_q8,
+            kv_mode,
             kv_row_bytes,
             slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin,
             local_cfg: lcfg_owned,
@@ -6121,11 +6333,7 @@ impl GpuStreamPlan {
 
 
     fn kv_row_bytes_local(&self) -> usize {
-        if self.kv_is_q8 {
-            self.local_cfg.n_kv_heads * (self.local_cfg.head_dim / 32) * 34
-        } else {
-            self.local_cfg.kv_dim() * 2
-        }
+        kv_row_bytes_for(self.kv_mode, self.local_cfg.n_kv_heads, self.local_cfg.head_dim)
     }
 
     /// Copy this rank's KV for `sid`/`n_tokens` to host RAM blobs.
@@ -6709,10 +6917,10 @@ impl GpuStreamPlan {
     ) {
         let use_b8 = b_cnt >= 5;
         let use_b16 = b_cnt >= 9;
-        // Prefill-sized batches: N_TILE=32 halves weight re-reads vs b16 (opt out with FERRUM_PREFILL_B32=0).
-        static PREFILL_B32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let use_b32 = b_cnt > 16
-            && *PREFILL_B32.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok().as_deref() != Some("0"));
+        // Prefill-sized batches: N_TILE=32 halves weight re-reads vs b16.
+        // FERRUM_PREFILL_PATH=int8-w4a8/fp8-wmma forces it; default path
+        // opts out with FERRUM_PREFILL_B32=0.
+        let use_b32 = b_cnt > 16 && prefill_b32_enabled();
         let (fn_ptr, use_q8, gx, gy, bx) = match w.qtype {
             GgmlType::IQ4XS => {
                 if use_b8 { (self.k.gemm_iq4_xs_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
@@ -6839,9 +7047,7 @@ impl GpuStreamPlan {
         if present < 2 || b_cnt == 0 {
             return false;
         }
-        static PREFILL_B32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let use_b32 = b_cnt > 16
-            && *PREFILL_B32.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok().as_deref() != Some("0"));
+        let use_b32 = b_cnt > 16 && prefill_b32_enabled();
         let (fn_ptr, m_tile, gy, bx) = if b_cnt == 1 && cols <= 10240 {
             (self.k.qkvg_q4_k_b1_lds, 8usize, 1u32, 256u32)
         } else if use_b32 {
@@ -7096,7 +7302,7 @@ impl GpuStreamPlan {
             let mut ep = cfg.rms_eps;
             let mut p0 = pos0 as i32;
             let mut bc = b_cnt as i32;
-            let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut q8f = self.kv_mode;
             let mut qhg = q_has_gate;
             let mut kvo = if kv_only { 1i32 } else { 0i32 };
             let mut ps: [*mut core::ffi::c_void; 21] = [
@@ -7274,7 +7480,7 @@ impl GpuStreamPlan {
             let mut hd = cfg.head_dim as i32;
             let mut p0 = pos0 as i32;
             let mut ski = split_k as i32;
-            let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut q8f = self.kv_mode;
             let mut sel_st = self.sc.qsa_sel_stride as i32;
             let mut swa0 = 0i32;
             let mut rcap0 = 0i32;
@@ -7317,10 +7523,12 @@ impl GpuStreamPlan {
             let mut nh = cfg.n_heads as i32;
             let mut hd = cfg.head_dim as i32;
             let mut ski = split_k as i32;
-            let mut ps: [*mut core::ffi::c_void; 9] = [
+            let mut kvm = self.kv_mode;
+            let mut ps: [*mut core::ffi::c_void; 10] = [
                 &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
                 &mut gp as *mut _ as *mut _, &mut od as *mut _ as *mut _, &mut oqp as *mut _ as *mut _,
                 &mut nh as *mut _ as *mut _, &mut hd as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+                &mut kvm as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
@@ -7466,7 +7674,7 @@ impl GpuStreamPlan {
             let mut ep = cfg.rms_eps;
             let mut p0 = pos0 as i32;
             let mut bc = b_cnt as i32;
-            let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut q8f = self.kv_mode;
             let mut rm = rope_mode;
             let mut rcap = ring_cap;
             let mut rbase = ring_base;
@@ -7511,7 +7719,7 @@ impl GpuStreamPlan {
             let mut hd = cfg.head_dim as i32;
             let mut p0 = pos0 as i32;
             let mut ski = split_k as i32;
-            let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut q8f = self.kv_mode;
             let mut sel_st = 0i32;
             let mut swa = slp.swa_win as i32;
             let mut rcap = ring_cap;
@@ -7554,10 +7762,12 @@ impl GpuStreamPlan {
             let mut nh = cfg.n_heads as i32;
             let mut hd = cfg.head_dim as i32;
             let mut ski = split_k as i32;
-            let mut ps: [*mut core::ffi::c_void; 9] = [
+            let mut kvm = self.kv_mode;
+            let mut ps: [*mut core::ffi::c_void; 10] = [
                 &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
                 &mut gp as *mut _ as *mut _, &mut od as *mut _ as *mut _, &mut oqp as *mut _ as *mut _,
                 &mut nh as *mut _ as *mut _, &mut hd as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+                &mut kvm as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
@@ -13281,10 +13491,12 @@ impl DFlash2Rank {
             let mut nh = self.n_heads_local as i32;
             let mut hd = cfg.head_dim as i32;
             let mut ski = split_k as i32;
-            let mut ps: [*mut core::ffi::c_void; 9] = [
+            let mut kvm = if self.kv_is_q8 { 1i32 } else { 0i32 };
+            let mut ps: [*mut core::ffi::c_void; 10] = [
                 &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
                 &mut nullp as *mut _ as *mut _, &mut od as *mut _ as *mut _, &mut oqp as *mut _ as *mut _,
                 &mut nh as *mut _ as *mut _, &mut hd as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+                &mut kvm as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(target.k.gqa_splitk_reduce, self.n_heads_local as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
@@ -14804,6 +15016,263 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rotated_kv_q5_q4_gpu_matches_f16_within_quant_error() {
+        use crate::hybrid::{BackendChoice, HybridEngine};
+        use crate::kv_cache::KvQuant;
+        use crate::model::{LoadOptions, Model};
+
+        let probe = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        if probe.gpu.as_ref().and_then(|g| g.as_stream_device()).is_none() {
+            return;
+        }
+        drop(probe);
+        let path = std::env::temp_dir().join("ferrum_rot_kv_mini_glimmer.gguf");
+        std::fs::write(&path, build_mini_muse_glimmer_dual_gpu_gguf()).unwrap();
+        let seq: Vec<u32> = (5..29).collect();
+
+        let run = |ct: KvQuant| -> Vec<f32> {
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 1;
+            opts.unified_kv = true;
+            opts.n_ctx = 128;
+            opts.ctk = ct;
+            opts.ctv = ct;
+            let m = Model::load(&path, HybridEngine::init(BackendChoice::Auto, None, 2, None), opts, None).unwrap();
+            assert!(m.has_gpu_stream(), "expected stream engine for {ct:?}");
+            let mut pool = m.new_kv_pool();
+            let (sd, rd, _) = pool.acquire_slot(&seq[..22]).unwrap();
+            m.notify_slot_acquired(sd, rd);
+            let (_, _, l_pre) = m.eval_tokens_prefill_with_params(&mut pool.slots[sd], &seq[..22], None, true, false);
+            let l_step = m.forward_token(&mut pool.slots[sd], seq[22], 22);
+            assert!(l_pre.iter().all(|v| v.is_finite()) && l_step.iter().all(|v| v.is_finite()));
+            [l_pre, l_step].concat()
+        };
+
+        let l_f16 = run(KvQuant::F16);
+        for (ct, bound) in [(KvQuant::Q8_0, 0.05f32), (KvQuant::Q5Rot, 0.5), (KvQuant::Q4Rot, 1.5)] {
+            let l = run(ct);
+            let diff = l_f16.iter().zip(l.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < bound, "{ct:?} logits max diff vs f16 = {diff} (bound {bound})");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rotated_kv_imrope_prep_decode_gpu_matches_cpu() {
+        // Direct kernel test of the Qwen4 full-attention (IMRoPE) prep +
+        // paged decode + split-K reduce with q5/q4 rotated KV vs a CPU
+        // f32 attention reference (head_dim=128, the real qwen4 shape).
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let (n_heads, n_kv, hd, rope_dim, b_cnt) = (4usize, 2usize, 128usize, 64usize, 6usize);
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let mut rng = 0x51ab_3c9du32;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.7
+        };
+        let q_in: Vec<f32> = (0..b_cnt * q_dim).map(|_| rf()).collect();
+        let k_in: Vec<f32> = (0..b_cnt * kv_dim).map(|_| rf()).collect();
+        let v_in: Vec<f32> = (0..b_cnt * kv_dim).map(|_| rf()).collect();
+
+        // CPU reference: RMSNorm (no weight) + IMRoPE on Q/K, raw V.
+        let eps = 1e-5f32;
+        let freq_base = 10000.0f32;
+        let prep = |src: &[f32], dim: usize, pos: usize, h: usize| -> Vec<f32> {
+            let x = &src[pos * dim + h * hd..pos * dim + (h + 1) * hd];
+            let inv = ((x.iter().map(|v| v * v).sum::<f32>() / hd as f32) + eps).sqrt().recip();
+            let mut y: Vec<f32> = x.iter().map(|v| v * inv).collect();
+            let half = rope_dim / 2;
+            for i in 0..half {
+                let theta = pos as f32 * freq_base.powf(-2.0 * i as f32 / rope_dim as f32);
+                let (sn, cs) = theta.sin_cos();
+                let (x0, x1) = (y[i], y[i + half]);
+                y[i] = x0 * cs - x1 * sn;
+                y[i + half] = x0 * sn + x1 * cs;
+            }
+            y
+        };
+        // Reference per kv_mode: rotated modes apply the CPU codec to
+        // K/V so the GPU layout is checked exactly, not just bounded.
+        let make_ref = |kv_mode: i32| -> Vec<f32> {
+            let codec = |x: &[f32]| -> Vec<f32> {
+                if kv_mode < 2 {
+                    return x.to_vec();
+                }
+                let bits = if kv_mode == 2 { 5 } else { 4 };
+                let mut enc = vec![0u8; hd / 32 * crate::quant_opt::rot_block_bytes(bits)];
+                crate::quant_opt::kv_rot_encode(x, bits, &mut enc);
+                let mut dec = vec![0.0f32; hd];
+                crate::quant_opt::kv_rot_decode(&enc, bits, &mut dec);
+                dec
+            };
+            let mut ref_out = vec![0.0f32; b_cnt * q_dim];
+            for b in 0..b_cnt {
+                for h in 0..n_heads {
+                    let q = prep(&q_in, q_dim, b, h);
+                    let kvh = h / (n_heads / n_kv);
+                    let mut scores = Vec::new();
+                    for tpos in 0..=b {
+                        let k = codec(&prep(&k_in, kv_dim, tpos, kvh));
+                        scores.push(q.iter().zip(k.iter()).map(|(a, c)| a * c).sum::<f32>() / (hd as f32).sqrt());
+                    }
+                    let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
+                    let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    for d in 0..hd {
+                        let mut acc = 0.0f32;
+                        for tpos in 0..=b {
+                            acc += exps[tpos] / denom * codec(&v_in[tpos * kv_dim + kvh * hd..tpos * kv_dim + (kvh + 1) * hd])[d];
+                        }
+                        ref_out[b * q_dim + h * hd + d] = acc;
+                    }
+                }
+            }
+            ref_out
+        };
+        let fn_prep = dev.module_get_fn(module, "qkv_prep_imrope_kv_k").unwrap();
+        let fn_dec = dev.module_get_fn(module, "gqa_paged_shared_decode_k").unwrap();
+        let fn_red = dev.module_get_fn(module, "gqa_splitk_reduce_gate_k").unwrap();
+        for (kv_mode, bound) in [(0i32, 2e-3f32), (1, 0.02), (2, 0.01), (3, 0.01)] {
+            let ref_out = make_ref(kv_mode);
+            for split_k in [1usize, 3] {
+                unsafe {
+                    let row_bytes = crate::kv_cache::kv_row_bytes(kv_mode, n_kv, hd);
+                    let q_dev = dev.raw_alloc_dev(q_in.len() * 4).unwrap();
+                    let k_dev = dev.raw_alloc_dev(k_in.len() * 4).unwrap();
+                    let v_dev = dev.raw_alloc_dev(v_in.len() * 4).unwrap();
+                    assert_eq!(dev.raw_h2d_async(q_dev, q_in.as_ptr() as *const _, q_in.len() * 4), 0);
+                    assert_eq!(dev.raw_h2d_async(k_dev, k_in.as_ptr() as *const _, k_in.len() * 4), 0);
+                    assert_eq!(dev.raw_h2d_async(v_dev, v_in.as_ptr() as *const _, v_in.len() * 4), 0);
+                    let pt: Vec<i32> = vec![0; 4];
+                    let pt_dev = dev.raw_alloc_dev(16).unwrap();
+                    assert_eq!(dev.raw_h2d_async(pt_dev, pt.as_ptr() as *const _, 16), 0);
+                    let (qo_host, qo_dev) = dev.raw_alloc_mapped(b_cnt * q_dim * 4).unwrap();
+                    let gate_dev = dev.raw_alloc_dev(b_cnt * q_dim * 4).unwrap();
+                    let kc_dev = dev.raw_alloc_dev(256 * row_bytes).unwrap();
+                    let vc_dev = dev.raw_alloc_dev(256 * row_bytes).unwrap();
+                    let nullp: *mut core::ffi::c_void = std::ptr::null_mut();
+                    let (mut a_qg, mut a_ki, mut a_vi) = (q_dev, k_dev, v_dev);
+                    let (mut a_qnw, mut a_knw) = (nullp, nullp);
+                    let mut a_pt = pt_dev;
+                    let mut a_qo = qo_dev;
+                    let mut a_go = gate_dev;
+                    let (mut a_kc, mut a_vc) = (kc_dev, vc_dev);
+                    let (mut nh, mut nkv, mut hdi, mut rd) =
+                        (n_heads as i32, n_kv as i32, hd as i32, rope_dim as i32);
+                    let (mut fb, mut ep) = (freq_base, eps);
+                    let (mut p0, mut bc, mut kvm, mut qhg, mut kvo) = (0i32, b_cnt as i32, kv_mode, 0i32, 0i32);
+                    let mut ps = [
+                        &mut a_qg as *mut _ as *mut core::ffi::c_void,
+                        &mut a_ki as *mut _ as *mut core::ffi::c_void,
+                        &mut a_vi as *mut _ as *mut core::ffi::c_void,
+                        &mut a_qnw as *mut _ as *mut core::ffi::c_void,
+                        &mut a_knw as *mut _ as *mut core::ffi::c_void,
+                        &mut a_pt as *mut _ as *mut core::ffi::c_void,
+                        &mut a_qo as *mut _ as *mut core::ffi::c_void,
+                        &mut a_go as *mut _ as *mut core::ffi::c_void,
+                        &mut a_kc as *mut _ as *mut core::ffi::c_void,
+                        &mut a_vc as *mut _ as *mut core::ffi::c_void,
+                        &mut nh as *mut _ as *mut core::ffi::c_void,
+                        &mut nkv as *mut _ as *mut core::ffi::c_void,
+                        &mut hdi as *mut _ as *mut core::ffi::c_void,
+                        &mut rd as *mut _ as *mut core::ffi::c_void,
+                        &mut fb as *mut _ as *mut core::ffi::c_void,
+                        &mut ep as *mut _ as *mut core::ffi::c_void,
+                        &mut p0 as *mut _ as *mut core::ffi::c_void,
+                        &mut bc as *mut _ as *mut core::ffi::c_void,
+                        &mut kvm as *mut _ as *mut core::ffi::c_void,
+                        &mut qhg as *mut _ as *mut core::ffi::c_void,
+                        &mut kvo as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(fn_prep, (n_heads + 2 * n_kv) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps), 0);
+
+                    let (out_host, out_dev) = dev.raw_alloc_mapped(b_cnt * q_dim * 4).unwrap();
+                    let pm_dev = dev.raw_alloc_dev(b_cnt * n_heads * split_k * 4).unwrap();
+                    let pl_dev = dev.raw_alloc_dev(b_cnt * n_heads * split_k * 4).unwrap();
+                    let pa_dev = dev.raw_alloc_dev(b_cnt * n_heads * split_k * hd * 4).unwrap();
+                    let (mut d_q, mut d_kc, mut d_vc, mut d_gate, mut d_pt) = (qo_dev, kc_dev, vc_dev, nullp, pt_dev);
+                    let (mut d_sel, mut d_slen) = (nullp, nullp);
+                    let (mut d_pm, mut d_pl, mut d_pa, mut d_od) = (pm_dev, pl_dev, pa_dev, out_dev);
+                    let (mut d_nh, mut d_nkv, mut d_hd, mut d_p0, mut d_sk, mut d_kvm) =
+                        (n_heads as i32, n_kv as i32, hd as i32, 0i32, split_k as i32, kv_mode);
+                    let (mut d_selst, mut d_swa, mut d_rcap, mut d_rbase, mut d_nce) = (0i32, 0i32, 0i32, 0i32, 0i32);
+                    let (mut d_td, mut d_ta) = (0u64, 0u64);
+                    let mut dps = [
+                        &mut d_q as *mut _ as *mut core::ffi::c_void,
+                        &mut d_kc as *mut _ as *mut core::ffi::c_void,
+                        &mut d_vc as *mut _ as *mut core::ffi::c_void,
+                        &mut d_gate as *mut _ as *mut core::ffi::c_void,
+                        &mut d_pt as *mut _ as *mut core::ffi::c_void,
+                        &mut d_sel as *mut _ as *mut core::ffi::c_void,
+                        &mut d_slen as *mut _ as *mut core::ffi::c_void,
+                        &mut d_pm as *mut _ as *mut core::ffi::c_void,
+                        &mut d_pl as *mut _ as *mut core::ffi::c_void,
+                        &mut d_pa as *mut _ as *mut core::ffi::c_void,
+                        &mut d_od as *mut _ as *mut core::ffi::c_void,
+                        &mut d_nh as *mut _ as *mut core::ffi::c_void,
+                        &mut d_nkv as *mut _ as *mut core::ffi::c_void,
+                        &mut d_hd as *mut _ as *mut core::ffi::c_void,
+                        &mut d_p0 as *mut _ as *mut core::ffi::c_void,
+                        &mut d_sk as *mut _ as *mut core::ffi::c_void,
+                        &mut d_kvm as *mut _ as *mut core::ffi::c_void,
+                        &mut d_selst as *mut _ as *mut core::ffi::c_void,
+                        &mut d_swa as *mut _ as *mut core::ffi::c_void,
+                        &mut d_rcap as *mut _ as *mut core::ffi::c_void,
+                        &mut d_rbase as *mut _ as *mut core::ffi::c_void,
+                        &mut d_nce as *mut _ as *mut core::ffi::c_void,
+                        &mut d_td as *mut _ as *mut core::ffi::c_void,
+                        &mut d_ta as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    let group = n_heads / n_kv;
+                    assert_eq!(dev.raw_launch(fn_dec, n_kv as u32, split_k as u32, b_cnt as u32, (group.max(8) * 32) as u32, 1, 1, 0, &mut dps), 0);
+                    if split_k > 1 {
+                        let (mut r_pm, mut r_pl, mut r_pa, mut r_gate, mut r_od, mut r_oq) =
+                            (pm_dev, pl_dev, pa_dev, nullp, out_dev, nullp);
+                        let (mut r_nh, mut r_hd, mut r_sk, mut r_kvm) =
+                            (n_heads as i32, hd as i32, split_k as i32, kv_mode);
+                        let mut rps = [
+                            &mut r_pm as *mut _ as *mut core::ffi::c_void,
+                            &mut r_pl as *mut _ as *mut core::ffi::c_void,
+                            &mut r_pa as *mut _ as *mut core::ffi::c_void,
+                            &mut r_gate as *mut _ as *mut core::ffi::c_void,
+                            &mut r_od as *mut _ as *mut core::ffi::c_void,
+                            &mut r_oq as *mut _ as *mut core::ffi::c_void,
+                            &mut r_nh as *mut _ as *mut core::ffi::c_void,
+                            &mut r_hd as *mut _ as *mut core::ffi::c_void,
+                            &mut r_sk as *mut _ as *mut core::ffi::c_void,
+                            &mut r_kvm as *mut _ as *mut core::ffi::c_void,
+                        ];
+                        assert_eq!(dev.raw_launch(fn_red, n_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut rps), 0);
+                    }
+                    dev.raw_stream_sync().unwrap();
+                    let out = std::slice::from_raw_parts(out_host as *const f32, b_cnt * q_dim);
+                    let (diff, di) = ref_out.iter().zip(out.iter()).enumerate()
+                        .map(|(i, (a, b))| ((a - b).abs(), i))
+                        .fold((0.0f32, 0usize), |acc, x| if x.0 > acc.0 { x } else { acc });
+                    assert!(diff < bound, "kv_mode={kv_mode} split_k={split_k} max diff {diff} >= {bound} at idx {di} (b={} h={} d={}) ref={} got={}",
+                        di / q_dim, (di % q_dim) / hd, di % hd, ref_out[di], out[di]);
+                    let _ = qo_host;
+                    dev.raw_free_host(out_host);
+                    dev.raw_free_host(qo_host);
+                    for ptr in [q_dev, k_dev, v_dev, pt_dev, gate_dev, kc_dev, vc_dev, pm_dev, pl_dev, pa_dev] {
+                        dev.raw_free_dev(ptr);
+                    }
+                }
+            }
+        }
+        dev.module_unload(module);
     }
 
     fn build_mini_dflash2_gguf(embd: usize, vocab: usize) -> Vec<u8> {

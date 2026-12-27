@@ -107,8 +107,7 @@ fn detect_ram() -> (u64, u64) {
 pub enum KvChoice {
     F16,
     Q8_0,
-    /// 5-bit + Hadamard rotation (quant_opt codec; GPU wiring pending,
-    /// applied as Q8_0 until the attention path lands).
+    /// 5-bit + Hadamard rotation (quant_opt codec, gpu_stream wired).
     Q5Rot,
     Q4Rot,
 }
@@ -118,8 +117,8 @@ impl KvChoice {
         match self {
             Self::F16 => 2.0,
             Self::Q8_0 => 1.0625, // 34B / 32 elems
-            Self::Q5Rot => 0.65625,
-            Self::Q4Rot => 0.53125,
+            Self::Q5Rot => 0.6875, // 22B / 32 elems
+            Self::Q4Rot => 0.5625, // 18B / 32 elems
         }
     }
     pub fn label(&self) -> &'static str {
@@ -130,11 +129,14 @@ impl KvChoice {
             Self::Q4Rot => "q4+rot",
         }
     }
-    /// Type actually applied to LoadOptions today.
+    /// Type actually applied to LoadOptions (gpu_stream attention is
+    /// wired for rotated q5/q4; see kv_cache::kv_gpu_mode).
     pub fn applied_label(&self) -> &'static str {
         match self {
             Self::F16 => "f16",
-            _ => "q8_0",
+            Self::Q8_0 => "q8_0",
+            Self::Q5Rot => "q5_rot",
+            Self::Q4Rot => "q4_rot",
         }
     }
 }
@@ -153,6 +155,30 @@ impl PrefillPath {
             Self::Int8W4A8 => "int8-w4a8",
             Self::Default => "default",
         }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fp8-wmma" | "fp8" => Self::Fp8Wmma,
+            "int8-w4a8" | "int8" | "w4a8" => Self::Int8W4A8,
+            _ => Self::Default,
+        }
+    }
+    /// Path the GEMM dispatch can actually run. There is no FP8 WMMA
+    /// kernel yet (sm_75 has no FP8 tensor cores; ROCm gfx12 WMMA FP8
+    /// needs a new kernel + weight repack), so an FP8 request resolves
+    /// to the INT8 dp4a W4A8 tiled GEMM when available.
+    pub fn effective(&self, fp8_kernel: bool, int8_kernel: bool) -> Self {
+        match self {
+            Self::Fp8Wmma if fp8_kernel => Self::Fp8Wmma,
+            Self::Fp8Wmma | Self::Int8W4A8 if int8_kernel => Self::Int8W4A8,
+            Self::Fp8Wmma | Self::Int8W4A8 => Self::Default,
+            Self::Default => Self::Default,
+        }
+    }
+    /// Whether the b32 prefill tile is forced on (explicit INT8/FP8
+    /// request) vs. following the FERRUM_PREFILL_B32 opt-out.
+    pub fn forces_b32(&self) -> bool {
+        !matches!(self, Self::Default)
     }
 }
 
@@ -517,5 +543,30 @@ mod tests {
         assert_eq!(p.prefill, PrefillPath::Fp8Wmma, "Ada has FP8");
         assert_eq!(p.kv_ram_cache_mb, 0);
         assert_ne!(cands[p.candidate].label, "model-Q8_0.gguf");
+    }
+
+    #[test]
+    fn kv_choice_applied_labels_are_real() {
+        assert_eq!(KvChoice::Q5Rot.applied_label(), "q5_rot");
+        assert_eq!(KvChoice::Q4Rot.applied_label(), "q4_rot");
+        assert_eq!(KvChoice::Q8_0.applied_label(), "q8_0");
+        assert!((KvChoice::Q5Rot.bytes_per_elem() - 22.0 / 32.0).abs() < 1e-9);
+        assert!((KvChoice::Q4Rot.bytes_per_elem() - 18.0 / 32.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prefill_path_selection() {
+        assert_eq!(PrefillPath::parse("fp8-wmma"), PrefillPath::Fp8Wmma);
+        assert_eq!(PrefillPath::parse("int8-w4a8"), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::parse(""), PrefillPath::Default);
+        assert_eq!(PrefillPath::parse("bogus"), PrefillPath::Default);
+        // No FP8 kernel today: FP8 request falls back to INT8 W4A8.
+        assert_eq!(PrefillPath::Fp8Wmma.effective(false, true), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::Fp8Wmma.effective(true, true), PrefillPath::Fp8Wmma);
+        assert_eq!(PrefillPath::Fp8Wmma.effective(false, false), PrefillPath::Default);
+        assert_eq!(PrefillPath::Int8W4A8.effective(false, true), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::Default.effective(true, true), PrefillPath::Default);
+        assert!(PrefillPath::Int8W4A8.forces_b32());
+        assert!(!PrefillPath::Default.forces_b32());
     }
 }

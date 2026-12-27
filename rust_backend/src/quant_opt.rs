@@ -338,6 +338,91 @@ pub fn allocate_mixed_precision(
     choice
 }
 
+
+// ---------------------------------------------------------------------------
+// Rotated KV codec (GPU/CPU shared layout)
+// ---------------------------------------------------------------------------
+//
+// One head vector (power-of-two length, multiple of 32) is Hadamard-rotated
+// with the fixed seed below, then symmetric-quantized per 32-element group:
+// f16 scale + packed signed codes offset by the level count (q5: 22 B per
+// 32 elems, q4: 18 B). The gpu_stream kernels implement the identical
+// layout/sign pattern; Q is rotated with the same transform so Q·K is
+// preserved, and attention output is unrotated before the gate.
+
+/// Fixed rotation seed shared by CPU codec and GPU kernels.
+pub const KV_ROT_SEED: u64 = 0x4645_5252_554D_4B56; // "FERRUMKV"
+
+/// Bytes per 32-element block for a rotated KV type (5 or 4 bits).
+pub fn rot_block_bytes(bits: u32) -> usize {
+    2 + (32 * bits as usize) / 8
+}
+
+fn rot_levels(bits: u32) -> f32 {
+    // Symmetric levels: q5 -> [-15, 15], q4 -> [-7, 7].
+    ((1u32 << (bits - 1)) - 1) as f32
+}
+
+/// Encode one head vector into `out` (len = hd/32 * rot_block_bytes(bits)).
+/// `x` is not modified. hd must be a power of two and a multiple of 32.
+pub fn kv_rot_encode(x: &[f32], bits: u32, out: &mut [u8]) {
+    let hd = x.len();
+    debug_assert!(hd.is_power_of_two() && hd % 32 == 0 && (bits == 4 || bits == 5));
+    let bb = rot_block_bytes(bits);
+    debug_assert_eq!(out.len(), hd / 32 * bb);
+    let mut buf = x.to_vec();
+    hadamard_rotate(&mut buf, KV_ROT_SEED);
+    let levels = rot_levels(bits);
+    for (bi, chunk) in buf.chunks_exact(32).enumerate() {
+        let amax = chunk.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        let scale = amax / levels;
+        let inv = if amax > 0.0 { levels / amax } else { 0.0 };
+        let blk = &mut out[bi * bb..(bi + 1) * bb];
+        blk[..2].copy_from_slice(&crate::quant::f32_to_f16(scale).to_le_bytes());
+        for b in blk[2..].iter_mut() {
+            *b = 0;
+        }
+        for (j, &v) in chunk.iter().enumerate() {
+            let q = (v * inv).round().clamp(-levels, levels) as i32;
+            let code = (q + levels as i32) as u32;
+            let bit = j * bits as usize;
+            let byte = 2 + bit / 8;
+            let shift = bit % 8;
+            let w = code << shift;
+            blk[byte] |= (w & 0xff) as u8;
+            if shift + bits as usize > 8 {
+                blk[byte + 1] |= (w >> 8) as u8;
+            }
+        }
+    }
+}
+
+/// Decode one head vector written by [`kv_rot_encode`] back to f32
+/// (dequantize + unrotate).
+pub fn kv_rot_decode(data: &[u8], bits: u32, out: &mut [f32]) {
+    let hd = out.len();
+    debug_assert!(hd.is_power_of_two() && hd % 32 == 0 && (bits == 4 || bits == 5));
+    let bb = rot_block_bytes(bits);
+    debug_assert_eq!(data.len(), hd / 32 * bb);
+    let levels = rot_levels(bits);
+    for bi in 0..hd / 32 {
+        let blk = &data[bi * bb..(bi + 1) * bb];
+        let scale = crate::quant::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        for j in 0..32 {
+            let bit = j * bits as usize;
+            let byte = 2 + bit / 8;
+            let shift = bit % 8;
+            let mut w = blk[byte] as u32 >> shift;
+            if shift + bits as usize > 8 {
+                w |= (blk[byte + 1] as u32) << (8 - shift);
+            }
+            let code = w & ((1u32 << bits) - 1);
+            out[bi * 32 + j] = (code as i32 - levels as i32) as f32 * scale;
+        }
+    }
+    hadamard_unrotate(out, KV_ROT_SEED);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +573,61 @@ mod tests {
         // Tight budget upgrades nothing.
         let choice = allocate_mixed_precision(&tensors, 200);
         assert_eq!(choice, vec![0, 0]);
+    }
+
+    #[test]
+    fn kv_rot_codec_roundtrip_q5_q4() {
+        for bits in [5u32, 4] {
+            for hd in [32usize, 128, 256] {
+                let mut x = pseudo_random(hd, 99 + bits as u64);
+                x[3] *= 20.0; // outlier channel rotation should tame
+                let mut enc = vec![0u8; hd / 32 * rot_block_bytes(bits)];
+                kv_rot_encode(&x, bits, &mut enc);
+                let mut dec = vec![0.0f32; hd];
+                kv_rot_decode(&enc, bits, &mut dec);
+                let rel = mse(&x, &dec) / mse(&x, &vec![0.0; hd]);
+                assert!(rel < 0.02, "bits={bits} hd={hd} rel_mse={rel}");
+            }
+        }
+        assert_eq!(rot_block_bytes(5), 22);
+        assert_eq!(rot_block_bytes(4), 18);
+    }
+
+    #[test]
+    fn kv_rot_error_vs_q8_0() {
+        // Reference q8_0 codec: symmetric group-32, 34 B/block, no rotation.
+        fn q8_roundtrip(x: &[f32]) -> Vec<f32> {
+            let mut out = x.to_vec();
+            for chunk in out.chunks_exact_mut(32) {
+                let amax = chunk.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+                let d = amax / 127.0;
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                for v in chunk.iter_mut() {
+                    *v = (*v * inv).round().clamp(-127.0, 127.0) * d;
+                }
+            }
+            out
+        }
+        let (rows, hd) = (256usize, 128usize);
+        let mut data = pseudo_random(rows * hd, 7);
+        for r in 0..rows {
+            data[r * hd + 5] *= 25.0;
+            data[r * hd + 70] *= 18.0;
+        }
+        let err_q8 = mse(&data, &q8_roundtrip(&data));
+        for (bits, bound) in [(5u32, 24.0f64), (4, 160.0)] {
+            let mut dec_all = vec![0.0f32; rows * hd];
+            for r in 0..rows {
+                let mut enc = vec![0u8; hd / 32 * rot_block_bytes(bits)];
+                kv_rot_encode(&data[r * hd..(r + 1) * hd], bits, &mut enc);
+                kv_rot_decode(&enc, bits, &mut dec_all[r * hd..(r + 1) * hd]);
+            }
+            let err = mse(&data, &dec_all);
+            // Rotated q5/q4 use 22/18 B per block vs q8_0 34 B; error must
+            // stay within the bit-width ratio bound vs q8_0 on outlier data
+            // (rotation keeps it far below unrotated low-bit error).
+            assert!(err < err_q8 * bound, "bits={bits} err={err} q8={err_q8}");
+            assert!(err > err_q8, "bits={bits} should not beat q8_0");
+        }
     }
 }

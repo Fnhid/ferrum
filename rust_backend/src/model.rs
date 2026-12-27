@@ -1290,12 +1290,8 @@ impl Model {
                 }
             })
             .collect();
-        let kv_is_q8 = self.opts.ctk == KvQuant::Q8_0 && self.opts.ctv == KvQuant::Q8_0;
-        let kv_row_bytes = if kv_is_q8 {
-            self.cfg.n_kv_heads * (self.cfg.head_dim / 32) * 34
-        } else {
-            self.cfg.kv_dim() * 2
-        };
+        let kv_mode = crate::kv_cache::kv_gpu_mode(self.opts.ctk, self.opts.ctv, self.cfg.head_dim);
+        let kv_row_bytes = crate::kv_cache::kv_row_bytes(kv_mode, self.cfg.n_kv_heads, self.cfg.head_dim);
         crate::ram_cache::RamFingerprint {
             model_tag: format!(
                 "{}:{}:{}:{}",
