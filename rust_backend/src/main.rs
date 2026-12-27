@@ -2,6 +2,7 @@
 //! OpenAI-compatible HTTP/SSE server & unified pure-Rust agent harness.
 
 mod agent;
+mod auto_tune;
 mod agent_tools;
 mod backend_cpu;
 mod backend_cuda;
@@ -18,6 +19,7 @@ mod model;
 mod os;
 mod ota;
 mod quant;
+mod quant_opt;
 mod quant_tables;
 mod ram_cache;
 mod gpu_stream;
@@ -95,7 +97,11 @@ fn print_help() {
            -ngld, --n-gpu-layers-draft N  Draft GPU layers (accepted for compatibility)\n\
            --spec-type T             none | ngram | draft-mtp | draft-dflash[,ngram-mod] (default: none)\n\
            --spec-draft-n-max N      Max speculative draft tokens (default: 0; 15 with -md)\n\
-           --spec-draft-p-min F      DFlash2 confidence stop threshold (default: 0.5)",
+           --spec-draft-p-min F      DFlash2 confidence stop threshold (default: 0.5)\n\
+           --auto                    Hardware-aware auto-select: quant candidate, ctx, slots, KV type,\n\
+                                     draft n-max, VRAM reserve, prefill path, RAM cache (explicit flags win)\n\
+           --auto-candidate PATH     Extra model GGUF candidate for --auto (repeatable)\n\
+           --auto-dry-run            Print the --auto recommendation with reasons and exit",
         FERRUM_VERSION
     );
 }
@@ -199,6 +205,9 @@ fn main() {
     let mut bench_cols = 2048usize;
     let mut bench_iters = 20usize;
     let mut bench_qtype = GgmlType::Q4K;
+    let mut auto = false;
+    let mut auto_dry_run = false;
+    let mut auto_candidates: Vec<PathBuf> = Vec::new();
 
     // Pass 1: discover `--server-config` (or `-c file.json`) so explicit CLI flags override defaults.
     let mut pre = start_idx;
@@ -380,6 +389,12 @@ fn main() {
                 let _ = next(&mut i);
             }
             "--spec-draft-n-max" => opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0),
+            "--auto" => auto = true,
+            "--auto-dry-run" => { auto = true; auto_dry_run = true; }
+            "--auto-candidate" => {
+                let p = next(&mut i);
+                if !p.is_empty() { auto_candidates.push(PathBuf::from(p)); }
+            }
             "-p" | "--prompt" => prompt = next(&mut i),
             "-n" | "--n-predict" => max_tokens = next(&mut i).parse().unwrap_or(128),
             "--rows" => bench_rows = next(&mut i).parse().unwrap_or(2048),
@@ -399,6 +414,77 @@ fn main() {
         n_threads,
         gpu_ratio,
     );
+
+
+    if auto && cmd != "bench" {
+        // Hardware-aware recommendation; explicit CLI flags override the plan.
+        let explicit = |names: &[&str]| args.iter().any(|a| names.contains(&a.as_str()));
+        let mut cand_paths: Vec<PathBuf> = Vec::new();
+        if !model_path.is_empty() {
+            cand_paths.push(PathBuf::from(&model_path));
+        }
+        cand_paths.extend(auto_candidates.iter().cloned());
+        let cands: Vec<auto_tune::ModelCandidate> = cand_paths
+            .into_iter()
+            .filter_map(auto_tune::candidate_from_path)
+            .collect();
+        let draft_bytes = opts
+            .draft_model_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let hw = auto_tune::HardwareProfile::detect(&engine);
+        match auto_tune::recommend(&hw, &cands, draft_bytes) {
+            Some(plan) => {
+                eprintln!("ferrum --auto recommendation:");
+                for r in &plan.reasons {
+                    eprintln!("  {r}");
+                }
+                if auto_dry_run {
+                    println!(
+                        "auto: model={} ctx={} slots={} kv={} draft={} n_max={} reserve_mb={} prefill={} ram_cache_mb={}",
+                        cands[plan.candidate].path.display(), plan.ctx, plan.slots,
+                        plan.kv.label(), plan.use_draft, plan.spec_n_max,
+                        plan.vram_reserve_mb, plan.prefill.label(), plan.kv_ram_cache_mb
+                    );
+                    return;
+                }
+                if !explicit(&["-m", "--model"]) || !auto_candidates.is_empty() {
+                    model_path = cands[plan.candidate].path.to_string_lossy().to_string();
+                }
+                if !explicit(&["-c", "--ctx-size"]) {
+                    opts.n_ctx = plan.ctx;
+                }
+                if !explicit(&["-np", "--parallel"]) {
+                    opts.n_slots = plan.slots;
+                    opts.unified_kv = true;
+                }
+                if !explicit(&["-ctk", "--cache-type-k"]) {
+                    opts.ctk = KvQuant::parse(plan.kv.applied_label());
+                }
+                if !explicit(&["-ctv", "--cache-type-v"]) {
+                    opts.ctv = KvQuant::parse(plan.kv.applied_label());
+                }
+                if !explicit(&["--vram-reserve-mb"]) {
+                    opts.vram_reserve_mb = plan.vram_reserve_mb;
+                }
+                if !explicit(&["--kv-ram-cache-mb"]) {
+                    opts.kv_ram_cache_mb = plan.kv_ram_cache_mb;
+                }
+                if plan.use_draft && !explicit(&["--spec-draft-n-max"]) {
+                    opts.spec_draft_n_max = plan.spec_n_max;
+                }
+                std::env::set_var("FERRUM_PREFILL_PATH", plan.prefill.label());
+            }
+            None => {
+                eprintln!("ferrum --auto: no GPU or no readable model candidate; keeping explicit/default options");
+                if auto_dry_run {
+                    return;
+                }
+            }
+        }
+    }
 
     match cmd {
         "bench" => {
