@@ -101,6 +101,9 @@ pub trait StreamGpuDevice: Send + Sync {
 /// verified there; `FERRUM_PREFILL_B32=1` forces it on (A/B verification),
 /// `=0` forces it off on every backend. CUDA behavior is unchanged.
 pub fn prefill_b32_enabled(backend_tag: &str, env: Option<&str>) -> bool {
+    // Surface the fp8-wmma -> int8-w4a8 resolution warning once; the
+    // int8 path itself is the b32 tile gated below.
+    let _ = prefill_path_effective();
     match env {
         Some("0") => false,
         Some("1") => true,
