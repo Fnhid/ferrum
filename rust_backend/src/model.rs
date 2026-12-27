@@ -1836,6 +1836,22 @@ impl Model {
         (argmax, Vec::new(), logits)
     }
 
+    /// Marginal verify-position cost for the adaptive draft budget:
+    /// env override, else derived from the mapped-MoE byte fraction.
+    fn spec_cost_alpha(&self) -> f32 {
+        if let Some(a) = crate::spec_adapt::spec_cost_alpha_env() {
+            return a;
+        }
+        let frac = if let Some(plan) = &self.gpu_stream {
+            plan.moe_mapped_frac()
+        } else if let Some(dual) = &self.dual_stream {
+            dual.moe_mapped_frac()
+        } else {
+            0.0
+        };
+        crate::spec_adapt::alpha_for_mapped_frac(frac)
+    }
+
     /// True draft-then-verify batched MTP decode cycle on `GpuStreamPlan`!
     /// Returns `(drafts_proposed, accepted_tokens)` where `accepted_tokens` has length `1..=1+n_draft`:
     /// - For greedy (`need_logits == false`): 20-byte on-GPU argmax fast path (zero logit D2H!).
@@ -1878,7 +1894,12 @@ impl Model {
         if pos == 0 || pos >= slot.n_ctx {
             return Err("invalid slot pos for mtp step".to_string());
         }
-        let eff_draft = n_draft.min(2).min(slot.n_ctx.saturating_sub(pos + 1));
+        let mut eff_draft = n_draft.min(2).min(slot.n_ctx.saturating_sub(pos + 1));
+        if crate::spec_adapt::spec_adapt_enabled() && eff_draft > 0 {
+            eff_draft = slot
+                .spec_adapt
+                .choose(eff_draft, self.spec_cost_alpha());
+        }
 
         // 1. Hold ONE atomic GPU step guard across draft -> trunk verify -> snap rollback so
         //    concurrent slots never interleave mid-step or starve decode behind prefill chunks!
@@ -2172,6 +2193,10 @@ impl Model {
         if draft_proposed > 0 {
             let step_acc = accepted as f32 / draft_proposed as f32;
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
+        }
+        slot.spec_adapt.record(draft_proposed, accepted);
+        if let Some((plan, dev)) = single_ctx {
+            plan.maybe_dump_expert_hist(dev);
         }
 
         slot.tokens.push(cur_tok);
@@ -3505,6 +3530,14 @@ impl Model {
         if eff_max > 3 && slot.tokens.len() >= 16 && slot.mtp_accept_ema > 0.0 && slot.mtp_accept_ema < 0.25 {
             eff_max = 3;
         }
+        // Adaptive draft budget: shrink (or disable) speculation when the
+        // per-depth conditional acceptance cannot pay for the extra
+        // verify positions (mapped-MoE union reads). See spec_adapt.rs.
+        if crate::spec_adapt::spec_adapt_enabled() && eff_max > 0 {
+            eff_max = slot
+                .spec_adapt
+                .choose(eff_max, self.spec_cost_alpha());
+        }
 
         let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
         let step_guard = if dual_ctx.is_none() {
@@ -3833,6 +3866,10 @@ impl Model {
         if draft_depth_max > 0 {
             let step_acc = accepted as f32 / draft_depth_max as f32;
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
+        }
+        slot.spec_adapt.record(draft_depth_max, accepted);
+        if let Some((plan, dev)) = single_ctx {
+            plan.maybe_dump_expert_hist(dev);
         }
         slot.tokens.push(cur_tok);
         for &bm in &accepted_b[1..] {

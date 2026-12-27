@@ -2257,6 +2257,9 @@ extern "C" __global__ void moe_build_unique_k(
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w_gate, \
     const uint8_t* __restrict__ w_up, \
+    const uint8_t* __restrict__ w_gate_alt, \
+    const uint8_t* __restrict__ w_up_alt, \
+    const int* __restrict__ exp_map, \
     const block_q8_1* __restrict__ xq, \
     const int* __restrict__ u_eids, \
     const int* __restrict__ u_off, \
@@ -2276,9 +2279,13 @@ extern "C" __global__ void NAME( \
     int sub = lane & 15; \
     int nb256 = cols / 256; \
     int nb32 = cols / 32; \
-    size_t row_idx = (size_t)eid * ff + r; \
-    const uint8_t* rg = w_gate + row_idx * nb256 * BLK_BYTES; \
-    const uint8_t* ru = w_up   + row_idx * nb256 * BLK_BYTES; \
+    int packed = eid; \
+    const uint8_t* bg = w_gate; \
+    const uint8_t* bu = w_up; \
+    if (exp_map) { int m = exp_map[eid]; if (m < 0) { packed = ~m; bg = w_gate_alt; bu = w_up_alt; } else packed = m; } \
+    size_t row_idx = (size_t)packed * ff + r; \
+    const uint8_t* rg = bg + row_idx * nb256 * BLK_BYTES; \
+    const uint8_t* ru = bu + row_idx * nb256 * BLK_BYTES; \
     int z_step = (int)gridDim.z * 8; \
     for (int idx = p0 + (int)blockIdx.z * 8; idx < p1; idx += z_step) { \
         int cnt = p1 - idx; if (cnt > 8) cnt = 8; \
@@ -2315,6 +2322,7 @@ extern "C" __global__ void NAME( \
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q4_k,   144, sb256_q45_k_u,  unpack_q4_k_one,   dot_q45_k_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q5_k,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q6_k,   210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
@@ -2334,6 +2342,8 @@ DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, 
 #define DEFINE_MOE_DOWN_GROUPED_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w_down, \
+    const uint8_t* __restrict__ w_down_alt, \
+    const int* __restrict__ exp_map, \
     const block_q8_1* __restrict__ hq, \
     const int* __restrict__ u_eids, \
     const int* __restrict__ u_off, \
@@ -2353,7 +2363,10 @@ extern "C" __global__ void NAME( \
     int sub = lane & 15; \
     int nb256 = cols / 256; \
     int nb32 = cols / 32; \
-    const uint8_t* rd = w_down + ((size_t)eid * rows + r) * nb256 * BLK_BYTES; \
+    int packed = eid; \
+    const uint8_t* bd = w_down; \
+    if (exp_map) { int m = exp_map[eid]; if (m < 0) { packed = ~m; bd = w_down_alt; } else packed = m; } \
+    const uint8_t* rd = bd + ((size_t)packed * rows + r) * nb256 * BLK_BYTES; \
     int z_step = (int)gridDim.z * 8; \
     for (int idx = p0 + (int)blockIdx.z * 8; idx < p1; idx += z_step) { \
         int cnt = p1 - idx; if (cnt > 8) cnt = 8; \
@@ -2383,6 +2396,8 @@ extern "C" __global__ void NAME( \
 
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q4_k, 144, sb256_q45_k_u, unpack_q4_k_one, dot_q45_k_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q5_k, 176, sb256_q45_k_u, unpack_q5_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q6_k, 210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
@@ -2626,7 +2641,8 @@ extern "C" __global__ void moe_topk_softmax(
     const float* __restrict__ router,
     int* __restrict__ exp_ids,
     float* __restrict__ exp_w,
-    int n_exp, int top_k, int b_cnt
+    int n_exp, int top_k, int b_cnt,
+    unsigned int* __restrict__ hist_row
 ) {
     int b = blockIdx.x;
     if (b >= b_cnt) return;
@@ -2667,6 +2683,7 @@ extern "C" __global__ void moe_topk_softmax(
         if (lane == 0) {
             exp_ids[b * top_k + k] = bi;
             exp_w[b * top_k + k] = bv;
+            if (hist_row) atomicAdd(&hist_row[bi], 1u);
         }
         wsum += bv;
     }
@@ -2680,6 +2697,9 @@ extern "C" __global__ void moe_topk_softmax(
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w_gate, \
     const uint8_t* __restrict__ w_up, \
+    const uint8_t* __restrict__ w_gate_alt, \
+    const uint8_t* __restrict__ w_up_alt, \
+    const int* __restrict__ exp_map, \
     const block_q8_1* __restrict__ xq, \
     const int* __restrict__ exp_ids, \
     float* __restrict__ moe_h, \
@@ -2695,9 +2715,13 @@ extern "C" __global__ void NAME( \
     int sub = lane & 15; \
     int nb256 = cols / 256; \
     int nb32 = cols / 32; \
-    size_t row_idx = (size_t)eid * ff + r; \
-    const uint8_t* rg = w_gate + row_idx * nb256 * BLK_BYTES; \
-    const uint8_t* ru = w_up   + row_idx * nb256 * BLK_BYTES; \
+    int packed = eid; \
+    const uint8_t* bg = w_gate; \
+    const uint8_t* bu = w_up; \
+    if (exp_map) { int m = exp_map[eid]; if (m < 0) { packed = ~m; bg = w_gate_alt; bu = w_up_alt; } else packed = m; } \
+    size_t row_idx = (size_t)packed * ff + r; \
+    const uint8_t* rg = bg + row_idx * nb256 * BLK_BYTES; \
+    const uint8_t* ru = bu + row_idx * nb256 * BLK_BYTES; \
     const block_q8_1* xb = xq + (size_t)b * nb32; \
     float sg = 0.0f, su = 0.0f; \
     for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
@@ -2712,6 +2736,7 @@ extern "C" __global__ void NAME( \
 DEFINE_MOE_GATE_UP_SB256(moe_gu_iq4_xs, 136, dot_iq4_xs_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_q4_k,   144, dot_q4_k_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_q5_k,   176, dot_q5_k_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_q6_k,   210, dot_q6_k_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q4_0, 144, dot_gen_q4_0_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q4_1, 160, dot_gen_q4_1_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q5_0, 176, dot_gen_q5_0_one)
@@ -2761,6 +2786,8 @@ extern "C" __global__ void moe_gu_f32(
 #define DEFINE_MOE_DOWN_SB256(NAME, BLK_BYTES, DOT_FN) \
 extern "C" __global__ void NAME( \
     const uint8_t* __restrict__ w_down, \
+    const uint8_t* __restrict__ w_down_alt, \
+    const int* __restrict__ exp_map, \
     const block_q8_1* __restrict__ hq, \
     const int* __restrict__ exp_ids, \
     float* __restrict__ down_part, \
@@ -2776,7 +2803,10 @@ extern "C" __global__ void NAME( \
     int sub = lane & 15; \
     int nb256 = cols / 256; \
     int nb32 = cols / 32; \
-    const uint8_t* rd = w_down + ((size_t)eid * rows + r) * nb256 * BLK_BYTES; \
+    int packed = eid; \
+    const uint8_t* bd = w_down; \
+    if (exp_map) { int m = exp_map[eid]; if (m < 0) { packed = ~m; bd = w_down_alt; } else packed = m; } \
+    const uint8_t* rd = bd + ((size_t)packed * rows + r) * nb256 * BLK_BYTES; \
     const block_q8_1* hb = hq + (size_t)(b * top_k + s) * nb32; \
     float sd = 0.0f; \
     for (int bi = (lane >> 4); bi < nb256; bi += 2) sd += DOT_FN(rd + bi * BLK_BYTES, sub, hb + bi * 8); \
@@ -2786,6 +2816,8 @@ extern "C" __global__ void NAME( \
 
 DEFINE_MOE_DOWN_SB256(moe_down_q4_k, 144, dot_q4_k_one)
 DEFINE_MOE_DOWN_SB256(moe_down_q5_k, 176, dot_q5_k_one)
+DEFINE_MOE_DOWN_SB256(moe_down_iq4_xs, 136, dot_iq4_xs_one)
+DEFINE_MOE_DOWN_SB256(moe_down_q6_k, 210, dot_q6_k_one)
 DEFINE_MOE_DOWN_SB256(moe_down_gen_q4_0, 144, dot_gen_q4_0_one)
 DEFINE_MOE_DOWN_SB256(moe_down_gen_q4_1, 160, dot_gen_q4_1_one)
 DEFINE_MOE_DOWN_SB256(moe_down_gen_q5_0, 176, dot_gen_q5_0_one)
@@ -5186,6 +5218,13 @@ struct GpuWeight {
     cols: usize,
     rows: usize,
     is_mapped: bool,
+    /// Expert-residency split (MoE `_exps` tensors only): `ptr` is the
+    /// VRAM arena of resident experts, `alt_ptr` the mapped-host arena of
+    /// the rest, and `exp_map[eid]` the packed index in its arena
+    /// (negative = `~idx` in the mapped arena). All null in the classic
+    /// whole-tensor placement.
+    alt_ptr: *mut core::ffi::c_void,
+    exp_map: *mut core::ffi::c_void,
 }
 
 unsafe impl Send for GpuWeight {}
@@ -5464,6 +5503,342 @@ fn gen_index(qtype: GgmlType) -> Option<usize> {
     GEN_TYPES.iter().position(|&t| t == qtype)
 }
 
+/// Expert-level VRAM residency (`FERRUM_EXPERT_RESIDENCY=1`, single-GPU
+/// full shard only). Classic placement keeps whole MoE layers in VRAM
+/// until it fills and maps the remaining layers over PCIe, so every
+/// decode step reads top-k experts of *every* mapped layer across the
+/// bus. Residency instead spends the same VRAM budget on the hottest
+/// experts of *all* layers (router histogram from `FERRUM_EXPERT_HIST`)
+/// and maps only the cold remainder: with skewed routing the mapped
+/// bytes per step drop by the covered routing mass. Without a histogram
+/// the budget is spread evenly across layers (expected mapped bytes
+/// unchanged, variance lower) while the histogram is collected for the
+/// next start.
+pub fn expert_residency_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_EXPERT_RESIDENCY").ok().as_deref() == Some("1"))
+}
+
+pub fn expert_hist_path() -> Option<String> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("FERRUM_EXPERT_HIST").ok().filter(|v| !v.is_empty()))
+        .clone()
+}
+
+/// Load a router histogram written by `dump_expert_hist`:
+/// whitespace-separated u32 counts, row-major [layer][expert],
+/// `#` comment lines ignored. Returns None on any shape mismatch.
+fn load_expert_hist(path: &str, layers: usize, experts: usize) -> Option<Vec<Vec<u64>>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut vals: Vec<u64> = Vec::with_capacity(layers * experts);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            vals.push(tok.parse::<u64>().ok()?);
+        }
+    }
+    if vals.len() < layers * experts {
+        return None;
+    }
+    let mut out = Vec::with_capacity(layers);
+    for l in 0..layers {
+        out.push(vals[l * experts..(l + 1) * experts].to_vec());
+    }
+    if out.iter().flat_map(|r| r.iter()).sum::<u64>() == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Choose resident experts per layer under a VRAM byte budget.
+/// `layer_costs[i]` = bytes of one expert slot in layer `i`
+/// (gate+up+down), `counts` indexed by global layer id via
+/// `layer_ids[i]`. With counts, greedy by routing count (benefit per
+/// VRAM byte is proportional to count, since a resident expert saves
+/// its full slot bytes on every routed read). Without counts, spread
+/// evenly across layers.
+fn plan_expert_residency(
+    counts: Option<&[Vec<u64>]>,
+    layer_ids: &[usize],
+    layer_costs: &[usize],
+    n_exp: usize,
+    budget_bytes: u64,
+) -> Vec<Vec<bool>> {
+    let nl = layer_ids.len();
+    let mut resident = vec![vec![false; n_exp]; nl];
+    let mut spent: u64 = 0;
+    if let Some(counts) = counts {
+        let mut cand: Vec<(u64, usize, usize)> = Vec::with_capacity(nl * n_exp);
+        for (i, &lid) in layer_ids.iter().enumerate() {
+            if let Some(row) = counts.get(lid) {
+                for (eid, &c) in row.iter().enumerate().take(n_exp) {
+                    if c > 0 {
+                        cand.push((c, i, eid));
+                    }
+                }
+            }
+        }
+        // Highest count first; deterministic tie-break.
+        cand.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, i, eid) in cand {
+            let cost = layer_costs[i] as u64;
+            if spent + cost <= budget_bytes {
+                resident[i][eid] = true;
+                spent += cost;
+            }
+        }
+        // Leftover budget (zero-count experts / remainder): even spread.
+        let _ = spent;
+    }
+    // Even-spread fill for any remaining budget (also the no-hist path):
+    // always add to the layer with the lowest resident fraction.
+    loop {
+        let mut best: Option<usize> = None;
+        let mut best_frac = f64::INFINITY;
+        for i in 0..nl {
+            let have = resident[i].iter().filter(|&&r| r).count();
+            if have >= n_exp {
+                continue;
+            }
+            if spent + layer_costs[i] as u64 > budget_bytes {
+                continue;
+            }
+            let frac = have as f64 / n_exp as f64;
+            if frac < best_frac {
+                best_frac = frac;
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { break };
+        let eid = resident[i].iter().position(|&r| !r).unwrap();
+        resident[i][eid] = true;
+        spent += layer_costs[i] as u64;
+    }
+    resident
+}
+
+/// Upload deferred MoE expert tensors with expert-level residency.
+/// Falls back to classic whole-tensor placement if any expert tensor has
+/// an unsupported shape/quant (logged), so enabling the env flag can
+/// never make a previously-loadable model unloadable.
+#[allow(clippy::too_many_arguments)]
+fn upload_expert_residency(
+    rocm: &dyn StreamGpuDevice,
+    gguf: &GgufModelFile,
+    cfg: &ModelConfig,
+    deferred: Vec<(u8, usize, String)>,
+    vram_rem: &mut u64,
+    weights: &mut HashMap<String, GpuWeight>,
+    owned_bufs: &mut Vec<StreamWeightBuf>,
+    vram_used_bytes: &mut u64,
+    mapped_used_bytes: &mut u64,
+    exps_total_bytes: &mut u64,
+    exps_mapped_bytes: &mut u64,
+    vram_moe_set: &mut std::collections::HashSet<usize>,
+    pcie_moe_set: &mut std::collections::HashSet<usize>,
+) -> Result<Option<f32>, String> {
+    let n_exp = cfg.n_experts;
+    // Group tensors by layer, preserving deferred (tier, layer) order.
+    let mut layer_ids: Vec<usize> = Vec::new();
+    let mut by_layer: HashMap<usize, Vec<String>> = HashMap::new();
+    for (_tier, lidx, name) in &deferred {
+        if !by_layer.contains_key(lidx) {
+            layer_ids.push(*lidx);
+        }
+        by_layer.entry(*lidx).or_default().push(name.clone());
+    }
+    layer_ids.sort_unstable();
+
+    let supported = |qt: GgmlType| {
+        qt.is_generic()
+            || matches!(qt, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+    };
+    let mut valid = n_exp > 0;
+    let mut layer_costs: Vec<usize> = Vec::with_capacity(layer_ids.len());
+    let mut total_bytes: u64 = 0;
+    for &lid in &layer_ids {
+        let mut cost = 0usize;
+        for name in &by_layer[&lid] {
+            let ti = &gguf.tensors[name];
+            if ti.dims.len() != 3
+                || ti.dims[2] != n_exp
+                || ti.byte_len % n_exp != 0
+                || ti.cols() % 256 != 0
+                || !supported(ti.qtype)
+            {
+                valid = false;
+            }
+            cost += ti.byte_len / n_exp.max(1);
+            total_bytes += ti.byte_len as u64;
+        }
+        layer_costs.push(cost);
+    }
+
+    if !valid || total_bytes <= *vram_rem {
+        if !valid {
+            eprintln!("ferrum: expert residency unsupported tensor shape/quant, classic placement");
+        }
+        for (tier, lidx, name) in deferred {
+            let ti = &gguf.tensors[&name];
+            let raw = gguf.tensor_bytes(ti);
+            let _ = tier;
+            let prefer_vram = true; // classic: experts first, overflow maps
+            let wbuf = rocm.upload_weight_auto(raw, prefer_vram, vram_rem)?;
+            if wbuf.is_mapped {
+                *mapped_used_bytes += wbuf.len as u64;
+                if lidx < cfg.n_layers { pcie_moe_set.insert(lidx); }
+            } else {
+                *vram_used_bytes += wbuf.len as u64;
+                if lidx < cfg.n_layers { vram_moe_set.insert(lidx); }
+            }
+            if lidx < cfg.n_layers {
+                *exps_total_bytes += wbuf.len as u64;
+                if wbuf.is_mapped {
+                    *exps_mapped_bytes += wbuf.len as u64;
+                }
+            }
+            weights.insert(name, GpuWeight {
+                ptr: wbuf.ptr,
+                qtype: ti.qtype,
+                cols: ti.cols(),
+                rows: ti.rows(),
+                is_mapped: wbuf.is_mapped,
+                alt_ptr: std::ptr::null_mut(),
+                exp_map: std::ptr::null_mut(),
+            });
+            owned_bufs.push(wbuf);
+        }
+        return Ok(None);
+    }
+
+    let hist_layers = cfg.n_layers + cfg.n_nextn_layers;
+    let counts = expert_hist_path()
+        .and_then(|path| load_expert_hist(&path, hist_layers, n_exp));
+    let map_bytes = (layer_ids.len() * n_exp * 4) as u64;
+    let budget = vram_rem.saturating_sub(map_bytes);
+    let resident = plan_expert_residency(
+        counts.as_deref(),
+        &layer_ids,
+        &layer_costs,
+        n_exp,
+        budget,
+    );
+    let resident_slots: usize = resident.iter().flat_map(|r| r.iter()).filter(|&&r| r).count();
+    let covered = counts.as_ref().map(|c| {
+        let (mut hit, mut tot) = (0u64, 0u64);
+        for (i, &lid) in layer_ids.iter().enumerate() {
+            if let Some(row) = c.get(lid) {
+                for (eid, &cnt) in row.iter().enumerate().take(n_exp) {
+                    tot += cnt;
+                    if resident[i][eid] {
+                        hit += cnt;
+                    }
+                }
+            }
+        }
+        if tot > 0 { hit as f64 / tot as f64 } else { 0.0 }
+    });
+    eprintln!(
+        "ferrum: expert residency {} slots resident / {} total ({} layers, budget {:.0} MiB, hist {})",
+        resident_slots,
+        layer_ids.len() * n_exp,
+        layer_ids.len(),
+        budget as f64 / (1024.0 * 1024.0),
+        match covered {
+            Some(f) => format!("covered {:.1}% of routed reads", f * 100.0),
+            None => "none, even spread".to_string(),
+        }
+    );
+
+    for (i, &lid) in layer_ids.iter().enumerate() {
+        // Packed indices: resident experts in eid order, then mapped.
+        let mut exp_map = vec![0i32; n_exp];
+        let (mut ri, mut mi) = (0i32, 0i32);
+        for eid in 0..n_exp {
+            if resident[i][eid] {
+                exp_map[eid] = ri;
+                ri += 1;
+            } else {
+                exp_map[eid] = !mi;
+                mi += 1;
+            }
+        }
+        let map_raw: Vec<u8> = exp_map.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let map_buf = rocm.upload_weight_auto(&map_raw, true, vram_rem)?;
+        let map_ptr = map_buf.ptr;
+        if map_buf.is_mapped {
+            *mapped_used_bytes += map_buf.len as u64;
+        } else {
+            *vram_used_bytes += map_buf.len as u64;
+        }
+        owned_bufs.push(map_buf);
+        if lid < cfg.n_layers {
+            if ri > 0 { vram_moe_set.insert(lid); }
+            if mi > 0 { pcie_moe_set.insert(lid); }
+        }
+
+        for name in &by_layer[&lid] {
+            let ti = &gguf.tensors[name];
+            let raw = gguf.tensor_bytes(ti);
+            let exp_bytes = ti.byte_len / n_exp;
+            let mut res_packed: Vec<u8> = Vec::with_capacity(ri as usize * exp_bytes);
+            let mut map_packed: Vec<u8> = Vec::with_capacity(mi as usize * exp_bytes);
+            for eid in 0..n_exp {
+                let slice = &raw[eid * exp_bytes..(eid + 1) * exp_bytes];
+                if resident[i][eid] {
+                    res_packed.extend_from_slice(slice);
+                } else {
+                    map_packed.extend_from_slice(slice);
+                }
+            }
+            let res_buf = if res_packed.is_empty() {
+                None
+            } else {
+                Some(rocm.upload_weight_auto(&res_packed, true, vram_rem)?)
+            };
+            let mut zero_rem: u64 = 0;
+            let map_wbuf = if map_packed.is_empty() {
+                None
+            } else {
+                Some(rocm.upload_weight_auto(&map_packed, false, &mut zero_rem)?)
+            };
+            let res_ptr = res_buf.as_ref().map(|b| b.ptr);
+            let map_ptr_w = map_wbuf.as_ref().map(|b| b.ptr);
+            let ptr = res_ptr.or(map_ptr_w).unwrap_or(std::ptr::null_mut());
+            let alt_ptr = map_ptr_w.or(res_ptr).unwrap_or(std::ptr::null_mut());
+            for b in [res_buf, map_wbuf].into_iter().flatten() {
+                if b.is_mapped {
+                    *mapped_used_bytes += b.len as u64;
+                    if lid < cfg.n_layers {
+                        *exps_mapped_bytes += b.len as u64;
+                    }
+                } else {
+                    *vram_used_bytes += b.len as u64;
+                }
+                if lid < cfg.n_layers {
+                    *exps_total_bytes += b.len as u64;
+                }
+                owned_bufs.push(b);
+            }
+            weights.insert(name.clone(), GpuWeight {
+                ptr,
+                qtype: ti.qtype,
+                cols: ti.cols(),
+                rows: ti.rows(),
+                is_mapped: mi > 0,
+                alt_ptr,
+                exp_map: map_ptr,
+            });
+        }
+    }
+    // Effective mapped *read* fraction (1 - covered routing mass) for
+    // the adaptive spec cost model; byte fraction would overstate it.
+    Ok(covered.map(|c| (1.0 - c) as f32))
+}
+
 struct Kernels {
     quantize_q8_1: *mut core::ffi::c_void,
     embed_tok_q5_k: *mut core::ffi::c_void,
@@ -5512,15 +5887,21 @@ struct Kernels {
     moe_gu_iq4_xs: *mut core::ffi::c_void,
     moe_gu_q4_k: *mut core::ffi::c_void,
     moe_gu_q5_k: *mut core::ffi::c_void,
+    moe_gu_q6_k: *mut core::ffi::c_void,
     moe_gu_f32: *mut core::ffi::c_void,
     moe_gu_grp_iq4_xs: *mut core::ffi::c_void,
     moe_gu_grp_q4_k: *mut core::ffi::c_void,
     moe_gu_grp_q5_k: *mut core::ffi::c_void,
+    moe_gu_grp_q6_k: *mut core::ffi::c_void,
+    moe_down_iq4_xs: *mut core::ffi::c_void,
     moe_down_q4_k: *mut core::ffi::c_void,
     moe_down_q5_k: *mut core::ffi::c_void,
+    moe_down_q6_k: *mut core::ffi::c_void,
     moe_down_f32: *mut core::ffi::c_void,
+    moe_down_grp_iq4_xs: *mut core::ffi::c_void,
     moe_down_grp_q4_k: *mut core::ffi::c_void,
     moe_down_grp_q5_k: *mut core::ffi::c_void,
+    moe_down_grp_q6_k: *mut core::ffi::c_void,
     shexp_gu_swiglu_q8_0: *mut core::ffi::c_void,
     shexp_swiglu_dot: *mut core::ffi::c_void,
     moe_combine_shexp: *mut core::ffi::c_void,
@@ -5762,6 +6143,14 @@ pub struct GpuStreamPlan {
     std_needs_f32_block_in: bool,
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
+    /// Fraction of trunk MoE expert bytes in PCIe-mapped host memory.
+    moe_mapped_frac: f32,
+    exp_hist_host: *mut core::ffi::c_void,
+    exp_hist_dev: *mut core::ffi::c_void,
+    exp_hist_layers: usize,
+    exp_hist_experts: usize,
+    exp_hist_path: Option<String>,
+    exp_hist_steps: AtomicUsize,
     prof: Mutex<StageProfiler>,
     mu: Mutex<()>,
 }
@@ -5964,15 +6353,21 @@ impl GpuStreamPlan {
             moe_gu_iq4_xs: get_k("moe_gu_iq4_xs")?,
             moe_gu_q4_k: get_k("moe_gu_q4_k")?,
             moe_gu_q5_k: get_k("moe_gu_q5_k")?,
+            moe_gu_q6_k: get_k("moe_gu_q6_k")?,
             moe_gu_f32: get_k("moe_gu_f32")?,
             moe_gu_grp_iq4_xs: get_k("moe_gu_grp_iq4_xs")?,
             moe_gu_grp_q4_k: get_k("moe_gu_grp_q4_k")?,
             moe_gu_grp_q5_k: get_k("moe_gu_grp_q5_k")?,
+            moe_gu_grp_q6_k: get_k("moe_gu_grp_q6_k")?,
+            moe_down_iq4_xs: get_k("moe_down_iq4_xs")?,
             moe_down_q4_k: get_k("moe_down_q4_k")?,
             moe_down_q5_k: get_k("moe_down_q5_k")?,
+            moe_down_q6_k: get_k("moe_down_q6_k")?,
             moe_down_f32: get_k("moe_down_f32")?,
+            moe_down_grp_iq4_xs: get_k("moe_down_grp_iq4_xs")?,
             moe_down_grp_q4_k: get_k("moe_down_grp_q4_k")?,
             moe_down_grp_q5_k: get_k("moe_down_grp_q5_k")?,
+            moe_down_grp_q6_k: get_k("moe_down_grp_q6_k")?,
             shexp_gu_swiglu_q8_0: get_k("moe_shexp_gu_swiglu_q8_0")?,
             shexp_swiglu_dot: get_k("shexp_swiglu_dot")?,
             moe_combine_shexp: get_k("moe_combine_shexp")?,
@@ -6427,8 +6822,27 @@ impl GpuStreamPlan {
         let mut mapped_used_bytes = mapped_state_bytes;
         let mut vram_moe_set = std::collections::HashSet::new();
         let mut pcie_moe_set = std::collections::HashSet::new();
+        let mut exps_total_bytes: u64 = 0;
+        let mut exps_mapped_bytes: u64 = 0;
+        // Expert residency: defer MoE expert tensors (and token_embd, so
+        // it cannot eat the expert budget) until the VRAM remainder after
+        // all dense/state uploads is known.
+        let residency = expert_residency_enabled()
+            && matches!(shard, ShardSpec::Full)
+            && cfg.n_experts > 0
+            && n_cpu_moe == 0;
+        let mut deferred_exps: Vec<(u8, usize, String)> = Vec::new();
+        let mut deferred_embd: Vec<(u8, usize, String)> = Vec::new();
 
         for (tier, lidx, name) in names {
+            if residency && name.contains("_exps") {
+                deferred_exps.push((tier, lidx, name));
+                continue;
+            }
+            if residency && name == "token_embd.weight" && !tied_output {
+                deferred_embd.push((tier, lidx, name));
+                continue;
+            }
             let ti: &TensorInfo = &gguf.tensors[&name];
             let raw = gguf.tensor_bytes(ti);
             let is_exps = name.contains("_exps");
@@ -6458,15 +6872,62 @@ impl GpuStreamPlan {
                 vram_used_bytes += wbuf.len as u64;
                 if is_exps && lidx < cfg.n_layers { vram_moe_set.insert(lidx); }
             }
+            if is_exps && lidx < cfg.n_layers {
+                exps_total_bytes += wbuf.len as u64;
+                if wbuf.is_mapped {
+                    exps_mapped_bytes += wbuf.len as u64;
+                }
+            }
             weights.insert(name, GpuWeight {
                 ptr: wbuf.ptr,
                 qtype: effective_qt,
                 cols: sh_cols,
                 rows: sh_rows,
                 is_mapped: wbuf.is_mapped,
+                alt_ptr: std::ptr::null_mut(),
+                exp_map: std::ptr::null_mut(),
             });
             owned_bufs.push(wbuf);
         }
+
+        let mut residency_read_frac: Option<f32> = None;
+        if residency && !deferred_exps.is_empty() {
+            residency_read_frac = upload_expert_residency(
+                rocm, gguf, cfg, deferred_exps, &mut vram_rem,
+                &mut weights, &mut owned_bufs,
+                &mut vram_used_bytes, &mut mapped_used_bytes,
+                &mut exps_total_bytes, &mut exps_mapped_bytes,
+                &mut vram_moe_set, &mut pcie_moe_set,
+            )?;
+        }
+        for (_tier, _lidx, name) in deferred_embd {
+            let ti: &TensorInfo = &gguf.tensors[&name];
+            let raw = gguf.tensor_bytes(ti);
+            // Keep token_embd mapped in residency mode (classic placement
+            // also maps it); the VRAM remainder stays for the draft model.
+            let mut zero_rem: u64 = 0;
+            let wbuf = rocm.upload_weight_auto(raw, false, &mut zero_rem)?;
+            if wbuf.is_mapped {
+                mapped_used_bytes += wbuf.len as u64;
+            } else {
+                vram_used_bytes += wbuf.len as u64;
+            }
+            weights.insert(name, GpuWeight {
+                ptr: wbuf.ptr,
+                qtype: ti.qtype,
+                cols: ti.cols(),
+                rows: ti.rows(),
+                is_mapped: wbuf.is_mapped,
+                alt_ptr: std::ptr::null_mut(),
+                exp_map: std::ptr::null_mut(),
+            });
+            owned_bufs.push(wbuf);
+        }
+        let moe_mapped_frac = residency_read_frac.unwrap_or(if exps_total_bytes > 0 {
+            exps_mapped_bytes as f32 / exps_total_bytes as f32
+        } else {
+            0.0
+        });
 
         let ev_a = rocm.raw_event_create();
         let ev_b = rocm.raw_event_create();
@@ -6548,6 +7009,26 @@ impl GpuStreamPlan {
             need_f32
         };
 
+        // Router histogram collection (expert residency calibration).
+        let exp_hist_path = if cfg.n_experts > 0 { expert_hist_path() } else { None };
+        let exp_hist_layers = cfg.n_layers + cfg.n_nextn_layers;
+        let exp_hist_experts = cfg.n_experts;
+        let (exp_hist_host, exp_hist_dev) = if exp_hist_path.is_some() {
+            let bytes = exp_hist_layers * cfg.n_experts * 4;
+            match rocm.raw_alloc_mapped(bytes.max(16)) {
+                Ok((h, dv)) => {
+                    unsafe { std::ptr::write_bytes(h as *mut u8, 0, bytes) };
+                    (h, dv)
+                }
+                Err(e) => {
+                    eprintln!("ferrum: expert hist alloc failed ({e}), collection off");
+                    (std::ptr::null_mut(), std::ptr::null_mut())
+                }
+            }
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
+
         let plan = Self {
             module, k, weights, owned_bufs, shared_layers, slots,
             page_alloc: Mutex::new(PageAllocState::new(ns, total_pages, max_pages_per_slot)),
@@ -6571,6 +7052,13 @@ impl GpuStreamPlan {
             layer_kv_descs_dev,
             std_needs_f32_block_in,
             vram_used_bytes, mapped_used_bytes,
+            moe_mapped_frac,
+            exp_hist_host,
+            exp_hist_dev,
+            exp_hist_layers,
+            exp_hist_experts,
+            exp_hist_path,
+            exp_hist_steps: AtomicUsize::new(0),
             prof: Mutex::new(StageProfiler::new()),
             mu: Mutex::new(()),
         };
@@ -6587,6 +7075,71 @@ impl GpuStreamPlan {
     #[inline]
     pub fn mtp_d2_margin(&self) -> f32 {
         self.mtp_d2_margin
+    }
+
+    pub fn moe_mapped_frac(&self) -> f32 {
+        self.moe_mapped_frac
+    }
+
+    /// Device pointer to this layer's histogram row, or null when
+    /// collection is off. `pre` is `blk.{layer}`.
+    fn exp_hist_row(&self, pre: &str, n_exp: usize) -> *mut core::ffi::c_void {
+        if self.exp_hist_dev.is_null() || n_exp != self.exp_hist_experts {
+            return std::ptr::null_mut();
+        }
+        let Some(l) = pre
+            .strip_prefix("blk.")
+            .and_then(|r| r.parse::<usize>().ok())
+        else {
+            return std::ptr::null_mut();
+        };
+        if l >= self.exp_hist_layers {
+            return std::ptr::null_mut();
+        }
+        unsafe { (self.exp_hist_dev as *mut u8).add(l * n_exp * 4) as *mut core::ffi::c_void }
+    }
+
+    /// Periodically persist the router histogram (every 256 decode
+    /// steps). One stream sync + ~40 KB write; gated by
+    /// `FERRUM_EXPERT_HIST`, no-op otherwise.
+    pub fn maybe_dump_expert_hist(&self, dev: &dyn StreamGpuDevice) {
+        if self.exp_hist_path.is_none() || self.exp_hist_host.is_null() {
+            return;
+        }
+        let n = self.exp_hist_steps.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 256 != 0 {
+            return;
+        }
+        self.dump_expert_hist(dev);
+    }
+
+    pub fn dump_expert_hist(&self, dev: &dyn StreamGpuDevice) {
+        let (Some(path), false) = (&self.exp_hist_path, self.exp_hist_host.is_null()) else {
+            return;
+        };
+        let _ = dev.raw_stream_sync();
+        let total = self.exp_hist_layers * self.exp_hist_experts;
+        let counts = unsafe {
+            std::slice::from_raw_parts(self.exp_hist_host as *const u32, total)
+        };
+        let mut out = format!(
+            "# ferrum expert hist v1 layers={} experts={}\n",
+            self.exp_hist_layers, self.exp_hist_experts
+        );
+        for l in 0..self.exp_hist_layers {
+            for e in 0..self.exp_hist_experts {
+                if e > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&counts[l * self.exp_hist_experts + e].to_string());
+            }
+            out.push('\n');
+        }
+        // Write-then-rename so a concurrent load never sees a torn file.
+        let tmp = format!("{path}.tmp");
+        if std::fs::write(&tmp, out).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
 
     pub fn min_swa_chunk_limit(&self) -> usize {
@@ -8680,9 +9233,11 @@ impl GpuStreamPlan {
             let mut ne = cfg.n_experts as i32;
             let mut tk = top_k as i32;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 6] = [
+            let mut hist = self.exp_hist_row(pre, cfg.n_experts);
+            let mut ps: [*mut core::ffi::c_void; 7] = [
                 &mut rp as *mut _ as *mut _, &mut ip as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
                 &mut ne as *mut _ as *mut _, &mut tk as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut hist as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.moe_topk_softmax, b_cnt as u32, 1, 1, 32, 1, 1, 0, &mut ps);
         }
@@ -8708,8 +9263,8 @@ impl GpuStreamPlan {
             && local_n_exp <= 256
             && wg.cols % 256 == 0
             && wd.cols % 256 == 0
-            && (wg.qtype.is_generic() || matches!(wg.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K))
-            && (wd.qtype.is_generic() || matches!(wd.qtype, GgmlType::Q4K | GgmlType::Q5K));
+            && (wg.qtype.is_generic() || matches!(wg.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
+            && (wd.qtype.is_generic() || matches!(wd.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
         if use_grouped {
             let total_pairs = (b_cnt * top_k) as i32;
             let max_u = (b_cnt * top_k).min(local_n_exp) as u32;
@@ -8741,11 +9296,15 @@ impl GpuStreamPlan {
                 GgmlType::IQ4XS => self.k.moe_gu_grp_iq4_xs,
                 GgmlType::Q4K => self.k.moe_gu_grp_q4_k,
                 GgmlType::Q5K => self.k.moe_gu_grp_q5_k,
+                GgmlType::Q6K => self.k.moe_gu_grp_q6_k,
                 qt => self.k.moe_gu_grp_gen[gen_index(qt).unwrap()],
             };
             {
                 let mut gp = wg.ptr;
                 let mut up_w = wu.ptr;
+                let mut gap = wg.alt_ptr;
+                let mut uap = wu.alt_ptr;
+                let mut emp = wg.exp_map;
                 let mut xp = self.sc.block_in_q;
                 let mut ue = self.sc.u_eids;
                 let mut uo = self.sc.u_off;
@@ -8755,8 +9314,10 @@ impl GpuStreamPlan {
                 let mut c = wg.cols as i32;
                 let mut ffi = ff as i32;
                 let mut tk = top_k as i32;
-                let mut ps: [*mut core::ffi::c_void; 11] = [
+                let mut ps: [*mut core::ffi::c_void; 14] = [
                     &mut gp as *mut _ as *mut _, &mut up_w as *mut _ as *mut _,
+                    &mut gap as *mut _ as *mut _, &mut uap as *mut _ as *mut _,
+                    &mut emp as *mut _ as *mut _,
                     &mut xp as *mut _ as *mut _, &mut ue as *mut _ as *mut _,
                     &mut uo as *mut _ as *mut _, &mut up as *mut _ as *mut _,
                     &mut uc as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
@@ -8766,12 +9327,16 @@ impl GpuStreamPlan {
             }
             self.launch_quant(rocm, self.sc.moe_h, self.sc.moe_hq, b_cnt * top_k * ff);
             let dn_fn = match wd.qtype {
+                GgmlType::IQ4XS => self.k.moe_down_grp_iq4_xs,
                 GgmlType::Q4K => self.k.moe_down_grp_q4_k,
                 GgmlType::Q5K => self.k.moe_down_grp_q5_k,
+                GgmlType::Q6K => self.k.moe_down_grp_q6_k,
                 qt => self.k.moe_down_grp_gen[gen_index(qt).unwrap()],
             };
             {
                 let mut dp = wd.ptr;
+                let mut dap = wd.alt_ptr;
+                let mut emp = wd.exp_map;
                 let mut hp = self.sc.moe_hq;
                 let mut ue = self.sc.u_eids;
                 let mut uo = self.sc.u_off;
@@ -8780,8 +9345,9 @@ impl GpuStreamPlan {
                 let mut out = self.sc.down_part;
                 let mut c = wd.cols as i32;
                 let mut r = wd.rows as i32;
-                let mut ps: [*mut core::ffi::c_void; 9] = [
-                    &mut dp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                let mut ps: [*mut core::ffi::c_void; 11] = [
+                    &mut dp as *mut _ as *mut _, &mut dap as *mut _ as *mut _,
+                    &mut emp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
                     &mut ue as *mut _ as *mut _, &mut uo as *mut _ as *mut _,
                     &mut up as *mut _ as *mut _, &mut uc as *mut _ as *mut _,
                     &mut out as *mut _ as *mut _, &mut c as *mut _ as *mut _, &mut r as *mut _ as *mut _,
@@ -8794,6 +9360,7 @@ impl GpuStreamPlan {
                 GgmlType::IQ4XS => (self.k.moe_gu_iq4_xs, true),
                 GgmlType::Q4K => (self.k.moe_gu_q4_k, true),
                 GgmlType::Q5K => (self.k.moe_gu_q5_k, true),
+                GgmlType::Q6K => (self.k.moe_gu_q6_k, true),
                 qt if qt.is_generic() && wg.cols % 256 == 0 => {
                     (self.k.moe_gu_gen[gen_index(qt).unwrap()], true)
                 }
@@ -8803,22 +9370,39 @@ impl GpuStreamPlan {
             {
                 let mut gp = wg.ptr;
                 let mut up = wu.ptr;
+                let mut gap = wg.alt_ptr;
+                let mut uap = wu.alt_ptr;
+                let mut emp = wg.exp_map;
                 let mut xp = if gu_q8 { self.sc.block_in_q } else { self.sc.block_in };
                 let mut eid = self.sc.exp_ids;
                 let mut hp = self.sc.moe_h;
                 let mut c = wg.cols as i32;
                 let mut ffi = ff as i32;
                 let mut tk = top_k as i32;
-                let mut ps: [*mut core::ffi::c_void; 8] = [
-                    &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _, &mut xp as *mut _ as *mut _,
-                    &mut eid as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
-                    &mut c as *mut _ as *mut _, &mut ffi as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
-                ];
-                let _ = rocm.raw_launch(gu_fn, ((ff as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                if gu_q8 {
+                    let mut ps: [*mut core::ffi::c_void; 11] = [
+                        &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _,
+                        &mut gap as *mut _ as *mut _, &mut uap as *mut _ as *mut _,
+                        &mut emp as *mut _ as *mut _, &mut xp as *mut _ as *mut _,
+                        &mut eid as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut c as *mut _ as *mut _, &mut ffi as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(gu_fn, ((ff as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                } else {
+                    // F32 fixture kernel: no residency indirection.
+                    let mut ps: [*mut core::ffi::c_void; 8] = [
+                        &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _, &mut xp as *mut _ as *mut _,
+                        &mut eid as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut c as *mut _ as *mut _, &mut ffi as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(gu_fn, ((ff as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                }
             }
             let (dn_fn, dn_q8) = match wd.qtype {
+                GgmlType::IQ4XS => (self.k.moe_down_iq4_xs, true),
                 GgmlType::Q4K => (self.k.moe_down_q4_k, true),
                 GgmlType::Q5K => (self.k.moe_down_q5_k, true),
+                GgmlType::Q6K => (self.k.moe_down_q6_k, true),
                 qt if qt.is_generic() && wd.cols % 256 == 0 => {
                     (self.k.moe_down_gen[gen_index(qt).unwrap()], true)
                 }
@@ -8830,18 +9414,30 @@ impl GpuStreamPlan {
             }
             {
                 let mut dp = wd.ptr;
+                let mut dap = wd.alt_ptr;
+                let mut emp = wd.exp_map;
                 let mut hp = if dn_q8 { self.sc.moe_hq } else { self.sc.moe_h };
                 let mut eid = self.sc.exp_ids;
                 let mut out = self.sc.down_part;
                 let mut c = wd.cols as i32;
                 let mut r = wd.rows as i32;
                 let mut tk = top_k as i32;
-                let mut ps: [*mut core::ffi::c_void; 7] = [
-                    &mut dp as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut eid as *mut _ as *mut _,
-                    &mut out as *mut _ as *mut _, &mut c as *mut _ as *mut _, &mut r as *mut _ as *mut _,
-                    &mut tk as *mut _ as *mut _,
-                ];
-                let _ = rocm.raw_launch(dn_fn, ((wd.rows as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                if dn_q8 {
+                    let mut ps: [*mut core::ffi::c_void; 9] = [
+                        &mut dp as *mut _ as *mut _, &mut dap as *mut _ as *mut _,
+                        &mut emp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut eid as *mut _ as *mut _, &mut out as *mut _ as *mut _,
+                        &mut c as *mut _ as *mut _, &mut r as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(dn_fn, ((wd.rows as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                } else {
+                    let mut ps: [*mut core::ffi::c_void; 7] = [
+                        &mut dp as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut eid as *mut _ as *mut _,
+                        &mut out as *mut _ as *mut _, &mut c as *mut _ as *mut _, &mut r as *mut _ as *mut _,
+                        &mut tk as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(dn_fn, ((wd.rows as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                }
             }
         }
         // Optional shared expert
@@ -9668,6 +10264,9 @@ impl GpuStreamPlan {
             }
         }
         rocm.raw_free_dev(self.layer_kv_descs_dev);
+        rocm.raw_free_host(self.exp_hist_host);
+        self.exp_hist_host = std::ptr::null_mut();
+        self.exp_hist_dev = std::ptr::null_mut();
         rocm.raw_free_host(self.snap_prefill_host);
         self.snap_prefill_host = std::ptr::null_mut();
         let s = &self.sc;
@@ -10353,6 +10952,15 @@ impl DualStreamPlan {
         match self {
             Self::Tp2(t) => t.ranks[0].mtp_d2_margin,
             Self::Pp2(p) => p.stage1.mtp_d2_margin,
+        }
+    }
+
+    pub fn moe_mapped_frac(&self) -> f32 {
+        match self {
+            Self::Tp2(t) => t.ranks[0].moe_mapped_frac(),
+            Self::Pp2(p) => {
+                (p.stage0.moe_mapped_frac() + p.stage1.moe_mapped_frac()) / 2.0
+            }
         }
     }
 
@@ -13559,6 +14167,8 @@ impl DFlash2Rank {
                 cols: scols,
                 rows: srows,
                 is_mapped: buf.is_mapped,
+                alt_ptr: std::ptr::null_mut(),
+                exp_map: std::ptr::null_mut(),
             });
             owned_bufs.push(buf);
             Ok(())
@@ -14734,6 +15344,466 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expert_residency_greedy_by_count() {
+        // 2 layers x 4 experts, slot cost 10, budget 30 -> 3 slots.
+        // Counts: layer0 hot experts 1,3; layer1 hot expert 2.
+        let counts = vec![vec![1, 100, 2, 90], vec![3, 4, 80, 5]];
+        let r = plan_expert_residency(Some(&counts), &[0, 1], &[10, 10], 4, 30);
+        assert_eq!(r[0], vec![false, true, false, true]);
+        assert_eq!(r[1], vec![false, false, true, false]);
+    }
+
+    #[test]
+    fn expert_residency_even_spread_without_hist() {
+        // 40 layers x 256 experts, budget for 23 layers' worth of slots:
+        // classic placement maps 17 whole layers; even spread must give
+        // every layer ~57% resident instead.
+        let nl = 40;
+        let ids: Vec<usize> = (0..nl).collect();
+        let costs = vec![100usize; nl];
+        let budget = (23 * 256 * 100) as u64;
+        let r = plan_expert_residency(None, &ids, &costs, 256, budget);
+        let per_layer: Vec<usize> = r.iter().map(|row| row.iter().filter(|&&x| x).count()).collect();
+        let total: usize = per_layer.iter().sum();
+        assert_eq!(total, 23 * 256);
+        let (mn, mx) = (*per_layer.iter().min().unwrap(), *per_layer.iter().max().unwrap());
+        assert!(mx - mn <= 1, "spread {mn}..{mx}");
+        assert!(mn > 100, "every layer mostly resident, min {mn}");
+    }
+
+    #[test]
+    fn expert_residency_skewed_hist_covers_most_reads() {
+        // Zipf-like routing: expert e count ~ 1000/(e+1) in every layer.
+        // Budget = 57% of slots (PC-like). Covered routing mass must be
+        // far above the 57% slot share and above classic whole-layer
+        // placement (23/40 layers resident = 57.5% of reads).
+        let nl = 40;
+        let ne = 256;
+        let counts: Vec<Vec<u64>> = (0..nl)
+            .map(|_| (0..ne).map(|e| (100_000 / (e + 1)) as u64).collect())
+            .collect();
+        let ids: Vec<usize> = (0..nl).collect();
+        let costs = vec![100usize; nl];
+        let budget = (23 * 256 * 100) as u64;
+        let r = plan_expert_residency(Some(&counts), &ids, &costs, ne, budget);
+        let (mut hit, mut tot) = (0u64, 0u64);
+        for l in 0..nl {
+            for e in 0..ne {
+                tot += counts[l][e];
+                if r[l][e] {
+                    hit += counts[l][e];
+                }
+            }
+        }
+        let covered = hit as f64 / tot as f64;
+        assert!(covered > 0.80, "covered {covered:.3}");
+    }
+
+    #[test]
+    fn expert_residency_budget_never_exceeded() {
+        let counts = vec![vec![10, 9, 8], vec![7, 6, 5]];
+        // Uneven slot costs; budget fits only part.
+        let r = plan_expert_residency(Some(&counts), &[0, 1], &[30, 7], 3, 44);
+        let spent: usize = r
+            .iter()
+            .zip([30usize, 7])
+            .map(|(row, c)| row.iter().filter(|&&x| x).count() * c)
+            .sum();
+        assert!(spent <= 44, "spent {spent}");
+    }
+
+    #[test]
+    fn expert_hist_roundtrip_parse() {
+        let dir = std::env::temp_dir().join(format!("ferrum-hist-test-{}", std::process::id()));
+        let path = dir.to_string_lossy().to_string();
+        std::fs::write(&path, "# ferrum expert hist v1 layers=2 experts=3\n1 2 3\n4 5 6\n").unwrap();
+        let h = load_expert_hist(&path, 2, 3).unwrap();
+        assert_eq!(h, vec![vec![1, 2, 3], vec![4, 5, 6]]);
+        assert!(load_expert_hist(&path, 3, 3).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn expert_residency_upload_split_executes_on_gpu() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        use crate::gguf::{GgufBuilder, GgufModelFile};
+        // 2 layers x 8 experts, embd=512, ff=256, IQ4_XS everywhere.
+        let (embd, ff, n_exp) = (512usize, 256usize, 8usize);
+        let gate_bytes = ff * (embd / 256) * 136 * n_exp;
+        let down_bytes = embd * (ff / 256) * 136 * n_exp;
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd_bytes = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    (seed >> 24) as u8
+                })
+                .collect()
+        };
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", "qwen4exp")
+            .kv_u32("qwen4exp.embedding_length", embd as u32)
+            .kv_u32("qwen4exp.block_count", 2)
+            .kv_u32("qwen4exp.expert_count", n_exp as u32)
+            .kv_u32("qwen4exp.expert_used_count", 2)
+            .kv_u32("qwen4exp.expert_feed_forward_length", ff as u32)
+            .kv_u32("qwen4exp.attention.head_count", 4)
+            .kv_u32("qwen4exp.attention.head_count_kv", 2)
+            .kv_u32("qwen4exp.attention.key_length", 128);
+        let mut deferred = Vec::new();
+        for l in 0..2 {
+            for (suf, dims, nbytes) in [
+                ("ffn_gate_exps.weight", vec![embd, ff, n_exp], gate_bytes),
+                ("ffn_up_exps.weight", vec![embd, ff, n_exp], gate_bytes),
+                ("ffn_down_exps.weight", vec![ff, embd, n_exp], down_bytes),
+            ] {
+                let name = format!("blk.{l}.{suf}");
+                b = b.tensor_raw(&name, dims, GgmlType::IQ4XS, rnd_bytes(nbytes));
+                deferred.push((4u8, l, name));
+            }
+        }
+        let path = std::env::temp_dir().join(format!("ferrum-residency-{}.gguf", std::process::id()));
+        std::fs::write(&path, b.build()).unwrap();
+        let gguf = GgufModelFile::open(&path).unwrap();
+        let cfg = ModelConfig::from_gguf(&gguf, 16);
+        assert_eq!(cfg.n_experts, n_exp);
+        assert_eq!(cfg.n_layers, 2);
+
+        // Budget: exactly 5 expert slots + exp_map tables.
+        let slot_cost = (gate_bytes + gate_bytes + down_bytes) / n_exp;
+        let mut vram_rem = (5 * slot_cost + 2 * n_exp * 4) as u64;
+        let mut weights = HashMap::new();
+        let mut owned = Vec::new();
+        let (mut vu, mut mu, mut et, mut em) = (0u64, 0u64, 0u64, 0u64);
+        let (mut vs, mut ps) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        upload_expert_residency(
+            dev, &gguf, &cfg, deferred, &mut vram_rem,
+            &mut weights, &mut owned, &mut vu, &mut mu, &mut et, &mut em,
+            &mut vs, &mut ps,
+        )
+        .unwrap();
+        assert_eq!(weights.len(), 6);
+        assert_eq!(et, (2 * (gate_bytes * 2 + down_bytes)) as u64);
+        // 11 of 16 slots mapped.
+        assert_eq!(em, (11 * slot_cost) as u64, "mapped bytes {em}");
+        for l in 0..2 {
+            let w = weights[&format!("blk.{l}.ffn_gate_exps.weight")];
+            assert!(!w.exp_map.is_null() && !w.alt_ptr.is_null() && !w.ptr.is_null());
+            assert!(w.is_mapped);
+            // Read exp_map back and verify it is a valid packed permutation.
+            let (host, dptr) = dev.raw_alloc_mapped(n_exp * 4).unwrap();
+            unsafe {
+                assert_eq!(dev.raw_d2d_async(dptr, w.exp_map, n_exp * 4), 0);
+            }
+            dev.raw_stream_sync().unwrap();
+            let map = unsafe { std::slice::from_raw_parts(host as *const i32, n_exp) };
+            let mut res: Vec<i32> = map.iter().copied().filter(|&m| m >= 0).collect();
+            let mut mapped: Vec<i32> = map.iter().copied().filter(|&m| m < 0).map(|m| !m).collect();
+            res.sort_unstable();
+            mapped.sort_unstable();
+            assert_eq!(res, (0..res.len() as i32).collect::<Vec<_>>(), "layer {l} resident packed");
+            assert_eq!(mapped, (0..mapped.len() as i32).collect::<Vec<_>>(), "layer {l} mapped packed");
+            assert_eq!(res.len() + mapped.len(), n_exp);
+            // Even spread without histogram: 5 slots over 2 layers -> 3+2.
+            assert!((2..=3).contains(&res.len()), "layer {l} resident {}", res.len());
+            dev.raw_free_host(host);
+        }
+        for buf in owned {
+            dev.free_weight_buf(buf);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn moe_down_iq4_xs_q6_k_grouped_and_residency_match_direct_on_gpu() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return; // no GPU on this host; lab/PC runs exercise it
+        };
+        dev.set_device_active();
+        let module = dev
+            .compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream")
+            .expect("compile kernel suite");
+        let get = |n: &str| dev.module_get_fn(module, n).unwrap();
+
+        // Deterministic pseudo-random bytes.
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 24) as u8
+        };
+        let iq4_block = |rnd: &mut dyn FnMut() -> u8| -> Vec<u8> {
+            let mut b = vec![0u8; 136];
+            // Realistic scale: dl = d * (ls - 32) with ls ~= 40, so
+            // |w| ~ 0.0016 * |K| ~ 0.08 and the CPU-reference dot is not
+            // dominated by cancellation of huge synthetic weights.
+            let d = crate::quant::f32_to_f16(0.0002);
+            b[0] = d as u8;
+            b[1] = (d >> 8) as u8;
+            b[2] = 0xAA; // scales_h: 2 bits per sub-block = 2
+            b[3] = 0xAA;
+            for v in b.iter_mut().skip(4).take(4) {
+                *v = 0x88; // scales_l nibbles = 8 -> ls = 8 + (2 << 4) = 40
+            }
+            for v in b.iter_mut().skip(8) {
+                *v = rnd();
+            }
+            b
+        };
+        let q6k_block = |rnd: &mut dyn FnMut() -> u8| -> Vec<u8> {
+            let mut b = vec![0u8; 210];
+            for v in b.iter_mut().take(192) {
+                *v = rnd();
+            }
+            for v in b.iter_mut().skip(192).take(16) {
+                *v = (rnd() % 5) as i8 as u8; // small scales
+            }
+            let d = crate::quant::f32_to_f16(0.01);
+            b[208] = d as u8;
+            b[209] = (d >> 8) as u8;
+            b
+        };
+
+        let (n_exp, rows, cols, top_k, b_cnt) = (8usize, 64usize, 512usize, 2usize, 3usize);
+        let pairs = b_cnt * top_k;
+        let nb = cols / 256;
+        let mk_w = |blk: &dyn Fn(&mut dyn FnMut() -> u8) -> Vec<u8>, rnd: &mut dyn FnMut() -> u8| -> Vec<u8> {
+            let mut w = Vec::new();
+            for _ in 0..n_exp * rows * nb {
+                w.extend_from_slice(&blk(rnd));
+            }
+            w
+        };
+        let w_down_iq4 = mk_w(&iq4_block, &mut rnd);
+        let w_gate_q6 = mk_w(&q6k_block, &mut rnd);
+        let w_up_q6 = mk_w(&q6k_block, &mut rnd);
+        let w_down_q6 = mk_w(&q6k_block, &mut rnd);
+
+        let exp_ids: Vec<i32> = vec![1, 4, 4, 6, 1, 2];
+        let h: Vec<f32> = (0..pairs * cols).map(|i| ((i as f32) * 0.013).sin() * 0.7).collect();
+        let x: Vec<f32> = (0..b_cnt * cols).map(|i| ((i as f32) * 0.017).cos() * 0.6).collect();
+
+        unsafe {
+            let up = |bytes: &[u8]| -> *mut core::ffi::c_void {
+                let mut rem = u64::MAX;
+                dev.upload_weight_auto(bytes, true, &mut rem).unwrap().ptr
+            };
+            let up_i32 = |v: &[i32]| -> *mut core::ffi::c_void {
+                let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                up(&raw)
+            };
+            let quant = |vals: &[f32]| -> *mut core::ffi::c_void {
+                let x_dev = dev.raw_alloc_dev(vals.len() * 4).unwrap();
+                assert_eq!(dev.raw_h2d_async(x_dev, vals.as_ptr() as *const _, vals.len() * 4), 0);
+                let tb = vals.len() / 32;
+                let xq = dev.raw_alloc_dev(tb * 40).unwrap();
+                let (mut px, mut pxq, mut ptb) = (x_dev, xq, tb as i32);
+                let mut ps = [
+                    &mut px as *mut _ as *mut core::ffi::c_void,
+                    &mut pxq as *mut _ as *mut core::ffi::c_void,
+                    &mut ptb as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(get("quantize_q8_1"), ((tb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut ps), 0);
+                xq
+            };
+            let hq = quant(&h);
+            let xq = quant(&x);
+            let eid_dev = up_i32(&exp_ids);
+            let out_mapped = |n: usize| -> (*mut core::ffi::c_void, *mut core::ffi::c_void) {
+                dev.raw_alloc_mapped(n * 4).unwrap()
+            };
+            let read = |host: *mut core::ffi::c_void, n: usize| -> Vec<f32> {
+                dev.raw_stream_sync().unwrap();
+                std::slice::from_raw_parts(host as *const f32, n).to_vec()
+            };
+            let null = std::ptr::null_mut::<core::ffi::c_void>();
+
+            // Unique-expert tables for grouped launches.
+            let u_eids = dev.raw_alloc_dev(256 * 4).unwrap();
+            let u_off = dev.raw_alloc_dev(257 * 4).unwrap();
+            let u_pairs = dev.raw_alloc_dev(pairs * 4).unwrap();
+            let u_cnt = dev.raw_alloc_dev(4).unwrap();
+            {
+                let (mut a, mut b2, mut c, mut d2, mut e) = (eid_dev, u_eids, u_off, u_pairs, u_cnt);
+                let (mut ne, mut tp) = (n_exp as i32, pairs as i32);
+                let mut ps = [
+                    &mut a as *mut _ as *mut core::ffi::c_void,
+                    &mut b2 as *mut _ as *mut core::ffi::c_void,
+                    &mut c as *mut _ as *mut core::ffi::c_void,
+                    &mut d2 as *mut _ as *mut core::ffi::c_void,
+                    &mut e as *mut _ as *mut core::ffi::c_void,
+                    &mut ne as *mut _ as *mut core::ffi::c_void,
+                    &mut tp as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(get("moe_build_unique_k"), 1, 1, 1, 256, 1, 1, 0, &mut ps), 0);
+            }
+
+            // --- down IQ4_XS: direct vs grouped vs residency-split grouped
+            let run_down = |kernel: &str, w: *mut core::ffi::c_void, alt: *mut core::ffi::c_void,
+                            emap: *mut core::ffi::c_void, grouped: bool|
+             -> Vec<f32> {
+                let (oh, od) = out_mapped(pairs * rows);
+                let (mut pw, mut pa, mut pm, mut ph, mut po) = (w, alt, emap, hq, od);
+                let (mut pc, mut pr) = (cols as i32, rows as i32);
+                if grouped {
+                    let (mut ue, mut uo, mut upr, mut uc) = (u_eids, u_off, u_pairs, u_cnt);
+                    let mut ps = [
+                        &mut pw as *mut _ as *mut core::ffi::c_void,
+                        &mut pa as *mut _ as *mut core::ffi::c_void,
+                        &mut pm as *mut _ as *mut core::ffi::c_void,
+                        &mut ph as *mut _ as *mut core::ffi::c_void,
+                        &mut ue as *mut _ as *mut core::ffi::c_void,
+                        &mut uo as *mut _ as *mut core::ffi::c_void,
+                        &mut upr as *mut _ as *mut core::ffi::c_void,
+                        &mut uc as *mut _ as *mut core::ffi::c_void,
+                        &mut po as *mut _ as *mut core::ffi::c_void,
+                        &mut pc as *mut _ as *mut core::ffi::c_void,
+                        &mut pr as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(get(kernel), ((rows as u32) + 3) / 4, pairs as u32, 1, 128, 1, 1, 0, &mut ps), 0);
+                } else {
+                    let mut pe = eid_dev;
+                    let mut tk = top_k as i32;
+                    let mut ps = [
+                        &mut pw as *mut _ as *mut core::ffi::c_void,
+                        &mut pa as *mut _ as *mut core::ffi::c_void,
+                        &mut pm as *mut _ as *mut core::ffi::c_void,
+                        &mut ph as *mut _ as *mut core::ffi::c_void,
+                        &mut pe as *mut _ as *mut core::ffi::c_void,
+                        &mut po as *mut _ as *mut core::ffi::c_void,
+                        &mut pc as *mut _ as *mut core::ffi::c_void,
+                        &mut pr as *mut _ as *mut core::ffi::c_void,
+                        &mut tk as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(get(kernel), ((rows as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps), 0);
+                }
+                read(oh, pairs * rows)
+            };
+
+            let w_iq4 = up(&w_down_iq4);
+            let direct = run_down("moe_down_iq4_xs", w_iq4, null, null, false);
+            let grouped = run_down("moe_down_grp_iq4_xs", w_iq4, null, null, true);
+            // Residency split: resident [6,1,4] (permuted), mapped [7,0,2,3,5].
+            let exp_bytes = w_down_iq4.len() / n_exp;
+            let resident_order = [6usize, 1, 4];
+            let mapped_order = [7usize, 0, 2, 3, 5];
+            let mut emap = vec![0i32; n_exp];
+            let mut res_arena = Vec::new();
+            for (i, &e) in resident_order.iter().enumerate() {
+                emap[e] = i as i32;
+                res_arena.extend_from_slice(&w_down_iq4[e * exp_bytes..(e + 1) * exp_bytes]);
+            }
+            let mut map_arena = Vec::new();
+            for (i, &e) in mapped_order.iter().enumerate() {
+                emap[e] = !(i as i32);
+                map_arena.extend_from_slice(&w_down_iq4[e * exp_bytes..(e + 1) * exp_bytes]);
+            }
+            let split = run_down(
+                "moe_down_grp_iq4_xs",
+                up(&res_arena),
+                up(&map_arena),
+                up_i32(&emap),
+                true,
+            );
+            let split_direct = run_down(
+                "moe_down_iq4_xs",
+                up(&res_arena),
+                up(&map_arena),
+                up_i32(&emap),
+                false,
+            );
+            for (name, v) in [("grouped", &grouped), ("split", &split), ("split_direct", &split_direct)] {
+                for (i, (a, b)) in direct.iter().zip(v.iter()).enumerate() {
+                    assert!((a - b).abs() <= 1e-4 + 1e-4 * a.abs(), "{name}[{i}] {a} vs {b}");
+                }
+            }
+            // CPU reference sanity (dequantized weights x f32 activations).
+            let mut row_f = vec![0.0f32; cols];
+            for p in 0..pairs {
+                let eid = exp_ids[p] as usize;
+                for r in 0..rows {
+                    let off = (eid * rows + r) * nb * 136;
+                    crate::quant::dequantize_row(
+                        GgmlType::IQ4XS,
+                        &w_down_iq4[off..off + nb * 136],
+                        &mut row_f,
+                    );
+                    let expect: f32 = row_f.iter().zip(&h[p * cols..(p + 1) * cols]).map(|(a, b)| a * b).sum();
+                    let got = direct[p * rows + r];
+                    assert!(
+                        (got - expect).abs() <= 0.02 + 0.05 * expect.abs(),
+                        "cpu ref p{p} r{r}: got {got} expect {expect}"
+                    );
+                }
+            }
+
+            // --- Q6_K gate/up grouped vs direct, down grouped vs direct
+            let run_gu = |kernel: &str, grouped: bool| -> Vec<f32> {
+                let (oh, od) = out_mapped(pairs * rows);
+                let (mut pg, mut pu, mut pa, mut pa2, mut pm, mut px, mut po) =
+                    (up(&w_gate_q6), up(&w_up_q6), null, null, null, xq, od);
+                let (mut pc, mut pf, mut tk) = (cols as i32, rows as i32, top_k as i32);
+                if grouped {
+                    let (mut ue, mut uo, mut upr, mut uc) = (u_eids, u_off, u_pairs, u_cnt);
+                    let mut ps = [
+                        &mut pg as *mut _ as *mut core::ffi::c_void,
+                        &mut pu as *mut _ as *mut core::ffi::c_void,
+                        &mut pa as *mut _ as *mut core::ffi::c_void,
+                        &mut pa2 as *mut _ as *mut core::ffi::c_void,
+                        &mut pm as *mut _ as *mut core::ffi::c_void,
+                        &mut px as *mut _ as *mut core::ffi::c_void,
+                        &mut ue as *mut _ as *mut core::ffi::c_void,
+                        &mut uo as *mut _ as *mut core::ffi::c_void,
+                        &mut upr as *mut _ as *mut core::ffi::c_void,
+                        &mut uc as *mut _ as *mut core::ffi::c_void,
+                        &mut po as *mut _ as *mut core::ffi::c_void,
+                        &mut pc as *mut _ as *mut core::ffi::c_void,
+                        &mut pf as *mut _ as *mut core::ffi::c_void,
+                        &mut tk as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(get(kernel), ((rows as u32) + 3) / 4, pairs as u32, 1, 128, 1, 1, 0, &mut ps), 0);
+                } else {
+                    let mut pe = eid_dev;
+                    let mut ps = [
+                        &mut pg as *mut _ as *mut core::ffi::c_void,
+                        &mut pu as *mut _ as *mut core::ffi::c_void,
+                        &mut pa as *mut _ as *mut core::ffi::c_void,
+                        &mut pa2 as *mut _ as *mut core::ffi::c_void,
+                        &mut pm as *mut _ as *mut core::ffi::c_void,
+                        &mut px as *mut _ as *mut core::ffi::c_void,
+                        &mut pe as *mut _ as *mut core::ffi::c_void,
+                        &mut po as *mut _ as *mut core::ffi::c_void,
+                        &mut pc as *mut _ as *mut core::ffi::c_void,
+                        &mut pf as *mut _ as *mut core::ffi::c_void,
+                        &mut tk as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(get(kernel), ((rows as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps), 0);
+                }
+                read(oh, pairs * rows)
+            };
+            let gu_direct = run_gu("moe_gu_q6_k", false);
+            let gu_grouped = run_gu("moe_gu_grp_q6_k", true);
+            for (i, (a, b)) in gu_direct.iter().zip(gu_grouped.iter()).enumerate() {
+                assert!((a - b).abs() <= 1e-4 + 1e-4 * a.abs(), "gu q6k[{i}] {a} vs {b}");
+            }
+            let w_q6 = up(&w_down_q6);
+            let dn_direct = run_down("moe_down_q6_k", w_q6, null, null, false);
+            let dn_grouped = run_down("moe_down_grp_q6_k", w_q6, null, null, true);
+            for (i, (a, b)) in dn_direct.iter().zip(dn_grouped.iter()).enumerate() {
+                assert!((a - b).abs() <= 1e-4 + 1e-4 * a.abs(), "down q6k[{i}] {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
     fn unified_paged_kv_allocator_evicts_lru_idle_tail_and_guards_busy() {
         // 4 total pages (1024 unified tokens), 2 slots each allowed up to 4 pages
         let mut pa = PageAllocState::new(2, 4, 4);
@@ -14833,10 +15903,10 @@ mod tests {
             "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
             "q4_gemm_bf16", "q4_gemm_bf16_b8", "q4_gemm_bf16_b16", "q4_gemm_f16", "q4_gemm_f32", "q4_gemm_f32_row1",
             "moe_topk_softmax", "moe_build_unique_k",
-            "moe_gu_iq4_xs", "moe_gu_q4_k", "moe_gu_q5_k", "moe_gu_f32",
-            "moe_gu_grp_iq4_xs", "moe_gu_grp_q4_k", "moe_gu_grp_q5_k",
-            "moe_down_q4_k", "moe_down_q5_k", "moe_down_f32",
-            "moe_down_grp_q4_k", "moe_down_grp_q5_k",
+            "moe_gu_iq4_xs", "moe_gu_q4_k", "moe_gu_q5_k", "moe_gu_q6_k", "moe_gu_f32",
+            "moe_gu_grp_iq4_xs", "moe_gu_grp_q4_k", "moe_gu_grp_q5_k", "moe_gu_grp_q6_k",
+            "moe_down_iq4_xs", "moe_down_q4_k", "moe_down_q5_k", "moe_down_q6_k", "moe_down_f32",
+            "moe_down_grp_iq4_xs", "moe_down_grp_q4_k", "moe_down_grp_q5_k", "moe_down_grp_q6_k",
             "q4_gemm_gen_q4_0", "q4_gemm_gen_q4_0_b8", "q4_gemm_gen_q4_0_b16", "moe_gu_grp_gen_q4_0", "moe_down_grp_gen_q4_0", "moe_gu_gen_q4_0", "moe_down_gen_q4_0", "embed_tok_gen_q4_0", "q4_gemm_gen_q4_1", "q4_gemm_gen_q4_1_b8", "q4_gemm_gen_q4_1_b16", "moe_gu_grp_gen_q4_1", "moe_down_grp_gen_q4_1", "moe_gu_gen_q4_1", "moe_down_gen_q4_1", "embed_tok_gen_q4_1", "q4_gemm_gen_q5_0", "q4_gemm_gen_q5_0_b8", "q4_gemm_gen_q5_0_b16", "moe_gu_grp_gen_q5_0", "moe_down_grp_gen_q5_0", "moe_gu_gen_q5_0", "moe_down_gen_q5_0", "embed_tok_gen_q5_0", "q4_gemm_gen_q5_1", "q4_gemm_gen_q5_1_b8", "q4_gemm_gen_q5_1_b16", "moe_gu_grp_gen_q5_1", "moe_down_grp_gen_q5_1", "moe_gu_gen_q5_1", "moe_down_gen_q5_1", "embed_tok_gen_q5_1", "q4_gemm_gen_iq4_nl", "q4_gemm_gen_iq4_nl_b8", "q4_gemm_gen_iq4_nl_b16", "moe_gu_grp_gen_iq4_nl", "moe_down_grp_gen_iq4_nl", "moe_gu_gen_iq4_nl", "moe_down_gen_iq4_nl", "embed_tok_gen_iq4_nl", "q4_gemm_gen_q2_k", "q4_gemm_gen_q2_k_b8", "q4_gemm_gen_q2_k_b16", "moe_gu_grp_gen_q2_k", "moe_down_grp_gen_q2_k", "moe_gu_gen_q2_k", "moe_down_gen_q2_k", "embed_tok_gen_q2_k", "q4_gemm_gen_q3_k", "q4_gemm_gen_q3_k_b8", "q4_gemm_gen_q3_k_b16", "moe_gu_grp_gen_q3_k", "moe_down_grp_gen_q3_k", "moe_gu_gen_q3_k", "moe_down_gen_q3_k", "embed_tok_gen_q3_k", "q4_gemm_gen_q8_k", "q4_gemm_gen_q8_k_b8", "q4_gemm_gen_q8_k_b16", "moe_gu_grp_gen_q8_k", "moe_down_grp_gen_q8_k", "moe_gu_gen_q8_k", "moe_down_gen_q8_k", "embed_tok_gen_q8_k", "q4_gemm_gen_iq1_s", "q4_gemm_gen_iq1_s_b8", "q4_gemm_gen_iq1_s_b16", "moe_gu_grp_gen_iq1_s", "moe_down_grp_gen_iq1_s", "moe_gu_gen_iq1_s", "moe_down_gen_iq1_s", "embed_tok_gen_iq1_s", "q4_gemm_gen_iq1_m", "q4_gemm_gen_iq1_m_b8", "q4_gemm_gen_iq1_m_b16", "moe_gu_grp_gen_iq1_m", "moe_down_grp_gen_iq1_m", "moe_gu_gen_iq1_m", "moe_down_gen_iq1_m", "embed_tok_gen_iq1_m", "q4_gemm_gen_iq2_xxs", "q4_gemm_gen_iq2_xxs_b8", "q4_gemm_gen_iq2_xxs_b16", "moe_gu_grp_gen_iq2_xxs", "moe_down_grp_gen_iq2_xxs", "moe_gu_gen_iq2_xxs", "moe_down_gen_iq2_xxs", "embed_tok_gen_iq2_xxs", "q4_gemm_gen_iq2_xs", "q4_gemm_gen_iq2_xs_b8", "q4_gemm_gen_iq2_xs_b16", "moe_gu_grp_gen_iq2_xs", "moe_down_grp_gen_iq2_xs", "moe_gu_gen_iq2_xs", "moe_down_gen_iq2_xs", "embed_tok_gen_iq2_xs", "q4_gemm_gen_iq2_s", "q4_gemm_gen_iq2_s_b8", "q4_gemm_gen_iq2_s_b16", "moe_gu_grp_gen_iq2_s", "moe_down_grp_gen_iq2_s", "moe_gu_gen_iq2_s", "moe_down_gen_iq2_s", "embed_tok_gen_iq2_s", "q4_gemm_gen_iq3_xxs", "q4_gemm_gen_iq3_xxs_b8", "q4_gemm_gen_iq3_xxs_b16", "moe_gu_grp_gen_iq3_xxs", "moe_down_grp_gen_iq3_xxs", "moe_gu_gen_iq3_xxs", "moe_down_gen_iq3_xxs", "embed_tok_gen_iq3_xxs", "q4_gemm_gen_iq3_s", "q4_gemm_gen_iq3_s_b8", "q4_gemm_gen_iq3_s_b16", "moe_gu_grp_gen_iq3_s", "moe_down_grp_gen_iq3_s", "moe_gu_gen_iq3_s", "moe_down_gen_iq3_s", "embed_tok_gen_iq3_s",
             "moe_shexp_gu_swiglu_q8_0", "shexp_swiglu_dot", "moe_combine_shexp",
             "grouped_rms_norm_k", "grouped_rms_norm_q8_1_k",

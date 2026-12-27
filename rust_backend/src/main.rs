@@ -24,6 +24,7 @@ mod quant_tables;
 mod ram_cache;
 mod gpu_stream;
 mod sampler;
+mod spec_adapt;
 mod server;
 mod spirv;
 mod ssh_mux;

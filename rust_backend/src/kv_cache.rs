@@ -452,6 +452,8 @@ pub struct Slot {
     pub busy: bool,
     pub last_used_seq: u64,
     pub mtp_accept_ema: f32,
+    /// Per-depth conditional acceptance tracker for adaptive draft budget.
+    pub spec_adapt: crate::spec_adapt::SpecAdapt,
     pub n_ctx: usize,
     pub tokens: Vec<u32>,
     pub n_past: usize,
@@ -542,6 +544,7 @@ impl Slot {
             busy: false,
             last_used_seq: 0,
             mtp_accept_ema: 0.60,
+            spec_adapt: crate::spec_adapt::SpecAdapt::default(),
             n_ctx,
             tokens: Vec::new(),
             n_past: 0,
@@ -646,6 +649,7 @@ impl Slot {
         self.n_prompt_tokens = 0;
         self.n_prompt_tokens_cache = 0;
         self.mtp_accept_ema = 0.60;
+        self.spec_adapt.decay_to_prior();
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
         self.checkpoints.clear();
