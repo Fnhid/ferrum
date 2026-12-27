@@ -276,6 +276,12 @@ pub struct OtaConfig {
     pub backend_stdout: Option<PathBuf>,
     pub backend_stderr: Option<PathBuf>,
     pub health_path: String,
+    /// After /health passes, require a real generation (catches degenerate
+    /// backends that answer health checks but emit ~1 token / EOS).
+    pub generation_probe: bool,
+    pub probe_timeout_s: u64,
+    pub probe_min_tokens: usize,
+    pub probe_path: String,
     pub load_timeout_s: u64,
     pub hold_timeout_s: u64,
     pub drain_window_s: u64,
@@ -313,6 +319,10 @@ impl OtaConfig {
             backend_stdout: None,
             backend_stderr: None,
             health_path: "/health".to_string(),
+            generation_probe: true,
+            probe_timeout_s: 120,
+            probe_min_tokens: 8,
+            probe_path: "/v1/chat/completions".to_string(),
             load_timeout_s: 900,
             hold_timeout_s: 1800,
             drain_window_s: 1800,
@@ -423,6 +433,19 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     c.backend_stderr = s("backend_stderr").map(|x| resolve_path(base, &x));
     if let Some(x) = s("health_path") {
         c.health_path = x;
+    }
+    if let Some(x) = b("generation_probe") {
+        c.generation_probe = x;
+    }
+    if let Some(x) = n("probe_timeout_s") {
+        c.probe_timeout_s = x.max(5.0) as u64;
+    }
+    if let Some(x) = n("probe_min_tokens") {
+        // Floor of 2: a 1-token (immediate EOS) reply must never pass.
+        c.probe_min_tokens = (x.max(2.0)) as usize;
+    }
+    if let Some(x) = s("probe_path").filter(|x| x.starts_with('/')) {
+        c.probe_path = x;
     }
     if let Some(x) = n("load_timeout_s") {
         c.load_timeout_s = x.max(10.0) as u64;
@@ -763,6 +786,66 @@ fn http_plain(
 
 fn health_at(base: &str, path: &str) -> bool {
     matches!(http_plain("GET", &format!("{}{}", base, path), &[], None, Duration::from_secs(3)), Ok((200, _)))
+}
+
+/// Pure verdict for a generation-probe response: Ok(completion_tokens) only when
+/// the backend really generated at least `min_tokens` tokens of visible output.
+/// A healthy-looking backend stuck emitting a single EOS token fails here.
+fn probe_verdict(status: u16, body: &[u8], min_tokens: usize) -> Result<usize, String> {
+    let text = String::from_utf8_lossy(body);
+    let snippet: String = text.chars().take(200).collect();
+    if status != 200 {
+        return Err(format!("probe HTTP {}: {}", status, snippet.trim()));
+    }
+    let v = json::parse(&text).map_err(|e| format!("probe response is not JSON ({}): {}", e, snippet.trim()))?;
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| err.to_json());
+        return Err(format!("probe error response: {}", msg));
+    }
+    let tokens = v
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|t| t.as_usize())
+        .ok_or_else(|| format!("probe response missing usage.completion_tokens: {}", snippet.trim()))?;
+    let msg = v
+        .get("choices")
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .ok_or_else(|| format!("probe response missing choices[0].message: {}", snippet.trim()))?;
+    let visible = ["content", "reasoning_content"]
+        .iter()
+        .any(|k| msg.get(k).and_then(|x| x.as_str()).map(|t| !t.trim().is_empty()).unwrap_or(false))
+        || msg.get("tool_calls").and_then(|t| t.as_arr()).map(|a| !a.is_empty()).unwrap_or(false);
+    if !visible {
+        return Err(format!("probe generated {} token(s) but no visible output", tokens));
+    }
+    if tokens < min_tokens.max(2) {
+        return Err(format!(
+            "probe generated only {} token(s), need >= {} (degenerate/EOS backend?)",
+            tokens,
+            min_tokens.max(2)
+        ));
+    }
+    Ok(tokens)
+}
+
+/// One real chat completion against the just-started backend. Deterministic
+/// (temperature 0, thinking off) so a sane model always clears the token floor.
+fn generation_probe_at(base: &str, path: &str, min_tokens: usize, timeout: Duration) -> Result<usize, String> {
+    let max_tokens = min_tokens.saturating_mul(4).max(64);
+    let body = format!(
+        r#"{{"messages":[{{"role":"user","content":"Count from one to twenty in English words, separated by spaces."}}],"temperature":0,"max_tokens":{},"stream":false,"chat_template_kwargs":{{"enable_thinking":false}}}}"#,
+        max_tokens
+    );
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let (status, resp) = http_plain("POST", &format!("{}{}", base, path), &headers, Some(body.as_bytes()), timeout)
+        .map_err(|e| format!("probe request failed: {}", e))?;
+    probe_verdict(status, &resp, min_tokens)
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,6 +1894,30 @@ fn start_backend(cfg: &OtaConfig, binary: &Path) -> Result<BackendProc, String> 
         let t0 = Instant::now();
         if wait_backend_healthy(cfg, &mut child, Duration::from_secs(cfg.load_timeout_s)) {
             olog(&format!("backend pid {} healthy after {:.1}s", pid, t0.elapsed().as_secs_f64()));
+            if cfg.generation_probe {
+                let base = cfg.backend_base();
+                match generation_probe_at(
+                    &base,
+                    &cfg.probe_path,
+                    cfg.probe_min_tokens,
+                    Duration::from_secs(cfg.probe_timeout_s),
+                ) {
+                    Ok(tokens) => {
+                        olog(&format!("backend pid {} generation probe ok ({} tokens)", pid, tokens));
+                        return Ok(BackendProc { child: Some(child), pid: Some(pid) });
+                    }
+                    Err(e) => {
+                        // Healthy but not generating: kill this variant; the caller
+                        // (update_cycle) rolls back when every variant fails.
+                        last = format!("variant {} (pid {}) generation probe failed: {}", i, pid, e);
+                        olog(&last);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
+            }
             return Ok(BackendProc { child: Some(child), pid: Some(pid) });
         }
         last = format!("variant {} (pid {}) not healthy within {}s", i, pid, cfg.load_timeout_s);
@@ -2890,5 +2997,60 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         join.join().unwrap();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ota_generation_probe_verdict_and_config() {
+        let ok = br#"{"choices":[{"message":{"role":"assistant","content":"one two three four five six seven eight"}}],"usage":{"prompt_tokens":9,"completion_tokens":8}}"#;
+        assert_eq!(probe_verdict(200, ok, 8), Ok(8));
+        // Degenerate backend: health fine, generation is a single EOS token.
+        let eos = br#"{"choices":[{"message":{"role":"assistant","content":""}}],"usage":{"completion_tokens":1}}"#;
+        assert!(probe_verdict(200, eos, 8).unwrap_err().contains("no visible output"));
+        let one = br#"{"choices":[{"message":{"role":"assistant","content":"one"}}],"usage":{"completion_tokens":1}}"#;
+        assert!(probe_verdict(200, one, 8).unwrap_err().contains("only 1 token"));
+        // Even a configured floor of 1 is clamped to 2.
+        assert!(probe_verdict(200, one, 1).is_err());
+        // Error payloads and missing fields never pass.
+        let err = br#"{"error":{"message":"model not loaded"}}"#;
+        assert!(probe_verdict(200, err, 8).unwrap_err().contains("model not loaded"));
+        assert!(probe_verdict(503, err, 8).unwrap_err().contains("HTTP 503"));
+        let no_usage = br#"{"choices":[{"message":{"content":"one two three"}}]}"#;
+        assert!(probe_verdict(200, no_usage, 8).unwrap_err().contains("usage.completion_tokens"));
+        let no_choices = br#"{"usage":{"completion_tokens":42}}"#;
+        assert!(probe_verdict(200, no_choices, 8).unwrap_err().contains("choices[0].message"));
+        assert!(probe_verdict(200, b"not json", 8).is_err());
+
+        let d = tmpdir("probe-cfg");
+        let def = OtaConfig::defaults(&d);
+        assert!(def.generation_probe);
+        assert_eq!((def.probe_timeout_s, def.probe_min_tokens, def.probe_path.as_str()), (120, 8, "/v1/chat/completions"));
+        let v = json::parse(
+            r#"{"generation_probe":false,"probe_timeout_s":30,"probe_min_tokens":1,"probe_path":"/v1/completions"}"#,
+        )
+        .unwrap();
+        let c = parse_config(&v, &d);
+        assert!(!c.generation_probe);
+        assert_eq!((c.probe_timeout_s, c.probe_min_tokens, c.probe_path.as_str()), (30, 2, "/v1/completions"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ota_generation_probe_mock_http_roundtrip() {
+        let routes: Routes = Arc::new(Mutex::new(BTreeMap::new()));
+        let good = r#"{"choices":[{"message":{"role":"assistant","content":"one two three four five six seven eight nine ten"}}],"usage":{"prompt_tokens":9,"completion_tokens":24}}"#;
+        routes.lock().unwrap().insert("/v1/chat/completions".into(), ok_body(good));
+        let (addr, stop, join) = spawn_mock("127.0.0.1:0", routes.clone());
+        let base = format!("http://{}", addr);
+        assert_eq!(
+            generation_probe_at(&base, "/v1/chat/completions", 8, Duration::from_secs(5)),
+            Ok(24)
+        );
+        // Same endpoint turning degenerate must fail the probe.
+        let bad = r#"{"choices":[{"message":{"role":"assistant","content":"one"}}],"usage":{"completion_tokens":1}}"#;
+        routes.lock().unwrap().insert("/v1/chat/completions".into(), ok_body(bad));
+        let e = generation_probe_at(&base, "/v1/chat/completions", 8, Duration::from_secs(5)).unwrap_err();
+        assert!(e.contains("only 1 token"), "{}", e);
+        stop.store(true, Ordering::SeqCst);
+        join.join().unwrap();
     }
 }
