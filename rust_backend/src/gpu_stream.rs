@@ -852,6 +852,18 @@ extern "C" __global__ void q4_gemm_q4_k_b16(
     q4k_k8_opt_impl<4, 16, 1, 4>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
 }
 
+// Prefill Q4_K MMQ for b_cnt >= 17 (`M_TILE=32`, `N_TILE=32`, `KB=1`, `RG=2`, 128 thr/CTA).
+// Same accumulator count per thread as b16 (RG*N_TILE=64) but each weight block is loaded
+// for 32 tokens instead of 16, halving weight re-reads across the batch grid (grid.y).
+extern "C" __global__ void q4_gemm_q4_k_b32(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q4k_k8_opt_impl<4, 32, 1, 2>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
 // High-occupancy M_TILE=16 (RG=1) Q4_K MMQ for medium-row matrices (`rows <= 2048`, e.g. `wq`/`wg` -> 128 CTAs on 68 SMs).
 extern "C" __global__ void q4_gemm_q4_k_b4_m16(
     const uint8_t* __restrict__ w,
@@ -878,6 +890,16 @@ extern "C" __global__ void q4_gemm_q4_k_b16_m16(
     int cols, int rows, int b_cnt, int out_stride
 ) {
     q4k_k8_opt_impl<4, 16, 1, 1>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+// Prefill M_TILE=16 variant for medium-row matrices at b_cnt >= 17 (RG=1, N_TILE=32).
+extern "C" __global__ void q4_gemm_q4_k_b32_m16(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q4k_k8_opt_impl<4, 32, 1, 1>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
 }
 
 // Multi-output Q4_K dispatcher: launches up to 4 matrices (`wq, wg, wk, wv`) sharing `(xq, cols, b_cnt)`
@@ -987,6 +1009,18 @@ extern "C" __global__ void q4_qkvg_q4_k_b16(
     int cols, int r0, int r1, int r2, int r3, int b_cnt
 ) {
     q4k_multi4_impl<4, 16, 1, 4>(w0, w1, w2, w3, xq, y0, y1, y2, y3, cols, r0, r1, r2, r3, b_cnt);
+}
+
+// Prefill multi-output Q4_K for b_cnt >= 17 (M_TILE=32, N_TILE=32, RG=2).
+extern "C" __global__ void q4_qkvg_q4_k_b32(
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y0, float* __restrict__ y1,
+    float* __restrict__ y2, float* __restrict__ y3,
+    int cols, int r0, int r1, int r2, int r3, int b_cnt
+) {
+    q4k_multi4_impl<4, 32, 1, 2>(w0, w1, w2, w3, xq, y0, y1, y2, y3, cols, r0, r1, r2, r3, b_cnt);
 }
 
 // Fused coalesced Q4_K FFN gate+up+SwiGLU (+ direct on-SMEM Q8_1 quantization) for b_cnt in 5..=8 (`M_TILE=32`, `N_TILE=8`, `KB=2`, `RG=2`).
@@ -4628,6 +4662,8 @@ struct Kernels {
     gemm_q4_k_mmq_b4: *mut core::ffi::c_void,
     gemm_q4_k_b8: *mut core::ffi::c_void,
     gemm_q4_k_b16: *mut core::ffi::c_void,
+    gemm_q4_k_b32: *mut core::ffi::c_void,
+    gemm_q4_k_b32_m16: *mut core::ffi::c_void,
     gemm_q4_k_b4_m16: *mut core::ffi::c_void,
     gemm_q4_k_b8_m16: *mut core::ffi::c_void,
     gemm_q4_k_b16_m16: *mut core::ffi::c_void,
@@ -4635,6 +4671,7 @@ struct Kernels {
     qkvg_q4_k_b4: *mut core::ffi::c_void,
     qkvg_q4_k_b8: *mut core::ffi::c_void,
     qkvg_q4_k_b16: *mut core::ffi::c_void,
+    qkvg_q4_k_b32: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b1_lds: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b8: *mut core::ffi::c_void,
     logit_scale_softcap: *mut core::ffi::c_void,
@@ -5011,6 +5048,8 @@ impl GpuStreamPlan {
             gemm_q4_k_mmq_b4: get_k("q4_gemm_q4_k_mmq_b4")?,
             gemm_q4_k_b8: get_k("q4_gemm_q4_k_b8")?,
             gemm_q4_k_b16: get_k("q4_gemm_q4_k_b16")?,
+            gemm_q4_k_b32: get_k("q4_gemm_q4_k_b32")?,
+            gemm_q4_k_b32_m16: get_k("q4_gemm_q4_k_b32_m16")?,
             gemm_q4_k_b4_m16: get_k("q4_gemm_q4_k_b4_m16")?,
             gemm_q4_k_b8_m16: get_k("q4_gemm_q4_k_b8_m16")?,
             gemm_q4_k_b16_m16: get_k("q4_gemm_q4_k_b16_m16")?,
@@ -5018,6 +5057,7 @@ impl GpuStreamPlan {
             qkvg_q4_k_b4: get_k("q4_qkvg_q4_k_b4")?,
             qkvg_q4_k_b8: get_k("q4_qkvg_q4_k_b8")?,
             qkvg_q4_k_b16: get_k("q4_qkvg_q4_k_b16")?,
+            qkvg_q4_k_b32: get_k("q4_qkvg_q4_k_b32")?,
             ffn_gu_swiglu_q4_k_b1_lds: get_k("q4_ffn_gate_up_swiglu_q4_k_b1_lds")?,
             ffn_gu_swiglu_q4_k_b8: get_k("q4_ffn_gate_up_swiglu_q4_k_b8")?,
             logit_scale_softcap: get_k("logit_scale_softcap_k")?,
@@ -6416,6 +6456,10 @@ impl GpuStreamPlan {
     ) {
         let use_b8 = b_cnt >= 5;
         let use_b16 = b_cnt >= 9;
+        // Prefill-sized batches: N_TILE=32 halves weight re-reads vs b16 (opt out with FERRUM_PREFILL_B32=0).
+        static PREFILL_B32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_b32 = b_cnt > 16
+            && *PREFILL_B32.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok().as_deref() != Some("0"));
         let (fn_ptr, use_q8, gx, gy, bx) = match w.qtype {
             GgmlType::IQ4XS => {
                 if use_b8 { (self.k.gemm_iq4_xs_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
@@ -6426,6 +6470,10 @@ impl GpuStreamPlan {
                     (self.k.gemm_q4_k_b1_lds, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
                 } else if !use_b8 && w.rows <= 512 && w.cols >= 512 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_row1, true, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                } else if use_b32 && w.cols % 256 == 0 && w.rows <= 2048 {
+                    (self.k.gemm_q4_k_b32_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 31) / 32) as u32, 128u32)
+                } else if use_b32 && w.rows > 2048 && w.cols % 256 == 0 {
+                    (self.k.gemm_q4_k_b32, true, ((w.rows + 31) / 32) as u32, ((b_cnt + 31) / 32) as u32, 128u32)
                 } else if use_b16 && w.cols % 256 == 0 && w.rows <= 2048 {
                     (self.k.gemm_q4_k_b16_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
                 } else if use_b16 && w.rows > 2048 && w.cols % 256 == 0 {
@@ -6524,8 +6572,13 @@ impl GpuStreamPlan {
         if present < 2 || b_cnt == 0 {
             return false;
         }
+        static PREFILL_B32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_b32 = b_cnt > 16
+            && *PREFILL_B32.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok().as_deref() != Some("0"));
         let (fn_ptr, m_tile, gy, bx) = if b_cnt == 1 && cols <= 10240 {
             (self.k.qkvg_q4_k_b1_lds, 8usize, 1u32, 256u32)
+        } else if use_b32 {
+            (self.k.qkvg_q4_k_b32, 32usize, ((b_cnt + 31) / 32) as u32, 128u32)
         } else if b_cnt >= 9 {
             (self.k.qkvg_q4_k_b16, 64usize, ((b_cnt + 15) / 16) as u32, 128u32)
         } else if b_cnt >= 5 {
@@ -13628,8 +13681,8 @@ mod tests {
 
         for kname in [
             "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
-            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
-            "q4_qkvg_q4_k_b1_lds", "q4_qkvg_q4_k_b4", "q4_qkvg_q4_k_b8", "q4_qkvg_q4_k_b16",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b32", "q4_gemm_q4_k_b32_m16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
+            "q4_qkvg_q4_k_b1_lds", "q4_qkvg_q4_k_b4", "q4_qkvg_q4_k_b8", "q4_qkvg_q4_k_b16", "q4_qkvg_q4_k_b32",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "q4_ffn_gate_up_swiglu_q4_k_b8", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
             "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
@@ -13744,6 +13797,91 @@ mod tests {
             dev.free_weight_buf(w_buf);
             dev.raw_free_dev(xq_dev);
             dev.raw_free_dev(x_dev);
+        }
+        dev.module_unload(module);
+    }
+
+    #[test]
+    fn prefill_q4k_b32_matches_b16() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return, // no JIT toolchain in this environment
+        };
+        // cols=512 (2 Q4_K blocks), rows=128, b=37 exercises the N_TILE tail in both kernels.
+        let (cols, rows, b_cnt) = (512usize, 128usize, 37usize);
+        let nb256 = cols / 256;
+        let nb32 = cols / 32;
+        let mut rng = 0x9e37_79b9u32;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        let mut w_raw = vec![0u8; rows * nb256 * 144];
+        for blk in w_raw.chunks_mut(144) {
+            let d = crate::quant::f32_to_f16(0.02);
+            let dm = crate::quant::f32_to_f16(0.01);
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            blk[2..4].copy_from_slice(&dm.to_le_bytes());
+            for b in blk[4..].iter_mut() {
+                *b = next();
+            }
+        }
+        // block_q8_1 = {f32 d, f32 s, i32 qs[8]} (40 bytes), one per 32 cols per token.
+        let mut xq_raw = vec![0u8; b_cnt * nb32 * 40];
+        for blk in xq_raw.chunks_mut(40) {
+            blk[0..4].copy_from_slice(&0.05f32.to_le_bytes());
+            blk[4..8].copy_from_slice(&1.5f32.to_le_bytes());
+            for b in blk[8..].iter_mut() {
+                *b = next();
+            }
+        }
+        unsafe {
+            let mut vram_rem = u64::MAX;
+            let w_buf = dev.upload_weight_auto(&w_raw, true, &mut vram_rem).unwrap();
+            let xq_dev = dev.raw_alloc_dev(xq_raw.len()).unwrap();
+            assert_eq!(dev.raw_h2d_async(xq_dev, xq_raw.as_ptr() as *const _, xq_raw.len()), 0);
+            let run = |kname: &str, m_tile: usize, n_tile: usize| -> Vec<f32> {
+                let f = dev.module_get_fn(module, kname).unwrap();
+                let (y_host, y_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                std::ptr::write_bytes(y_host as *mut u8, 0, b_cnt * rows * 4);
+                let mut p_w = w_buf.ptr;
+                let mut p_xq = xq_dev;
+                let mut p_y = y_dev;
+                let mut p_c = cols as i32;
+                let mut p_r = rows as i32;
+                let mut p_b = b_cnt as i32;
+                let mut p_os = rows as i32;
+                let mut ps = [
+                    &mut p_w as *mut _ as *mut core::ffi::c_void,
+                    &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                    &mut p_y as *mut _ as *mut core::ffi::c_void,
+                    &mut p_c as *mut _ as *mut core::ffi::c_void,
+                    &mut p_r as *mut _ as *mut core::ffi::c_void,
+                    &mut p_b as *mut _ as *mut core::ffi::c_void,
+                    &mut p_os as *mut _ as *mut core::ffi::c_void,
+                ];
+                let gx = ((rows + m_tile - 1) / m_tile) as u32;
+                let gy = ((b_cnt + n_tile - 1) / n_tile) as u32;
+                assert_eq!(dev.raw_launch(f, gx, gy, 1, 128, 1, 1, 0, &mut ps), 0, "launch {}", kname);
+                dev.raw_stream_sync().unwrap();
+                let out = std::slice::from_raw_parts(y_host as *const f32, b_cnt * rows).to_vec();
+                dev.raw_free_host(y_host);
+                out
+            };
+            let y16 = run("q4_gemm_q4_k_b16", 64, 16);
+            let y32 = run("q4_gemm_q4_k_b32", 32, 32);
+            let y32m = run("q4_gemm_q4_k_b32_m16", 16, 32);
+            for i in 0..y16.len() {
+                assert!((y16[i] - y32[i]).abs() < 1e-4, "b32 idx {} {} vs {}", i, y16[i], y32[i]);
+                assert!((y16[i] - y32m[i]).abs() < 1e-4, "b32_m16 idx {} {} vs {}", i, y16[i], y32m[i]);
+            }
+            dev.raw_free_dev(xq_dev);
+            dev.free_weight_buf(w_buf);
         }
         dev.module_unload(module);
     }
