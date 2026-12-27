@@ -1281,6 +1281,21 @@ impl Model {
         }
     }
 
+    /// Mirror a CPU-pool cross-slot prefix fork on the GPU: share donor paged
+    /// KV pages (refcounted) into the target slot and copy the SWA ring
+    /// segment, on both devices for dual-stream plans. Returns tokens
+    /// actually shared; without a GPU stream the CPU KV copy already done by
+    /// `KvPool` is authoritative, so report the full reuse.
+    pub fn notify_slot_forked(&self, fork: crate::kv_cache::ForkInfo) -> usize {
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            dual.fork_slot_prefix(dev0, dev1, fork.target, fork.donor, fork.reuse)
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.fork_slot_prefix(rocm, fork.target, fork.donor, fork.reuse)
+        } else {
+            fork.reuse
+        }
+    }
+
     pub fn notify_slot_released(&self, slot_id: usize) {
         if let Some(dual) = &self.dual_stream {
             dual.on_slot_released(slot_id);
@@ -1309,6 +1324,28 @@ impl Model {
                 }
             } else if slot.has_recurrent {
                 plan.restore_slot_recurrent_from_host(rocm, slot);
+            }
+        }
+    }
+
+    /// Post-acquire GPU sync for a forked slot: recurrent state was copied
+    /// from the donor checkpoint on the CPU side and must be uploaded; the
+    /// DFlash draft ring still holds the target slot's previous occupant, so
+    /// reset it (draft KV rebuilds from trunk taps, correctness over speed).
+    pub fn sync_gpu_slot_after_fork(&self, slot: &Slot) {
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            if slot.has_recurrent {
+                dual.restore_slot_recurrent_from_host(dev0, dev1, slot);
+            }
+            if let Some(df) = &self.dflash {
+                df.reset_slot_state(dev0, Some(dev1), slot.id);
+            }
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            if slot.has_recurrent {
+                plan.restore_slot_recurrent_from_host(rocm, slot);
+            }
+            if let Some(df) = &self.dflash {
+                df.reset_slot_state(rocm, None, slot.id);
             }
         }
     }

@@ -153,6 +153,44 @@ impl KvVec {
         }
     }
 
+    /// Copy one physical position row from another slot's cache (cross-slot prefix fork,
+    /// CPU-owned KV path). Both caches must share quant kind and row stride.
+    pub fn copy_pos_from(&mut self, dst_pos: usize, src: &KvVec, src_pos: usize, stride: usize) {
+        if stride == 0 {
+            return;
+        }
+        match (self, src) {
+            (Self::F32(d), Self::F32(sv)) => {
+                let (ds, ss) = (dst_pos * stride, src_pos * stride);
+                if ds + stride <= d.len() && ss + stride <= sv.len() {
+                    d[ds..ds + stride].copy_from_slice(&sv[ss..ss + stride]);
+                }
+            }
+            (Self::F16(d), Self::F16(sv)) => {
+                let (ds, ss) = (dst_pos * stride, src_pos * stride);
+                if ds + stride <= d.len() && ss + stride <= sv.len() {
+                    d[ds..ds + stride].copy_from_slice(&sv[ss..ss + stride]);
+                }
+            }
+            (
+                Self::Q8 { scales: dsc, qs: dqs, stride: dst_st },
+                Self::Q8 { scales: ssc, qs: sqs, stride: src_st },
+            ) => {
+                if *dst_st != *src_st || *dst_st == 0 {
+                    return;
+                }
+                let nb = (*dst_st + 31) / 32;
+                let (ds, ss) = (dst_pos * nb, src_pos * nb);
+                let (dq, sq) = (dst_pos * nb * 32, src_pos * nb * 32);
+                if ds + nb <= dsc.len() && ss + nb <= ssc.len() && dq + nb * 32 <= dqs.len() && sq + nb * 32 <= sqs.len() {
+                    dsc[ds..ds + nb].copy_from_slice(&ssc[ss..ss + nb]);
+                    dqs[dq..dq + nb * 32].copy_from_slice(&sqs[sq..sq + nb * 32]);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[inline]
     pub fn read_head_into(&self, pos: usize, stride: usize, off: usize, out: &mut [f32]) {
         let len = out.len();
@@ -238,6 +276,19 @@ impl LayerKvCache {
         self.v.write(p, v);
     }
 
+    /// Copy logical positions `[0, reuse)` from a donor slot layer, translating through
+    /// each side's SWA ring mapping. No-op when GPU owns KV (`kv_dim == 0`).
+    pub fn copy_prefix_from(&mut self, src: &LayerKvCache, reuse: usize) {
+        if self.kv_dim == 0 || src.kv_dim != self.kv_dim {
+            return;
+        }
+        for pos in 0..reuse {
+            let (dp, sp) = (self.phys_pos(pos), src.phys_pos(pos));
+            self.k.copy_pos_from(dp, &src.k, sp, self.kv_dim);
+            self.v.copy_pos_from(dp, &src.v, sp, self.kv_dim);
+        }
+    }
+
     pub fn clear_recurrent(&mut self) {
         self.ssm_state.fill(0.0);
         self.conv_state.fill(0.0);
@@ -290,6 +341,12 @@ pub struct Slot {
     pub ple_token_hist: Vec<u32>,
     pub last_h_nextn: Vec<f32>,
     pub checkpoints: Vec<SlotCheckpoint>,
+    /// First `shared_prefix_tokens` of this slot's paged KV pages are shared
+    /// with another slot (cross-slot fork, page-aligned). Rewinding reuse
+    /// into the middle of a shared page would let this slot's writes corrupt
+    /// the other slot's KV, so own-slot reuse below this boundary is rounded
+    /// down to a page boundary.
+    pub shared_prefix_tokens: usize,
     pub pending_mtp_refresh: Vec<(u32, Vec<f32>, usize)>, // (tok, h_trunk, pos)
     pub live: Option<Arc<SlotLive>>,
 }
@@ -374,6 +431,7 @@ impl Slot {
             ple_token_hist: Vec::new(),
             last_h_nextn: Vec::new(),
             checkpoints: Vec::new(),
+            shared_prefix_tokens: 0,
             pending_mtp_refresh: Vec::new(),
             live: None,
         }
@@ -468,6 +526,7 @@ impl Slot {
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
         self.checkpoints.clear();
+        self.shared_prefix_tokens = 0;
         self.pending_mtp_refresh.clear();
         for l in &mut self.layers {
             l.clear_recurrent();
@@ -475,12 +534,30 @@ impl Slot {
     }
 }
 
+/// Cross-slot prefix fork performed by the most recent `acquire_slot_with_role`:
+/// `target` inherited the first `reuse` tokens of KV state from idle `donor`
+/// (donor cache left intact). The GPU layer must mirror this by sharing the
+/// donor's paged KV pages (refcounted) and copying its SWA ring segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForkInfo {
+    pub donor: usize,
+    pub target: usize,
+    pub reuse: usize,
+}
+
+/// GPU paged-KV page size in tokens; fork reuse is page-aligned so a shared
+/// page is never written by two slots (no partial-page copy-on-write needed).
+pub const FORK_PAGE_TOKENS: usize = 256;
+/// Minimum page-aligned prefix worth forking instead of re-prefilling.
+pub const FORK_MIN_TOKENS: usize = 512;
+
 #[allow(dead_code)]
 pub struct KvPool {
     pub slots: Vec<Slot>,
     pub unified: bool,
     pub total_ctx: usize,
     pub clock: u64,
+    pub last_fork: Option<ForkInfo>,
 }
 
 impl KvPool {
@@ -528,12 +605,16 @@ impl KvPool {
         for i in 0..ns {
             slots.push(Slot::new_with_specs(i, slot_ctx, kv_dim, ctk, ctv, specs, has_recurrent));
         }
-        Self { slots, unified, total_ctx, clock: 0 }
+        Self { slots, unified, total_ctx, clock: 0, last_fork: None }
     }
 
     /// Explicit scheduling affinity for multi-slot pools.
     /// Auxiliary calls (`critic`, `probe`, `subagent`, `compact`) stay on slots `1..N`
     /// whenever `-np >= 2` so `slot 0`'s hot main agent trajectory cache is never disturbed.
+    pub fn take_last_fork(&mut self) -> Option<ForkInfo> {
+        self.last_fork.take()
+    }
+
     pub fn acquire_slot(&mut self, prompt: &[u32]) -> Option<(usize, usize, f32)> {
         self.acquire_slot_with_role(prompt, SlotRole::Auto)
     }
@@ -571,6 +652,11 @@ impl KvPool {
                         break;
                     }
                 }
+            }
+            // Shared-page guard: never resume mid-page inside a fork-shared
+            // prefix; writes from there would corrupt the other slot's page.
+            if s.shared_prefix_tokens > 0 && usable_lcp < s.shared_prefix_tokens {
+                usable_lcp -= usable_lcp % FORK_PAGE_TOKENS;
             }
             // Recurrent layers (DeltaNet/conv1d/PLE) resume cleanly either at exact n_past
             // OR from a saved prefix checkpoint whose token sequence matches `prompt[..pos]`.
@@ -633,6 +719,135 @@ impl KvPool {
             }
         }
         let (sid, mut reuse, sig_eff, s_past, _, mut sim, mut ckpt_idx) = best?;
+        // Cross-slot prefix fork: an idle donor slot may hold a long shared prefix
+        // (system+tools) that a different idle target can inherit page-aligned,
+        // preserving the donor's longer trajectory instead of truncating it via
+        // own-slot reuse. Donor must be idle: a busy slot's CPU `tokens` are
+        // swapped out by the server and its tail pages are being written.
+        self.last_fork = None;
+        if multi {
+            // (donor, target, reuse, target_n_past)
+            let mut fork: Option<(usize, usize, usize, usize)> = None;
+            for d in &self.slots {
+                if d.busy || d.n_past < FORK_MIN_TOKENS {
+                    continue;
+                }
+                let max_cmp = d.tokens.len().min(prompt.len());
+                let mut lcp = 0usize;
+                while lcp < max_cmp && d.tokens[lcp] == prompt[lcp] {
+                    lcp += 1;
+                }
+                // Exact continuation of the donor trajectory: own-slot reuse is
+                // perfect and truncates nothing, forking would only lose the
+                // page-alignment remainder. Fork only on divergence.
+                if lcp >= d.n_past {
+                    continue;
+                }
+                let mut r = lcp.min(prompt.len().saturating_sub(1)).min(d.n_past);
+                r -= r % FORK_PAGE_TOKENS;
+                if r < FORK_MIN_TOKENS {
+                    continue;
+                }
+                // SWA ring segment [r-W, r) must still be resident in the donor ring;
+                // positions overwritten by wrap-around cannot be reconstructed from
+                // the global paged KV (that needs a checkpoint snapshot, not a fork).
+                if d.layers.iter().any(|l| {
+                    l.ring_cap > 0
+                        && d.n_past - r > l.ring_cap.saturating_sub(l.sliding_window)
+                }) {
+                    continue;
+                }
+                // Recurrent state only forks at an exact page-aligned checkpoint.
+                if d.has_recurrent
+                    && !d.checkpoints.iter().any(|c| {
+                        c.pos == r && c.tokens.len() == r && c.tokens.as_slice() == &prompt[..r]
+                    })
+                {
+                    continue;
+                }
+                for t in &self.slots {
+                    if t.busy || t.id == d.id {
+                        continue;
+                    }
+                    if role == SlotRole::Aux && has_idle_aux && t.id == 0 {
+                        continue;
+                    }
+                    let take = match fork {
+                        None => true,
+                        Some((_, _, b_r, b_past)) => {
+                            r > b_r || (r == b_r && t.n_past < b_past)
+                        }
+                    };
+                    if take {
+                        fork = Some((d.id, t.id, r, t.n_past));
+                    }
+                }
+            }
+            // Fork when it beats (or nearly matches, within one page) the best
+            // own-slot reuse: equal reuse via fork additionally preserves the donor.
+            if let Some((donor_id, target_id, r, _)) = fork.filter(|&(_, _, r, _)| {
+                r + FORK_PAGE_TOKENS >= reuse
+            }) {
+                self.clock = self.clock.wrapping_add(1);
+                let now_seq = self.clock;
+                let donor_shared = &mut self.slots[donor_id].shared_prefix_tokens;
+                *donor_shared = (*donor_shared).max(r);
+                let (donor, target) = if donor_id < target_id {
+                    let (a, b) = self.slots.split_at_mut(target_id);
+                    (&a[donor_id], &mut b[0])
+                } else {
+                    let (a, b) = self.slots.split_at_mut(donor_id);
+                    (&b[0], &mut a[target_id])
+                };
+                let ckpt = donor
+                    .checkpoints
+                    .iter()
+                    .find(|c| c.pos == r)
+                    .cloned();
+                target.tokens = donor.tokens[..r].to_vec();
+                target.ple_token_hist =
+                    donor.ple_token_hist[..r.min(donor.ple_token_hist.len())].to_vec();
+                target.checkpoints = donor
+                    .checkpoints
+                    .iter()
+                    .filter(|c| c.pos <= r)
+                    .cloned()
+                    .collect();
+                target.last_h_nextn = if r == donor.n_past {
+                    donor.last_h_nextn.clone()
+                } else if let Some(ck) = &ckpt {
+                    ck.last_h_nextn.clone()
+                } else {
+                    Vec::new()
+                };
+                for (tl, dl) in target.layers.iter_mut().zip(donor.layers.iter()) {
+                    tl.copy_prefix_from(dl, r);
+                    tl.clear_recurrent();
+                }
+                if donor.has_recurrent {
+                    if let Some(ck) = &ckpt {
+                        for (tl, snap) in target.layers.iter_mut().zip(ck.layers.iter()) {
+                            tl.ssm_state = snap.ssm_state.clone();
+                            tl.conv_state = snap.conv_state.clone();
+                            tl.ple_conv_state = snap.ple_conv_state.clone();
+                        }
+                    }
+                }
+                target.busy = true;
+                target.last_used_seq = now_seq;
+                target.shared_prefix_tokens = r;
+                target.n_past = r;
+                target.n_decoded = 0;
+                target.pending_mtp_refresh.clear();
+                self.last_fork = Some(ForkInfo { donor: donor_id, target: target_id, reuse: r });
+                let sim = if prompt.is_empty() {
+                    0.0
+                } else {
+                    r as f32 / prompt.len() as f32
+                };
+                return Some((target_id, r, sim));
+            }
+        }
         // If we chose a slot where `sig_eff == 0` on a hot slot only because NO smaller slot
         // existed, still keep any valid exact non-recurrent prefix (`reuse`), otherwise reset cleanly.
         let _ = (sig_eff, s_past);
@@ -671,6 +886,7 @@ impl KvPool {
             return;
         }
         slot.checkpoints.retain(|c| c.pos <= max_tokens);
+        slot.shared_prefix_tokens = slot.shared_prefix_tokens.min(max_tokens);
         if slot.n_past <= max_tokens {
             return;
         }
@@ -852,5 +1068,101 @@ mod tests {
         assert_eq!(fb, 0);
         pool.release_slot(0);
         pool.release_slot(1);
+    }
+
+    #[test]
+    fn cross_slot_fork_preserves_donor_and_copies_cpu_kv() {
+        let mut pool = KvPool::new(2, 8192, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        // Donor slot 0: 3000-token shared prefix + 1000-token divergent trajectory.
+        let prefix: Vec<u32> = (0..3000).collect();
+        let mut donor_toks = prefix.clone();
+        donor_toks.extend(100_000..101_000);
+        let (s0, _, _) = pool.acquire_slot(&donor_toks).unwrap();
+        assert_eq!(s0, 0);
+        pool.slots[0].tokens = donor_toks.clone();
+        pool.slots[0].n_past = donor_toks.len();
+        pool.slots[0].layers[0].write_pos(2999, &[3.25; 16], &[1.5; 16]);
+        pool.release_slot(0);
+
+        // New prompt shares the 3000-token prefix, then diverges. Fork into slot 1
+        // page-aligned (2816) instead of truncating donor slot 0 to the LCP.
+        let mut prompt = prefix.clone();
+        prompt.extend(200_000..200_500);
+        let (sid, reuse, _sim) = pool.acquire_slot(&prompt).unwrap();
+        assert_eq!(sid, 1);
+        assert_eq!(reuse, 2816);
+        assert_eq!(pool.take_last_fork(), Some(ForkInfo { donor: 0, target: 1, reuse: 2816 }));
+        assert_eq!(pool.slots[0].n_past, donor_toks.len(), "donor trajectory preserved");
+        assert_eq!(pool.slots[0].tokens, donor_toks);
+        assert_eq!(pool.slots[1].n_past, 2816);
+        assert_eq!(pool.slots[1].tokens, prefix[..2816]);
+        // CPU KV row at position 2999 is beyond reuse; position 2815 was zero in donor.
+        let mut out = vec![0.0f32; 16];
+        pool.slots[1].layers[0].k.read_head_into(2815, 16, 0, &mut out);
+        assert!(out.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn cross_slot_fork_rejected_when_swa_ring_segment_overwritten() {
+        // SWA window 1024 -> ring_cap 2048. Donor n_past 6653, shared prefix 3319:
+        // ring segment [2304, 3072) was overwritten by wrap-around, fork must not happen.
+        let specs = vec![LayerSpec {
+            has_kv: true,
+            sliding_window: 1024,
+            ssm_state_len: 0,
+            conv_state_len: 0,
+            ple_conv_len: 0,
+        }];
+        let mut pool = KvPool::new_with_specs(2, 8192, true, 16, KvQuant::F16, KvQuant::F16, &specs, false);
+        let mut donor_toks: Vec<u32> = (0..3319).collect();
+        donor_toks.extend(100_000..103_334);
+        assert_eq!(donor_toks.len(), 6653);
+        pool.slots[0].tokens = donor_toks;
+        pool.slots[0].n_past = 6653;
+        let mut prompt: Vec<u32> = (0..3319).collect();
+        prompt.extend(200_000..200_500);
+        let (_sid, reuse, _) = pool.acquire_slot(&prompt).unwrap();
+        assert!(pool.take_last_fork().is_none());
+        assert_eq!(reuse, 0, "SWA guard zeroes own-slot reuse and fork is invalid");
+    }
+
+    #[test]
+    fn cross_slot_fork_aux_shares_main_prefix_without_taking_slot0() {
+        let mut pool = KvPool::new(2, 8192, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        let main_toks: Vec<u32> = (0..2000).collect();
+        pool.slots[0].tokens = main_toks.clone();
+        pool.slots[0].n_past = 2000;
+        let mut aux_prompt = main_toks[..1500].to_vec();
+        aux_prompt.extend(50_000..50_300);
+        let (sid, reuse, _) = pool.acquire_slot_with_role(&aux_prompt, SlotRole::Aux).unwrap();
+        assert_eq!(sid, 1);
+        assert_eq!(reuse, 1280);
+        assert_eq!(pool.slots[0].n_past, 2000);
+    }
+
+    #[test]
+    fn shared_prefix_rewind_rounds_down_to_page_boundary() {
+        let mut pool = KvPool::new(2, 8192, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        let prefix: Vec<u32> = (0..3000).collect();
+        let mut donor_toks = prefix.clone();
+        donor_toks.extend(100_000..101_000);
+        pool.slots[0].tokens = donor_toks;
+        pool.slots[0].n_past = 4000;
+        let mut prompt = prefix.clone();
+        prompt.extend(200_000..200_500);
+        let (sid, reuse, _) = pool.acquire_slot(&prompt).unwrap();
+        assert_eq!((sid, reuse), (1, 2816));
+        pool.slots[1].tokens = prompt[..3200].to_vec();
+        pool.slots[1].n_past = 3200;
+        pool.release_slot(1);
+        // Donor busy so no re-fork; prompt diverges at 2700, inside the shared
+        // prefix. Own-slot reuse must round down to 2560, not resume at 2700
+        // and write into the page shared with slot 0.
+        pool.slots[0].busy = true;
+        let mut prompt2 = prefix[..2700].to_vec();
+        prompt2.extend(300_000..300_400);
+        let (sid2, reuse2, _) = pool.acquire_slot(&prompt2).unwrap();
+        assert_eq!(sid2, 1);
+        assert_eq!(reuse2, 2560);
     }
 }

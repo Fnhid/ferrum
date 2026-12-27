@@ -4405,6 +4405,9 @@ pub struct PageAllocState {
     pub total_pages: usize,
     pub max_pages_per_slot: usize,
     pub free_pages: Vec<i32>,
+    /// Per-physical-page reference count. Cross-slot prefix forks share full
+    /// pages between slots; a page returns to `free_pages` only at refcount 0.
+    pub page_refs: Vec<u32>,
     pub slot_pages: Vec<Vec<i32>>,
     pub slot_busy: Vec<bool>,
     pub slot_last_used: Vec<u64>,
@@ -4419,6 +4422,7 @@ impl PageAllocState {
             total_pages,
             max_pages_per_slot,
             free_pages: (0..total_pages as i32).rev().collect(),
+            page_refs: vec![0; total_pages],
             slot_pages: vec![Vec::with_capacity(max_pages_per_slot); n_slots],
             slot_busy: vec![false; n_slots],
             slot_last_used: vec![0; n_slots],
@@ -4426,6 +4430,52 @@ impl PageAllocState {
             slot_evicted_cap: vec![None; n_slots],
             clock: 0,
         }
+    }
+
+    /// Drop one slot's reference to a physical page; recycle at refcount 0.
+    /// Returns true when the page actually became free.
+    fn release_page_ref(&mut self, page: i32) -> bool {
+        if page < 0 || page as usize >= self.page_refs.len() {
+            return false;
+        }
+        let r = &mut self.page_refs[page as usize];
+        *r = r.saturating_sub(1);
+        if *r == 0 {
+            self.free_pages.push(page);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cross-slot prefix fork: `dst` inherits `src`'s first `reuse_tokens`
+    /// (page-aligned by the caller) of paged KV by sharing physical page ids
+    /// with refcounting. `dst`'s previous pages are released first. The donor
+    /// slot is untouched. Returns tokens actually shared (< reuse only when
+    /// the donor holds fewer pages than its CPU token count claims, e.g. an
+    /// eviction cap not yet applied to the CPU pool).
+    pub fn share_prefix_pages(&mut self, dst: usize, src: usize, reuse_tokens: usize) -> usize {
+        if dst >= self.slot_pages.len() || src >= self.slot_pages.len() || dst == src {
+            return 0;
+        }
+        self.clock += 1;
+        self.slot_last_used[dst] = self.clock;
+        self.slot_busy[dst] = true;
+        self.slot_evicted_cap[dst] = None;
+        while let Some(p) = self.slot_pages[dst].pop() {
+            self.release_page_ref(p);
+        }
+        let want_pages = reuse_tokens / KV_PAGE_SIZE;
+        let share_pages = want_pages.min(self.slot_pages[src].len());
+        let pages: Vec<i32> = self.slot_pages[src][..share_pages].to_vec();
+        for &pg in &pages {
+            if pg >= 0 && (pg as usize) < self.page_refs.len() {
+                self.page_refs[pg as usize] += 1;
+            }
+        }
+        self.slot_pages[dst] = pages;
+        self.slot_pt_dirty[dst] = true;
+        share_pages * KV_PAGE_SIZE
     }
 
     pub fn take_evicted_caps(&mut self) -> Vec<(usize, usize)> {
@@ -4449,7 +4499,7 @@ impl PageAllocState {
         let keep_pages = (reuse_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
         while self.slot_pages[sid].len() > keep_pages {
             if let Some(p) = self.slot_pages[sid].pop() {
-                self.free_pages.push(p);
+                self.release_page_ref(p);
                 self.slot_pt_dirty[sid] = true;
             }
         }
@@ -4469,7 +4519,7 @@ impl PageAllocState {
             return;
         }
         while let Some(p) = self.slot_pages[sid].pop() {
-            self.free_pages.push(p);
+            self.release_page_ref(p);
             self.slot_pt_dirty[sid] = true;
         }
     }
@@ -4488,27 +4538,40 @@ impl PageAllocState {
             ));
         }
         while self.slot_pages[sid].len() < need_pages {
-            let phys = if let Some(p) = self.free_pages.pop() {
-                p
-            } else {
+            let phys = loop {
+                if let Some(p) = self.free_pages.pop() {
+                    break p;
+                }
                 let victim = (0..self.slot_pages.len())
                     .filter(|&v| v != sid && !self.slot_busy[v] && !self.slot_pages[v].is_empty())
                     .min_by_key(|&v| self.slot_last_used[v]);
-                if let Some(v) = victim {
-                    let p = self.slot_pages[v].pop().unwrap();
-                    self.slot_pt_dirty[v] = true;
-                    let new_cap = self.slot_pages[v].len() * KV_PAGE_SIZE;
-                    self.slot_evicted_cap[v] = Some(
-                        self.slot_evicted_cap[v].map_or(new_cap, |old| old.min(new_cap)),
-                    );
-                    p
-                } else {
+                let Some(v) = victim else {
                     return Err(format!(
                         "unified KV pool exhausted: slot {} needs {} pages ({} total pages in pool)",
                         sid, need_pages, self.total_pages
                     ));
+                };
+                let p = self.slot_pages[v].pop().unwrap();
+                self.slot_pt_dirty[v] = true;
+                let new_cap = self.slot_pages[v].len() * KV_PAGE_SIZE;
+                self.slot_evicted_cap[v] = Some(
+                    self.slot_evicted_cap[v].map_or(new_cap, |old| old.min(new_cap)),
+                );
+                // Shared page (cross-slot fork): dropping the victim's reference
+                // does not free the physical page while another slot reads it.
+                // Keep evicting until a page actually reaches refcount 0; each
+                // iteration removes one victim page entry, so this terminates.
+                if self.release_page_ref(p) {
+                    // release_page_ref pushed it to free_pages; take it back out.
+                    let freed = self.free_pages.pop().unwrap();
+                    debug_assert_eq!(freed, p);
+                    break freed;
                 }
             };
+            if phys >= 0 && (phys as usize) < self.page_refs.len() {
+                debug_assert_eq!(self.page_refs[phys as usize], 0);
+                self.page_refs[phys as usize] = 1;
+            }
             self.slot_pages[sid].push(phys);
             self.slot_pt_dirty[sid] = true;
         }
@@ -4816,6 +4879,7 @@ pub struct GpuStreamPlan {
     ev_in_done: [*mut core::ffi::c_void; IN_RING_SLOTS],
     in_ring_seq: AtomicUsize,
     kv_is_q8: bool,
+    kv_row_bytes: usize,
     slot_ctx: usize,
     hc_dim: usize,
     mtp_p_min: f32,
@@ -5563,6 +5627,7 @@ impl GpuStreamPlan {
             snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, ev_in_done,
             in_ring_seq: AtomicUsize::new(0),
             kv_is_q8,
+            kv_row_bytes,
             slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin,
             local_cfg: lcfg_owned,
             layer_start,
@@ -5642,6 +5707,65 @@ impl GpuStreamPlan {
 
     pub fn on_slot_released(&self, sid: usize) {
         self.page_alloc.lock().unwrap().on_slot_released(sid);
+    }
+
+    /// Cross-slot prefix fork (GPU side): share the donor's paged KV pages
+    /// (refcounted, covers global layers + QSA index pool which are indexed by
+    /// physical page) and copy the donor's SWA ring segment `[reuse-W, reuse)`
+    /// into the target's per-slot ring region on this device. Returns tokens
+    /// actually shared. Caller must have validated ring residency on the CPU
+    /// side (`KvPool` fork guard); positions before `reuse-W` are never read
+    /// by SWA layers again.
+    pub fn fork_slot_prefix(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        dst: usize,
+        src: usize,
+        reuse_tokens: usize,
+    ) -> usize {
+        let _g = self.mu.lock().unwrap();
+        let shared = self
+            .page_alloc
+            .lock()
+            .unwrap()
+            .share_prefix_pages(dst, src, reuse_tokens);
+        if shared == 0 || self.kv_row_bytes == 0 {
+            return shared;
+        }
+        dev.set_device_active();
+        for lp in &self.shared_layers {
+            if lp.ring_cap == 0 || lp.k_pool_ptr.is_null() || lp.v_pool_ptr.is_null() {
+                continue;
+            }
+            let w = lp.swa_win.min(shared);
+            if w == 0 {
+                continue;
+            }
+            // Copy logical positions [shared-w, shared) as contiguous runs
+            // split at ring wrap boundaries, for both K and V pools.
+            let mut pos = shared - w;
+            while pos < shared {
+                let ring_off = pos % lp.ring_cap;
+                let run = (lp.ring_cap - ring_off).min(shared - pos);
+                let bytes = run * self.kv_row_bytes;
+                for pool in [lp.k_pool_ptr, lp.v_pool_ptr] {
+                    let src_ptr = (pool as *mut u8)
+                        .wrapping_add((src * lp.ring_cap + ring_off) * self.kv_row_bytes);
+                    let dst_ptr = (pool as *mut u8)
+                        .wrapping_add((dst * lp.ring_cap + ring_off) * self.kv_row_bytes);
+                    unsafe {
+                        let _ = dev.raw_d2d_async(
+                            dst_ptr as *mut core::ffi::c_void,
+                            src_ptr as *const core::ffi::c_void,
+                            bytes,
+                        );
+                    }
+                }
+                pos += run;
+            }
+        }
+        let _ = dev.raw_stream_sync();
+        shared
     }
 
     unsafe fn ensure_and_sync_slot_pt(&self, rocm: &dyn StreamGpuDevice, sid: usize, needed_tokens: usize) -> Result<(), String> {
@@ -9113,6 +9237,31 @@ impl DualStreamPlan {
             Self::Pp2(p) => {
                 p.stage0.on_slot_released(sid);
                 p.stage1.on_slot_released(sid);
+            }
+        }
+    }
+
+    /// Fork on both ranks/stages: TP2 shards each hold half the KV heads, PP2
+    /// stages hold disjoint layers; both sides must share/copy or the target
+    /// slot reads stale KV on one device. Returns the minimum shared tokens.
+    pub fn fork_slot_prefix(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        dst: usize,
+        src: usize,
+        reuse_tokens: usize,
+    ) -> usize {
+        match self {
+            Self::Tp2(t) => {
+                let a = t.ranks[0].fork_slot_prefix(dev0, dst, src, reuse_tokens);
+                let b = t.ranks[1].fork_slot_prefix(dev1, dst, src, reuse_tokens);
+                a.min(b)
+            }
+            Self::Pp2(p) => {
+                let a = p.stage0.fork_slot_prefix(dev0, dst, src, reuse_tokens);
+                let b = p.stage1.fork_slot_prefix(dev1, dst, src, reuse_tokens);
+                a.min(b)
             }
         }
     }
@@ -13194,6 +13343,56 @@ mod tests {
         pa.on_slot_acquired(1, 200);
         assert_eq!(pa.slot_pages[1].len(), 1);
         assert_eq!(pa.free_pages.len(), 2);
+    }
+
+    #[test]
+    fn cross_slot_fork_shares_pages_with_refcount_and_eviction_skips_shared() {
+        // 6 total pages, 2 slots.
+        let mut pa = PageAllocState::new(2, 6, 6);
+        pa.on_slot_acquired(0, 0);
+        assert!(pa.ensure_pages(0, 1024).unwrap()); // pages 0,1,2,3
+        pa.on_slot_released(0);
+
+        // Fork first 512 tokens (2 pages) of slot 0 into slot 1.
+        let shared = pa.share_prefix_pages(1, 0, 512);
+        assert_eq!(shared, 512);
+        assert_eq!(pa.slot_pages[1], vec![0, 1]);
+        assert_eq!(pa.page_refs[0], 2);
+        assert_eq!(pa.page_refs[1], 2);
+        assert_eq!(pa.page_refs[2], 1);
+        assert!(pa.slot_busy[1]);
+
+        // Slot 1 appends beyond the shared prefix: gets fresh pages, never a shared one.
+        assert!(pa.ensure_pages(1, 1024).unwrap());
+        assert_eq!(pa.slot_pages[1].len(), 4);
+        assert_eq!(pa.slot_pages[1][2..], [4, 5]);
+        assert_eq!(pa.free_pages.len(), 0);
+        pa.on_slot_released(1);
+
+        // Slot 0 re-acquired with reuse=0 releases all its pages; shared pages
+        // 0,1 survive for slot 1, unshared 2,3 return to the free pool.
+        pa.on_slot_acquired(0, 0);
+        assert_eq!(pa.page_refs[0], 1);
+        assert_eq!(pa.page_refs[1], 1);
+        assert_eq!(pa.free_pages.len(), 2);
+
+        // Exhaustion: slot 0 takes the 2 free pages, then must evict idle
+        // slot 1's tail. Tail pages 5,4 are unshared and reclaimable; shared
+        // pages 1,0 must be skipped (refcount drop only) and never handed out
+        // while slot 1 still references them... slot 1 is the victim, so its
+        // references drop and pages become free only after both refs are gone.
+        assert!(pa.ensure_pages(0, 512).unwrap());
+        assert!(pa.ensure_pages(0, 1024).unwrap()); // evicts 5,4 from slot 1
+        assert_eq!(pa.slot_pages[1], vec![0, 1]);
+        assert_eq!(pa.slot_pages[0].len(), 4);
+        assert!(pa.ensure_pages(0, 1280).unwrap()); // evicts page 1 (now ref 0)
+        assert_eq!(pa.slot_pages[1], vec![0]);
+        assert_eq!(pa.page_refs[0], 1);
+        // No duplicate physical page is ever owned by two slots at refcount 1,
+        // and free pool holds no page still referenced by a slot.
+        for &pg in &pa.free_pages {
+            assert_eq!(pa.page_refs[pg as usize], 0);
+        }
     }
 
     #[test]

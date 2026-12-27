@@ -876,14 +876,30 @@ fn generate_for_prompt(
     let prompt_n = prompt_ids.len().max(1);
     let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
 
-    let (slot_id, reuse_n, sim) = {
+    let (slot_id, reuse_n, sim, fork) = {
         let mut pool = state.kv_pool.lock().unwrap();
         state.model.sync_kv_pool_before_acquire(&mut pool);
         let acq = pool
             .acquire_slot_with_role(&prompt_ids, slot_role)
             .ok_or_else(|| "all inference slots busy".to_string())?;
-        state.model.notify_slot_acquired(acq.0, acq.1);
-        acq
+        let fork = pool.take_last_fork();
+        let mut reuse_n = acq.1;
+        if let Some(f) = fork {
+            // GPU mirror of the CPU fork: share donor pages + copy SWA ring.
+            // If the donor held fewer GPU pages than claimed, shrink reuse to
+            // what was actually shared (recurrent state is only valid at the
+            // exact fork point, so a short share falls back to cold prefill).
+            let shared = state.model.notify_slot_forked(f);
+            if shared < reuse_n {
+                reuse_n = if pool.slots[acq.0].has_recurrent { 0 } else { shared };
+                if reuse_n == 0 {
+                    state.model.notify_slot_acquired(acq.0, 0);
+                }
+            }
+        } else {
+            state.model.notify_slot_acquired(acq.0, acq.1);
+        }
+        (acq.0, reuse_n, acq.2, fork)
     };
     let f_keep = (reuse_n as f64) / (prompt_n.max(1) as f64);
     eprintln!("selected slot by LCP similarity, f_sim_best = {:.3}, f_keep = {:.3}", sim, f_keep);
@@ -898,6 +914,15 @@ fn generate_for_prompt(
         let slot_n_ctx = pool.slots[slot_id].n_ctx;
         let placeholder = crate::kv_cache::Slot::new(slot_id, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
         let mut taken = std::mem::replace(&mut pool.slots[slot_id], placeholder);
+        if taken.n_past > reuse_n {
+            taken.n_past = reuse_n;
+            taken.tokens.truncate(reuse_n);
+            taken.ple_token_hist.truncate(reuse_n);
+            taken.checkpoints.retain(|c| c.pos <= reuse_n);
+            if reuse_n == 0 {
+                taken.reset();
+            }
+        }
         taken.id_task = task_id;
         taken.n_prompt_tokens = prompt_n;
         taken.n_prompt_tokens_cache = reuse_n;
@@ -925,7 +950,11 @@ fn generate_for_prompt(
     };
     let use_gpu_stream = state.model.has_gpu_stream();
     let mut res = (|| {
-        state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
+        if fork.is_some() && reuse_n > 0 {
+            state.model.sync_gpu_slot_after_fork(&slot);
+        } else {
+            state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
+        }
         state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
         let want_dflash = state.model.opts.spec_type == SpecType::DraftDFlash
