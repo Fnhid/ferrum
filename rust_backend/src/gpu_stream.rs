@@ -112,7 +112,7 @@ pub struct TrunkBatchOut {
     pub logits: Vec<f32>,
 }
 
-const GPU_STREAM_SRC: &str = r#"
+const GPU_STREAM_SRC: &str = concat!(r#"
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
@@ -336,6 +336,7 @@ __device__ __forceinline__ int iq4_pack4_hi(uint32_t w) {
     return iq4_pack4_bytes((w >> 4) & 0x0f0f0f0fu);
 }
 
+"#, include_str!("quant_decode.cuh"), r#"
 // ---- On-GPU Q8_1 Quantizer (1 wave / 32 floats, 4 waves / block) ----
 extern "C" __global__ void quantize_q8_1(const float* __restrict__ x, block_q8_1* __restrict__ out, int total_blocks) {
     int bi = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
@@ -406,6 +407,39 @@ extern "C" __global__ void embed_tok_f32(
     for (int i = threadIdx.x; i < cols; i += blockDim.x) out[i] = row[i];
 }
 
+#define DEFINE_EMBED_TOK_GEN(NAME, BLK_BYTES, UNPACK_FN) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, \
+    const uint32_t* __restrict__ tok_ptr, \
+    int cols, \
+    float* __restrict__ out \
+) { \
+    uint32_t tok = *tok_ptr; \
+    int nb = cols / 256; \
+    const uint8_t* row = w + (size_t)tok * nb * BLK_BYTES; \
+    for (int i = (int)threadIdx.x; i < cols; i += (int)blockDim.x) { \
+        int bi = i >> 8; \
+        int off = i & 255; \
+        gen_u u = UNPACK_FN(row + bi * BLK_BYTES, off >> 4); \
+        out[i] = gen_elem(u, off & 15); \
+    } \
+}
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q4_0, 144, unpack_gen_q4_0)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q4_1, 160, unpack_gen_q4_1)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q5_0, 176, unpack_gen_q5_0)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q5_1, 192, unpack_gen_q5_1)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq4_nl, 144, unpack_gen_iq4_nl)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q2_k, 84, unpack_gen_q2_k)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q3_k, 110, unpack_gen_q3_k)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_q8_k, 292, unpack_gen_q8_k)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq1_s, 50, unpack_gen_iq1_s)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq1_m, 56, unpack_gen_iq1_m)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq2_xxs, 66, unpack_gen_iq2_xxs)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq2_xs, 74, unpack_gen_iq2_xs)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq2_s, 82, unpack_gen_iq2_s)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq3_xxs, 98, unpack_gen_iq3_xxs)
+DEFINE_EMBED_TOK_GEN(embed_tok_gen_iq3_s, 110, unpack_gen_iq3_s)
+
 // ---- Batched Linear Kernels (1 wave = 1 row, 4 rows/block, up to 4 tokens/tile) ----
 // grid = ((rows+3)/4, (B+3)/4), writes out[b * out_stride + local_r]
 
@@ -447,6 +481,37 @@ __device__ __forceinline__ float dot_iq4_xs_u(const sb256_iq4_xs_u& u, const blo
 __device__ __forceinline__ float dot_iq4_xs_one(const uint8_t* blk, int sub, const block_q8_1* xq_sb) {
     return dot_iq4_xs_u(unpack_iq4_xs_one(blk, sub), xq_sb);
 }
+
+// Generic-format dot against Q8_1 activations (see quant_decode.cuh).
+__device__ __forceinline__ float dot_gen_u(const gen_u& u, const block_q8_1* xq_sb) {
+    const block_q8_1* xqb = xq_sb + u.ib;
+    int a0 = dp4a_s8(u.p1, xqb->qs[u.q0 + 1], dp4a_s8(u.p0, xqb->qs[u.q0], 0));
+    int a1 = dp4a_s8(u.p3, xqb->qs[u.q0 + 3], dp4a_s8(u.p2, xqb->qs[u.q0 + 2], 0));
+    int s0 = dp4a_s8(0x01010101, xqb->qs[u.q0 + 1], dp4a_s8(0x01010101, xqb->qs[u.q0], 0));
+    int s1 = dp4a_s8(0x01010101, xqb->qs[u.q0 + 3], dp4a_s8(0x01010101, xqb->qs[u.q0 + 2], 0));
+    return xqb->d * (u.dl0 * (float)a0 + u.dm0 * (float)s0
+                   + u.dl1 * (float)a1 + u.dm1 * (float)s1);
+}
+
+#define DEFINE_DOT_GEN(NAME, UNPACK_FN) \
+__device__ __forceinline__ float NAME(const uint8_t* blk, int sub, const block_q8_1* xq_sb) { \
+    return dot_gen_u(UNPACK_FN(blk, sub), xq_sb); \
+}
+DEFINE_DOT_GEN(dot_gen_q4_0_one, unpack_gen_q4_0)
+DEFINE_DOT_GEN(dot_gen_q4_1_one, unpack_gen_q4_1)
+DEFINE_DOT_GEN(dot_gen_q5_0_one, unpack_gen_q5_0)
+DEFINE_DOT_GEN(dot_gen_q5_1_one, unpack_gen_q5_1)
+DEFINE_DOT_GEN(dot_gen_iq4_nl_one, unpack_gen_iq4_nl)
+DEFINE_DOT_GEN(dot_gen_q2_k_one, unpack_gen_q2_k)
+DEFINE_DOT_GEN(dot_gen_q3_k_one, unpack_gen_q3_k)
+DEFINE_DOT_GEN(dot_gen_q8_k_one, unpack_gen_q8_k)
+DEFINE_DOT_GEN(dot_gen_iq1_s_one, unpack_gen_iq1_s)
+DEFINE_DOT_GEN(dot_gen_iq1_m_one, unpack_gen_iq1_m)
+DEFINE_DOT_GEN(dot_gen_iq2_xxs_one, unpack_gen_iq2_xxs)
+DEFINE_DOT_GEN(dot_gen_iq2_xs_one, unpack_gen_iq2_xs)
+DEFINE_DOT_GEN(dot_gen_iq2_s_one, unpack_gen_iq2_s)
+DEFINE_DOT_GEN(dot_gen_iq3_xxs_one, unpack_gen_iq3_xxs)
+DEFINE_DOT_GEN(dot_gen_iq3_s_one, unpack_gen_iq3_s)
 
 struct sb256_q45_k_u {
     float ds0, dm0, ds1, dm1;
@@ -664,6 +729,85 @@ extern "C" __global__ void NAME( \
 DEFINE_GEMM_SB256_B8(q4_gemm_q5_k_b8,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_q6_k_b8,   210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_iq4_xs_b8, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
+
+#define DEFINE_GEMM_SB256_B16(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, \
+    const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y, \
+    int cols, int rows, int b_cnt, int out_stride \
+) { \
+    int r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5)); \
+    int b0 = (int)blockIdx.y * 16; \
+    if (r >= rows || b0 >= b_cnt) return; \
+    int bn = b_cnt - b0; if (bn > 16) bn = 16; \
+    int lane = threadIdx.x & 31; \
+    int sub = lane & 15; \
+    int nb256 = cols / 256; \
+    int nb32 = cols / 32; \
+    const uint8_t* row = w + (size_t)r * nb256 * BLK_BYTES; \
+    float s[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}; \
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
+        const UNPACK_TY wu = UNPACK_FN(row + bi * BLK_BYTES, sub); \
+        _Pragma("unroll") \
+        for (int t = 0; t < 16; ++t) { \
+            if (t < bn) s[t] += DOT_U_FN(wu, xq + (size_t)(b0 + t) * nb32 + bi * 8); \
+        } \
+    } \
+    _Pragma("unroll") \
+    for (int t = 0; t < 16; ++t) { \
+        if (t < bn) { \
+            float sv = warp_sum(s[t]); \
+            if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv; \
+        } \
+    } \
+}
+
+DEFINE_GEMM_SB256(q4_gemm_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q4_0_b8, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q4_0_b16, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q4_1_b8, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q4_1_b16, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q5_0_b8, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q5_0_b16, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q5_1, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q5_1_b8, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q5_1_b16, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq4_nl_b8, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq4_nl_b16, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q2_k, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q2_k_b8, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q2_k_b16, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q3_k_b8, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q3_k_b16, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q8_k_b8, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q8_k_b16, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq1_s, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq1_s_b8, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq1_s_b16, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq1_m, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq1_m_b8, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq1_m_b16, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_xxs_b8, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_xxs_b16, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_xs_b8, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_xs_b16, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_s_b8, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_s_b16, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_xxs_b8, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_xxs_b16, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_s_b8, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_s_b16, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
 
 // Fast exact Q4_K header unpack for j in 0..3 using bit ops on the 3 scale/min uint32 words.
 __device__ __forceinline__ void unpack_sc_mn_pair(
@@ -1669,6 +1813,21 @@ extern "C" __global__ void NAME( \
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q4_k,   144, sb256_q45_k_u,  unpack_q4_k_one,   dot_q45_k_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q5_k,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q5_1, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q2_k, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq1_s, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq1_m, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
 
 #define DEFINE_MOE_DOWN_GROUPED_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
@@ -1722,6 +1881,21 @@ extern "C" __global__ void NAME( \
 
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q4_k, 144, sb256_q45_k_u, unpack_q4_k_one, dot_q45_k_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q5_k, 176, sb256_q45_k_u, unpack_q5_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q5_1, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q2_k, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq1_s, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq1_m, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
 
 extern "C" __global__ void q4_gemm_bf16(
     const uint8_t* __restrict__ w,
@@ -2036,6 +2210,21 @@ extern "C" __global__ void NAME( \
 DEFINE_MOE_GATE_UP_SB256(moe_gu_iq4_xs, 136, dot_iq4_xs_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_q4_k,   144, dot_q4_k_one)
 DEFINE_MOE_GATE_UP_SB256(moe_gu_q5_k,   176, dot_q5_k_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q4_0, 144, dot_gen_q4_0_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q4_1, 160, dot_gen_q4_1_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q5_0, 176, dot_gen_q5_0_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q5_1, 192, dot_gen_q5_1_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq4_nl, 144, dot_gen_iq4_nl_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q2_k, 84, dot_gen_q2_k_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q3_k, 110, dot_gen_q3_k_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_q8_k, 292, dot_gen_q8_k_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq1_s, 50, dot_gen_iq1_s_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq1_m, 56, dot_gen_iq1_m_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq2_xxs, 66, dot_gen_iq2_xxs_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq2_xs, 74, dot_gen_iq2_xs_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq2_s, 82, dot_gen_iq2_s_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq3_xxs, 98, dot_gen_iq3_xxs_one)
+DEFINE_MOE_GATE_UP_SB256(moe_gu_gen_iq3_s, 110, dot_gen_iq3_s_one)
 
 extern "C" __global__ void moe_gu_f32(
     const uint8_t* __restrict__ w_gate,
@@ -2095,6 +2284,21 @@ extern "C" __global__ void NAME( \
 
 DEFINE_MOE_DOWN_SB256(moe_down_q4_k, 144, dot_q4_k_one)
 DEFINE_MOE_DOWN_SB256(moe_down_q5_k, 176, dot_q5_k_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q4_0, 144, dot_gen_q4_0_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q4_1, 160, dot_gen_q4_1_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q5_0, 176, dot_gen_q5_0_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q5_1, 192, dot_gen_q5_1_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq4_nl, 144, dot_gen_iq4_nl_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q2_k, 84, dot_gen_q2_k_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q3_k, 110, dot_gen_q3_k_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_q8_k, 292, dot_gen_q8_k_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq1_s, 50, dot_gen_iq1_s_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq1_m, 56, dot_gen_iq1_m_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq2_xxs, 66, dot_gen_iq2_xxs_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq2_xs, 74, dot_gen_iq2_xs_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq2_s, 82, dot_gen_iq2_s_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq3_xxs, 98, dot_gen_iq3_xxs_one)
+DEFINE_MOE_DOWN_SB256(moe_down_gen_iq3_s, 110, dot_gen_iq3_s_one)
 
 extern "C" __global__ void moe_down_f32(
     const uint8_t* __restrict__ w_down,
@@ -4365,7 +4569,7 @@ extern "C" __global__ void compact_tree_kv_taps_k(
         }
     }
 }
-"#;
+"#);
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -4650,6 +4854,24 @@ impl StageProfiler {
     }
 }
 
+/// Generic-format kernel table order (must match quant_decode.cuh instantiations).
+const GEN_TYPES: [GgmlType; 15] = [
+    GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::IQ4NL,
+    GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q8K,
+    GgmlType::IQ1S, GgmlType::IQ1M, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S,
+    GgmlType::IQ3XXS, GgmlType::IQ3S,
+];
+const GEN_NAMES: [&str; 15] = [
+    "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl",
+    "q2_k", "q3_k", "q8_k",
+    "iq1_s", "iq1_m", "iq2_xxs", "iq2_xs", "iq2_s",
+    "iq3_xxs", "iq3_s",
+];
+
+fn gen_index(qtype: GgmlType) -> Option<usize> {
+    GEN_TYPES.iter().position(|&t| t == qtype)
+}
+
 struct Kernels {
     quantize_q8_1: *mut core::ffi::c_void,
     embed_tok_q5_k: *mut core::ffi::c_void,
@@ -4750,6 +4972,13 @@ struct Kernels {
     dflash2_conv: *mut core::ffi::c_void,
     dflash_init_block_input: *mut core::ffi::c_void,
     compact_tree_kv_taps: *mut core::ffi::c_void,
+    // Generic formats: [b4, b8, b16] GEMM (b16 cap, no b32), MoE, embed.
+    gemm_gen: [[*mut core::ffi::c_void; 3]; 15],
+    moe_gu_grp_gen: [*mut core::ffi::c_void; 15],
+    moe_down_grp_gen: [*mut core::ffi::c_void; 15],
+    moe_gu_gen: [*mut core::ffi::c_void; 15],
+    moe_down_gen: [*mut core::ffi::c_void; 15],
+    embed_gen: [*mut core::ffi::c_void; 15],
 }
 
 #[derive(Clone, Copy)]
@@ -5036,6 +5265,24 @@ impl GpuStreamPlan {
         let cfg = &lcfg_owned;
         let module = rocm.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream")?;
         let get_k = |nm: &str| rocm.module_get_fn(module, nm);
+        let mut gemm_gen = [[std::ptr::null_mut(); 3]; 15];
+        let mut moe_gu_grp_gen = [std::ptr::null_mut(); 15];
+        let mut moe_down_grp_gen = [std::ptr::null_mut(); 15];
+        let mut moe_gu_gen = [std::ptr::null_mut(); 15];
+        let mut moe_down_gen = [std::ptr::null_mut(); 15];
+        let mut embed_gen = [std::ptr::null_mut(); 15];
+        for (i, nm) in GEN_NAMES.iter().enumerate() {
+            gemm_gen[i] = [
+                get_k(&format!("q4_gemm_gen_{}", nm))?,
+                get_k(&format!("q4_gemm_gen_{}_b8", nm))?,
+                get_k(&format!("q4_gemm_gen_{}_b16", nm))?,
+            ];
+            moe_gu_grp_gen[i] = get_k(&format!("moe_gu_grp_gen_{}", nm))?;
+            moe_down_grp_gen[i] = get_k(&format!("moe_down_grp_gen_{}", nm))?;
+            moe_gu_gen[i] = get_k(&format!("moe_gu_gen_{}", nm))?;
+            moe_down_gen[i] = get_k(&format!("moe_down_gen_{}", nm))?;
+            embed_gen[i] = get_k(&format!("embed_tok_gen_{}", nm))?;
+        }
         let k = Kernels {
             quantize_q8_1: get_k("quantize_q8_1")?,
             embed_tok_q5_k: get_k("embed_tok_q5_k")?,
@@ -5136,6 +5383,12 @@ impl GpuStreamPlan {
             dflash2_conv: get_k("dflash2_conv_k")?,
             dflash_init_block_input: get_k("dflash_init_block_input_k")?,
             compact_tree_kv_taps: get_k("compact_tree_kv_taps_k")?,
+            gemm_gen,
+            moe_gu_grp_gen,
+            moe_down_grp_gen,
+            moe_gu_gen,
+            moe_down_gen,
+            embed_gen,
         };
 
         let d = cfg.n_embd;
@@ -5644,7 +5897,7 @@ impl GpuStreamPlan {
                     "ffn_gate.weight", "ffn_up.weight", "ffn_gate_up.weight",
                 ] {
                     if let Some(w) = weights.get(&format!("{}.{}", pre, suf)) {
-                        let uses_q8 = matches!(
+                        let uses_q8 = w.qtype.is_generic() || matches!(
                             w.qtype,
                             GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0
                         );
@@ -6520,6 +6773,20 @@ impl GpuStreamPlan {
                 }
             }
             GgmlType::F16 => (self.k.gemm_f16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32),
+            qt if qt.is_generic() && w.cols % 256 == 0 => {
+                // Generic formats cap at the b16 tile (no b32 dispatch).
+                let gi = gen_index(qt).unwrap();
+                if use_b16 {
+                    (self.k.gemm_gen[gi][2], true, ((w.rows + 3) / 4) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
+                } else if use_b8 {
+                    (self.k.gemm_gen[gi][1], true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else {
+                    (self.k.gemm_gen[gi][0], true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                }
+            }
+            qt if qt.is_generic() => {
+                panic!("generic GEMM requires cols%256==0, got {:?} cols={}", qt, w.cols);
+            }
             _ => {
                 if !use_b8 && w.rows <= 320 {
                     (self.k.gemm_f32_row1, false, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
@@ -7714,8 +7981,10 @@ impl GpuStreamPlan {
         // weight row is read ONCE (huge win on BOTH PCIe overflow layers and B=64 prefill!).
         let use_grouped = b_cnt >= 2
             && local_n_exp <= 256
-            && matches!(wg.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K)
-            && matches!(wd.qtype, GgmlType::Q4K | GgmlType::Q5K);
+            && wg.cols % 256 == 0
+            && wd.cols % 256 == 0
+            && (wg.qtype.is_generic() || matches!(wg.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K))
+            && (wd.qtype.is_generic() || matches!(wd.qtype, GgmlType::Q4K | GgmlType::Q5K));
         if use_grouped {
             let total_pairs = (b_cnt * top_k) as i32;
             let max_u = (b_cnt * top_k).min(local_n_exp) as u32;
@@ -7746,7 +8015,8 @@ impl GpuStreamPlan {
             let gu_fn = match wg.qtype {
                 GgmlType::IQ4XS => self.k.moe_gu_grp_iq4_xs,
                 GgmlType::Q4K => self.k.moe_gu_grp_q4_k,
-                _ => self.k.moe_gu_grp_q5_k,
+                GgmlType::Q5K => self.k.moe_gu_grp_q5_k,
+                qt => self.k.moe_gu_grp_gen[gen_index(qt).unwrap()],
             };
             {
                 let mut gp = wg.ptr;
@@ -7772,7 +8042,8 @@ impl GpuStreamPlan {
             self.launch_quant(rocm, self.sc.moe_h, self.sc.moe_hq, b_cnt * top_k * ff);
             let dn_fn = match wd.qtype {
                 GgmlType::Q4K => self.k.moe_down_grp_q4_k,
-                _ => self.k.moe_down_grp_q5_k,
+                GgmlType::Q5K => self.k.moe_down_grp_q5_k,
+                qt => self.k.moe_down_grp_gen[gen_index(qt).unwrap()],
             };
             {
                 let mut dp = wd.ptr;
@@ -7798,6 +8069,10 @@ impl GpuStreamPlan {
                 GgmlType::IQ4XS => (self.k.moe_gu_iq4_xs, true),
                 GgmlType::Q4K => (self.k.moe_gu_q4_k, true),
                 GgmlType::Q5K => (self.k.moe_gu_q5_k, true),
+                qt if qt.is_generic() && wg.cols % 256 == 0 => {
+                    (self.k.moe_gu_gen[gen_index(qt).unwrap()], true)
+                }
+                qt if qt.is_generic() => panic!("generic MoE gate/up requires cols%256==0, got {:?} cols={}", qt, wg.cols),
                 _ => (self.k.moe_gu_f32, false),
             };
             {
@@ -7819,6 +8094,10 @@ impl GpuStreamPlan {
             let (dn_fn, dn_q8) = match wd.qtype {
                 GgmlType::Q4K => (self.k.moe_down_q4_k, true),
                 GgmlType::Q5K => (self.k.moe_down_q5_k, true),
+                qt if qt.is_generic() && wd.cols % 256 == 0 => {
+                    (self.k.moe_down_gen[gen_index(qt).unwrap()], true)
+                }
+                qt if qt.is_generic() => panic!("generic MoE down requires cols%256==0, got {:?} cols={}", qt, wd.cols),
                 _ => (self.k.moe_down_f32, false),
             };
             if dn_q8 {
@@ -8473,6 +8752,9 @@ impl GpuStreamPlan {
                 if let Some(&wemb) = self.weights.get("token_embd.weight") {
                     let emb_fn = match wemb.qtype {
                         GgmlType::Q5K => self.k.embed_tok_q5_k,
+                        qt if qt.is_generic() && d % 256 == 0 => {
+                            self.k.embed_gen[gen_index(qt).unwrap()]
+                        }
                         _ => self.k.embed_tok_f32,
                     };
                     let mut wp = wemb.ptr;
@@ -11151,6 +11433,9 @@ impl Tp2StreamPlan {
                     let wemb = r.weights["token_embd.weight"];
                     let emb_fn = match wemb.qtype {
                         GgmlType::Q5K => r.k.embed_tok_q5_k,
+                        qt if qt.is_generic() && d % 256 == 0 => {
+                            r.k.embed_gen[gen_index(qt).unwrap()]
+                        }
                         _ => r.k.embed_tok_f32,
                     };
                     let mut wp = wemb.ptr;
@@ -13692,6 +13977,7 @@ mod tests {
             "moe_gu_grp_iq4_xs", "moe_gu_grp_q4_k", "moe_gu_grp_q5_k",
             "moe_down_q4_k", "moe_down_q5_k", "moe_down_f32",
             "moe_down_grp_q4_k", "moe_down_grp_q5_k",
+            "q4_gemm_gen_q4_0", "q4_gemm_gen_q4_0_b8", "q4_gemm_gen_q4_0_b16", "moe_gu_grp_gen_q4_0", "moe_down_grp_gen_q4_0", "moe_gu_gen_q4_0", "moe_down_gen_q4_0", "embed_tok_gen_q4_0", "q4_gemm_gen_q4_1", "q4_gemm_gen_q4_1_b8", "q4_gemm_gen_q4_1_b16", "moe_gu_grp_gen_q4_1", "moe_down_grp_gen_q4_1", "moe_gu_gen_q4_1", "moe_down_gen_q4_1", "embed_tok_gen_q4_1", "q4_gemm_gen_q5_0", "q4_gemm_gen_q5_0_b8", "q4_gemm_gen_q5_0_b16", "moe_gu_grp_gen_q5_0", "moe_down_grp_gen_q5_0", "moe_gu_gen_q5_0", "moe_down_gen_q5_0", "embed_tok_gen_q5_0", "q4_gemm_gen_q5_1", "q4_gemm_gen_q5_1_b8", "q4_gemm_gen_q5_1_b16", "moe_gu_grp_gen_q5_1", "moe_down_grp_gen_q5_1", "moe_gu_gen_q5_1", "moe_down_gen_q5_1", "embed_tok_gen_q5_1", "q4_gemm_gen_iq4_nl", "q4_gemm_gen_iq4_nl_b8", "q4_gemm_gen_iq4_nl_b16", "moe_gu_grp_gen_iq4_nl", "moe_down_grp_gen_iq4_nl", "moe_gu_gen_iq4_nl", "moe_down_gen_iq4_nl", "embed_tok_gen_iq4_nl", "q4_gemm_gen_q2_k", "q4_gemm_gen_q2_k_b8", "q4_gemm_gen_q2_k_b16", "moe_gu_grp_gen_q2_k", "moe_down_grp_gen_q2_k", "moe_gu_gen_q2_k", "moe_down_gen_q2_k", "embed_tok_gen_q2_k", "q4_gemm_gen_q3_k", "q4_gemm_gen_q3_k_b8", "q4_gemm_gen_q3_k_b16", "moe_gu_grp_gen_q3_k", "moe_down_grp_gen_q3_k", "moe_gu_gen_q3_k", "moe_down_gen_q3_k", "embed_tok_gen_q3_k", "q4_gemm_gen_q8_k", "q4_gemm_gen_q8_k_b8", "q4_gemm_gen_q8_k_b16", "moe_gu_grp_gen_q8_k", "moe_down_grp_gen_q8_k", "moe_gu_gen_q8_k", "moe_down_gen_q8_k", "embed_tok_gen_q8_k", "q4_gemm_gen_iq1_s", "q4_gemm_gen_iq1_s_b8", "q4_gemm_gen_iq1_s_b16", "moe_gu_grp_gen_iq1_s", "moe_down_grp_gen_iq1_s", "moe_gu_gen_iq1_s", "moe_down_gen_iq1_s", "embed_tok_gen_iq1_s", "q4_gemm_gen_iq1_m", "q4_gemm_gen_iq1_m_b8", "q4_gemm_gen_iq1_m_b16", "moe_gu_grp_gen_iq1_m", "moe_down_grp_gen_iq1_m", "moe_gu_gen_iq1_m", "moe_down_gen_iq1_m", "embed_tok_gen_iq1_m", "q4_gemm_gen_iq2_xxs", "q4_gemm_gen_iq2_xxs_b8", "q4_gemm_gen_iq2_xxs_b16", "moe_gu_grp_gen_iq2_xxs", "moe_down_grp_gen_iq2_xxs", "moe_gu_gen_iq2_xxs", "moe_down_gen_iq2_xxs", "embed_tok_gen_iq2_xxs", "q4_gemm_gen_iq2_xs", "q4_gemm_gen_iq2_xs_b8", "q4_gemm_gen_iq2_xs_b16", "moe_gu_grp_gen_iq2_xs", "moe_down_grp_gen_iq2_xs", "moe_gu_gen_iq2_xs", "moe_down_gen_iq2_xs", "embed_tok_gen_iq2_xs", "q4_gemm_gen_iq2_s", "q4_gemm_gen_iq2_s_b8", "q4_gemm_gen_iq2_s_b16", "moe_gu_grp_gen_iq2_s", "moe_down_grp_gen_iq2_s", "moe_gu_gen_iq2_s", "moe_down_gen_iq2_s", "embed_tok_gen_iq2_s", "q4_gemm_gen_iq3_xxs", "q4_gemm_gen_iq3_xxs_b8", "q4_gemm_gen_iq3_xxs_b16", "moe_gu_grp_gen_iq3_xxs", "moe_down_grp_gen_iq3_xxs", "moe_gu_gen_iq3_xxs", "moe_down_gen_iq3_xxs", "embed_tok_gen_iq3_xxs", "q4_gemm_gen_iq3_s", "q4_gemm_gen_iq3_s_b8", "q4_gemm_gen_iq3_s_b16", "moe_gu_grp_gen_iq3_s", "moe_down_grp_gen_iq3_s", "moe_gu_gen_iq3_s", "moe_down_gen_iq3_s", "embed_tok_gen_iq3_s",
             "moe_shexp_gu_swiglu_q8_0", "shexp_swiglu_dot", "moe_combine_shexp",
             "grouped_rms_norm_k", "grouped_rms_norm_q8_1_k",
             "hc_post_down_k", "hc_post_down_q8_1_k",
@@ -13797,6 +14083,147 @@ mod tests {
             dev.free_weight_buf(w_buf);
             dev.raw_free_dev(xq_dev);
             dev.raw_free_dev(x_dev);
+        }
+        dev.module_unload(module);
+    }
+
+    #[test]
+    fn generic_gemm_and_embed_match_cpu() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let (cols, rows) = (512usize, 16usize);
+        let nb32 = cols / 32;
+        let mut rng = 0x1234_5678u32;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        for (gi, &qt) in GEN_TYPES.iter().enumerate() {
+            let rb = qt.row_bytes(cols);
+            let bb = qt.block_bytes();
+            let nb = cols / qt.block_elements();
+            let mut w_raw = vec![0u8; rows * rb];
+            for r in 0..rows {
+                for bi in 0..nb {
+                    let b = &mut w_raw[r * rb + bi * bb..r * rb + (bi + 1) * bb];
+                    for byte in b.iter_mut() { *byte = next(); }
+                    let d = crate::quant::f32_to_f16(0.02);
+                    match qt {
+                        GgmlType::Q2K => {
+                            b[80..82].copy_from_slice(&d.to_le_bytes());
+                            b[82..84].copy_from_slice(&crate::quant::f32_to_f16(0.01).to_le_bytes());
+                        }
+                        GgmlType::Q3K => b[108..110].copy_from_slice(&crate::quant::f32_to_f16(0.001).to_le_bytes()),
+                        GgmlType::Q8K => b[0..4].copy_from_slice(&0.001f32.to_le_bytes()),
+                        GgmlType::IQ3S => b[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.001).to_le_bytes()),
+                        GgmlType::IQ1M => {
+                            let mut sc = [0u16; 4];
+                            for i in 0..4 { sc[i] = (b[48 + 2 * i] as u16) | ((b[49 + 2 * i] as u16) << 8); }
+                            sc[0] = (sc[0] & 0x0fff) | ((d & 0x000f) << 12);
+                            sc[1] = (sc[1] & 0xf0ff) | ((d & 0x00f0) << 8);
+                            sc[2] = (sc[2] & 0xff0f) | ((d & 0x0f00) << 4);
+                            sc[3] = (sc[3] & 0x0fff) | (d & 0xf000);
+                            for i in 0..4 { b[48 + 2 * i..50 + 2 * i].copy_from_slice(&sc[i].to_le_bytes()); }
+                        }
+                        _ => {
+                            b[0..2].copy_from_slice(&d.to_le_bytes());
+                            if matches!(qt, GgmlType::Q4_1 | GgmlType::Q5_1) {
+                                b[2..4].copy_from_slice(&crate::quant::f32_to_f16(0.01).to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut w_f = vec![vec![0.0f32; cols]; rows];
+            for r in 0..rows {
+                crate::quant::dequantize_row(qt, &w_raw[r * rb..(r + 1) * rb], &mut w_f[r]);
+            }
+            unsafe {
+                let mut vram_rem = u64::MAX;
+                let w_buf = dev.upload_weight_auto(&w_raw, true, &mut vram_rem).unwrap();
+                for (b_cnt, suffix) in [(3usize, ""), (5, "_b8"), (13, "_b16")] {
+                    let mut xq_raw = vec![0u8; b_cnt * nb32 * 40];
+                    let mut x_qdeq = vec![vec![0.0f32; cols]; b_cnt];
+                    for t in 0..b_cnt {
+                        for blk_i in 0..nb32 {
+                            let blk = &mut xq_raw[(t * nb32 + blk_i) * 40..(t * nb32 + blk_i + 1) * 40];
+                            blk[0..4].copy_from_slice(&0.05f32.to_le_bytes());
+                            blk[4..8].copy_from_slice(&0.0f32.to_le_bytes());
+                            for j in 0..32 {
+                                let q = ((next() % 61) as i32 - 30) as i8;
+                                blk[8 + j] = q as u8;
+                                x_qdeq[t][blk_i * 32 + j] = q as f32 * 0.05;
+                            }
+                        }
+                    }
+                    let xq_dev = dev.raw_alloc_dev(xq_raw.len()).unwrap();
+                    assert_eq!(dev.raw_h2d_async(xq_dev, xq_raw.as_ptr() as *const _, xq_raw.len()), 0);
+                    let (y_host, y_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                    let f = dev.module_get_fn(module, &format!("q4_gemm_gen_{}{}", GEN_NAMES[gi], suffix)).unwrap();
+                    let mut p_w = w_buf.ptr;
+                    let mut p_xq = xq_dev;
+                    let mut p_y = y_dev;
+                    let mut p_c = cols as i32;
+                    let mut p_r = rows as i32;
+                    let mut p_b = b_cnt as i32;
+                    let mut p_os = rows as i32;
+                    let mut params = [
+                        &mut p_w as *mut _ as *mut core::ffi::c_void,
+                        &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                        &mut p_y as *mut _ as *mut core::ffi::c_void,
+                        &mut p_c as *mut _ as *mut core::ffi::c_void,
+                        &mut p_r as *mut _ as *mut core::ffi::c_void,
+                        &mut p_b as *mut _ as *mut core::ffi::c_void,
+                        &mut p_os as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    let tile = if suffix == "_b16" { 16 } else if suffix == "_b8" { 8 } else { 4 };
+                    assert_eq!(dev.raw_launch(f, ((rows as u32) + 3) / 4, ((b_cnt as u32) + tile - 1) / tile, 1, 128, 1, 1, 0, &mut params), 0);
+                    dev.raw_stream_sync().unwrap();
+                    let y_gpu = std::slice::from_raw_parts(y_host as *const f32, b_cnt * rows);
+                    for t in 0..b_cnt {
+                        for r in 0..rows {
+                            let y_ref: f32 = w_f[r].iter().zip(x_qdeq[t].iter()).map(|(a, b)| a * b).sum();
+                            let err = (y_gpu[t * rows + r] - y_ref).abs();
+                            assert!(err < 2e-2, "{} b={} t={} r={} gpu={} ref={} err={}", GEN_NAMES[gi], b_cnt, t, r, y_gpu[t * rows + r], y_ref, err);
+                        }
+                    }
+                    dev.raw_free_host(y_host);
+                    dev.raw_free_dev(xq_dev);
+                }
+                // embedding row 3
+                let tok: u32 = 3;
+                let tok_dev = dev.raw_alloc_dev(4).unwrap();
+                assert_eq!(dev.raw_h2d_async(tok_dev, &tok as *const u32 as *const _, 4), 0);
+                let (e_host, e_dev) = dev.raw_alloc_mapped(cols * 4).unwrap();
+                let f = dev.module_get_fn(module, &format!("embed_tok_gen_{}", GEN_NAMES[gi])).unwrap();
+                let mut p_w = w_buf.ptr;
+                let mut p_tok = tok_dev;
+                let mut p_c = cols as i32;
+                let mut p_out = e_dev;
+                let mut params = [
+                    &mut p_w as *mut _ as *mut core::ffi::c_void,
+                    &mut p_tok as *mut _ as *mut core::ffi::c_void,
+                    &mut p_c as *mut _ as *mut core::ffi::c_void,
+                    &mut p_out as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(f, 1, 1, 1, 256, 1, 1, 0, &mut params), 0);
+                dev.raw_stream_sync().unwrap();
+                let e_gpu = std::slice::from_raw_parts(e_host as *const f32, cols);
+                for i in 0..cols {
+                    let err = (e_gpu[i] - w_f[3][i]).abs();
+                    assert!(err < 1e-5, "embed {} i={} gpu={} ref={}", GEN_NAMES[gi], i, e_gpu[i], w_f[3][i]);
+                }
+                dev.raw_free_host(e_host);
+                dev.raw_free_dev(tok_dev);
+                dev.free_weight_buf(w_buf);
+            }
         }
         dev.module_unload(module);
     }

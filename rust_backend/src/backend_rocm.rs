@@ -364,7 +364,7 @@ pub fn enumerate_rocm_devices() -> Vec<RocmDeviceInfo> {
 
 /// Freestanding headerless HIP C++ kernel suite (zero #include needed for hiprtc!).
 /// Uses warp shuffle (`__shfl_down`) + exact GGML block layouts for maximum RDNA/CDNA bandwidth.
-const HIP_KERNELS_SRC: &str = r#"
+const HIP_KERNELS_SRC: &str = concat!(r#"
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
@@ -415,6 +415,39 @@ __device__ __constant__ int8_t KVAL_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+"#, include_str!("quant_decode.cuh"), r#"
+
+#define DEFINE_GEMV_GEN(NAME, BLK_BYTES, UNPACK_FN) \
+extern "C" __global__ void NAME(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) { \
+    int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5)); \
+    if (local_r >= row_count) return; \
+    int lane = threadIdx.x & 31; \
+    int sub = lane & 15; \
+    int r = row_off + local_r; \
+    int nb256 = cols / 256; \
+    const uint8_t* row = w + (size_t)r * nb256 * BLK_BYTES; \
+    float sum = 0.0f; \
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
+        sum += dot_gen_xf32(UNPACK_FN(row + bi * BLK_BYTES, sub), x + bi * 256); \
+    } \
+    sum = warp_reduce_sum(sum); \
+    if (lane == 0) y[local_r] = sum; \
+}
+DEFINE_GEMV_GEN(gemv_gen_q4_0, 144, unpack_gen_q4_0)
+DEFINE_GEMV_GEN(gemv_gen_q4_1, 160, unpack_gen_q4_1)
+DEFINE_GEMV_GEN(gemv_gen_q5_0, 176, unpack_gen_q5_0)
+DEFINE_GEMV_GEN(gemv_gen_q5_1, 192, unpack_gen_q5_1)
+DEFINE_GEMV_GEN(gemv_gen_iq4_nl, 144, unpack_gen_iq4_nl)
+DEFINE_GEMV_GEN(gemv_gen_q2_k, 84, unpack_gen_q2_k)
+DEFINE_GEMV_GEN(gemv_gen_q3_k, 110, unpack_gen_q3_k)
+DEFINE_GEMV_GEN(gemv_gen_q8_k, 292, unpack_gen_q8_k)
+DEFINE_GEMV_GEN(gemv_gen_iq1_s, 50, unpack_gen_iq1_s)
+DEFINE_GEMV_GEN(gemv_gen_iq1_m, 56, unpack_gen_iq1_m)
+DEFINE_GEMV_GEN(gemv_gen_iq2_xxs, 66, unpack_gen_iq2_xxs)
+DEFINE_GEMV_GEN(gemv_gen_iq2_xs, 74, unpack_gen_iq2_xs)
+DEFINE_GEMV_GEN(gemv_gen_iq2_s, 82, unpack_gen_iq2_s)
+DEFINE_GEMV_GEN(gemv_gen_iq3_xxs, 98, unpack_gen_iq3_xxs)
+DEFINE_GEMV_GEN(gemv_gen_iq3_s, 110, unpack_gen_iq3_s)
 extern "C" __global__ void gemv_f32(const uint8_t* w, const float* x, float* y, int cols, int row_off, int row_count) {
     int local_r = (int)(blockIdx.x * 4 + (threadIdx.x >> 5));
     if (local_r >= row_count) return;
@@ -707,7 +740,7 @@ extern "C" __global__ void gemv_iq4_xs(const uint8_t* w, const float* x, float* 
     sum = warp_reduce_sum(sum);
     if (lane == 0) y[local_r] = sum;
 }
-"#;
+"#);
 
 #[allow(dead_code)]
 pub struct RocmBuffer {
@@ -774,6 +807,18 @@ impl RocmBackend {
             (GgmlType::Q6K, "gemv_q6_k"),
             (GgmlType::IQ4NL, "gemv_iq4_nl"),
             (GgmlType::IQ4XS, "gemv_iq4_xs"),
+            (GgmlType::Q5_0, "gemv_gen_q5_0"),
+            (GgmlType::Q5_1, "gemv_gen_q5_1"),
+            (GgmlType::Q2K, "gemv_gen_q2_k"),
+            (GgmlType::Q3K, "gemv_gen_q3_k"),
+            (GgmlType::Q8K, "gemv_gen_q8_k"),
+            (GgmlType::IQ1S, "gemv_gen_iq1_s"),
+            (GgmlType::IQ1M, "gemv_gen_iq1_m"),
+            (GgmlType::IQ2XXS, "gemv_gen_iq2_xxs"),
+            (GgmlType::IQ2XS, "gemv_gen_iq2_xs"),
+            (GgmlType::IQ2S, "gemv_gen_iq2_s"),
+            (GgmlType::IQ3XXS, "gemv_gen_iq3_xxs"),
+            (GgmlType::IQ3S, "gemv_gen_iq3_s"),
         ] {
             let cname = CString::new(name).unwrap();
             let mut fn_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -1095,6 +1140,9 @@ impl RocmBackend {
         if x.len() > self.max_x || row_count > self.max_y {
             return Err("ROCm GEMV exceeds scratch capacity".to_string());
         }
+        if qtype.is_generic() && !matches!(qtype, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::IQ4NL) && cols % 256 != 0 {
+            return Err(format!("generic GEMV requires cols%256==0 for {:?}", qtype));
+        }
         let func = *self
             .kernels
             .get(&qtype)
@@ -1168,6 +1216,9 @@ impl RocmBackend {
         }
         if x.len() > self.max_x || total_rows > self.max_y {
             return Err("ROCm batch GEMV exceeds scratch capacity".to_string());
+        }
+        if qtype.is_generic() && !matches!(qtype, GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::IQ4NL) && cols % 256 != 0 {
+            return Err(format!("generic GEMV requires cols%256==0 for {:?}", qtype));
         }
         let func = *self
             .kernels

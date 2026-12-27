@@ -18,6 +18,7 @@ mod model;
 mod os;
 mod ota;
 mod quant;
+mod quant_tables;
 mod ram_cache;
 mod gpu_stream;
 mod sampler;
@@ -112,6 +113,18 @@ fn parse_qtype(s: &str) -> GgmlType {
         "Q6_K" | "Q6K" => GgmlType::Q6K,
         "IQ4_NL" | "IQ4NL" => GgmlType::IQ4NL,
         "IQ4_XS" | "IQ4XS" => GgmlType::IQ4XS,
+        "Q5_0" => GgmlType::Q5_0,
+        "Q5_1" => GgmlType::Q5_1,
+        "Q2_K" | "Q2K" => GgmlType::Q2K,
+        "Q3_K" | "Q3K" => GgmlType::Q3K,
+        "Q8_K" | "Q8K" => GgmlType::Q8K,
+        "IQ1_S" | "IQ1S" => GgmlType::IQ1S,
+        "IQ1_M" | "IQ1M" => GgmlType::IQ1M,
+        "IQ2_XXS" | "IQ2XXS" => GgmlType::IQ2XXS,
+        "IQ2_XS" | "IQ2XS" => GgmlType::IQ2XS,
+        "IQ2_S" | "IQ2S" => GgmlType::IQ2S,
+        "IQ3_XXS" | "IQ3XXS" => GgmlType::IQ3XXS,
+        "IQ3_S" | "IQ3S" => GgmlType::IQ3S,
         _ => GgmlType::Q4K,
     }
 }

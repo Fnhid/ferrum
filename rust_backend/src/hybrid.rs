@@ -945,12 +945,7 @@ mod tests {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             (rng >> 24) as u8
         };
-        for qt in [
-            GgmlType::F32, GgmlType::F16, GgmlType::BF16,
-            GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_1,
-            GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K,
-            GgmlType::IQ4NL, GgmlType::IQ4XS,
-        ] {
+        for &qt in GgmlType::ALL {
             let rb = qt.row_bytes(cols);
             let mut raw = vec![0u8; rows * rb];
             let nb = cols / qt.block_elements();
@@ -977,10 +972,38 @@ mod tests {
                             b[208] = d as u8;
                             b[209] = (d >> 8) as u8;
                         }
+                        GgmlType::Q2K => {
+                            b[80] = d as u8; b[81] = (d >> 8) as u8;
+                            let m = crate::quant::f32_to_f16(0.01);
+                            b[82] = m as u8; b[83] = (m >> 8) as u8;
+                        }
+                        GgmlType::Q3K => {
+                            let sd = crate::quant::f32_to_f16(0.001);
+                            b[108] = sd as u8; b[109] = (sd >> 8) as u8;
+                        }
+                        GgmlType::Q8K => {
+                            b[0..4].copy_from_slice(&0.001f32.to_le_bytes());
+                        }
+                        GgmlType::IQ3S => {
+                            let sd = crate::quant::f32_to_f16(0.001);
+                            b[0] = sd as u8; b[1] = (sd >> 8) as u8;
+                        }
+                        GgmlType::IQ1M => {
+                            let mut sc = [0u16; 4];
+                            for i in 0..4 { sc[i] = (b[48 + 2 * i] as u16) | ((b[49 + 2 * i] as u16) << 8); }
+                            sc[0] = (sc[0] & 0x0fff) | ((d & 0x000f) << 12);
+                            sc[1] = (sc[1] & 0xf0ff) | ((d & 0x00f0) << 8);
+                            sc[2] = (sc[2] & 0xff0f) | ((d & 0x0f00) << 4);
+                            sc[3] = (sc[3] & 0x0fff) | (d & 0xf000);
+                            for i in 0..4 {
+                                b[48 + 2 * i] = sc[i] as u8;
+                                b[49 + 2 * i] = (sc[i] >> 8) as u8;
+                            }
+                        }
                         _ => {
                             b[0] = d as u8;
                             b[1] = (d >> 8) as u8;
-                            if matches!(qt, GgmlType::Q4_1 | GgmlType::Q4K | GgmlType::Q5K) {
+                            if matches!(qt, GgmlType::Q4_1 | GgmlType::Q5_1 | GgmlType::Q4K | GgmlType::Q5K) {
                                 let m = crate::quant::f32_to_f16(0.01);
                                 b[2] = m as u8;
                                 b[3] = (m >> 8) as u8;

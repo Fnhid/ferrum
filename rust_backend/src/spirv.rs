@@ -744,6 +744,14 @@ pub fn emit_gemv_spirv(qtype: GgmlType) -> Vec<u32> {
                 c.eb(OP_STORE, &[acc, tot]);
             });
         }
+        GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q8K
+        | GgmlType::IQ1S | GgmlType::IQ1M | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S
+        | GgmlType::IQ3XXS | GgmlType::IQ3S => {
+            let qt = qtype;
+            // Vulkan has no generic-format pipeline yet; backend_vulkan does
+            // not compile these types and hybrid falls back to CPU GEMV.
+            panic!("SPIR-V GEMV not implemented for {:?}", qt);
+        }
         GgmlType::Q4K | GgmlType::Q5K => {
             let is_q5 = qtype == GgmlType::Q5K;
             let c256 = c.const_u32(256);
