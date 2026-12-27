@@ -134,41 +134,56 @@ impl KvChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefillPath {
     Fp8Wmma,
+    Iu8Wmma,
     Int8W4A8,
     Default,
+    /// Explicit dp4a opt-out (`FERRUM_PREFILL_PATH=dp4a|off`).
+    Off,
 }
 
 impl PrefillPath {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Fp8Wmma => "fp8-wmma",
+            Self::Iu8Wmma => "iu8-wmma",
             Self::Int8W4A8 => "int8-w4a8",
             Self::Default => "default",
+            Self::Off => "dp4a",
         }
     }
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "fp8-wmma" | "fp8" => Self::Fp8Wmma,
+            "iu8-wmma" | "iu8" => Self::Iu8Wmma,
             "int8-w4a8" | "int8" | "w4a8" => Self::Int8W4A8,
+            "dp4a" | "off" | "none" => Self::Off,
             _ => Self::Default,
         }
     }
-    /// Path the GEMM dispatch can actually run. There is no FP8 WMMA
-    /// kernel yet (sm_75 has no FP8 tensor cores; ROCm gfx12 WMMA FP8
-    /// needs a new kernel + weight repack), so an FP8 request resolves
-    /// to the INT8 dp4a W4A8 tiled GEMM when available.
-    pub fn effective(&self, fp8_kernel: bool, int8_kernel: bool) -> Self {
+    /// Path the GEMM dispatch can actually run on this device.
+    ///
+    /// gfx120x (RDNA4) has both iu8 and FP8 WMMA kernels; iu8 is the
+    /// exact-integer path (weights/activations are already signed-byte
+    /// q + per-32 scale, so it matches dp4a bit-for-bit up to float
+    /// summation order) while FP8 re-quantizes q to e4m3 (~3.7% output
+    /// relRMS measured), so the automatic default resolves to iu8 and
+    /// FP8 only runs when explicitly requested. Devices without WMMA
+    /// (sm_75, gfx11, ...) fall back to the INT8 dp4a W4A8 tiled GEMM.
+    pub fn effective(&self, fp8_kernel: bool, iu8_kernel: bool, int8_kernel: bool) -> Self {
         match self {
+            Self::Off => Self::Off,
             Self::Fp8Wmma if fp8_kernel => Self::Fp8Wmma,
-            Self::Fp8Wmma | Self::Int8W4A8 if int8_kernel => Self::Int8W4A8,
-            Self::Fp8Wmma | Self::Int8W4A8 => Self::Default,
-            Self::Default => Self::Default,
+            Self::Fp8Wmma | Self::Iu8Wmma | Self::Int8W4A8 | Self::Default if iu8_kernel => {
+                Self::Iu8Wmma
+            }
+            Self::Fp8Wmma | Self::Iu8Wmma | Self::Int8W4A8 if int8_kernel => Self::Int8W4A8,
+            _ => Self::Default,
         }
     }
-    /// Whether the b32 prefill tile is forced on (explicit INT8/FP8
+    /// Whether the b32 prefill tile is forced on (explicit INT8/FP8/IU8
     /// request) vs. following the FERRUM_PREFILL_B32 opt-out.
     pub fn forces_b32(&self) -> bool {
-        !matches!(self, Self::Default)
+        !matches!(self, Self::Default | Self::Off)
     }
 }
 
@@ -388,7 +403,10 @@ pub fn recommend(
     let (_, mut plan) = best?;
     let c = &cands[plan.candidate];
     let g0 = &hw.gpus[0];
-    plan.prefill = if g0.fp8() {
+    plan.prefill = if g0.arch.to_ascii_lowercase().starts_with("gfx120") {
+        // RDNA4 WMMA: iu8 is exact-integer and same throughput as FP8.
+        PrefillPath::Iu8Wmma
+    } else if g0.fp8() {
         PrefillPath::Fp8Wmma
     } else if g0.int8() {
         PrefillPath::Int8W4A8
@@ -470,7 +488,7 @@ mod tests {
         ];
         let p = recommend(&hw, &cands, 220 * 1024 * 1024).unwrap();
         assert!(p.est_per_gpu_bytes <= 16 * GIB, "over budget: {}", p.est_per_gpu_bytes);
-        assert_eq!(p.prefill, PrefillPath::Fp8Wmma);
+        assert_eq!(p.prefill, PrefillPath::Iu8Wmma);
         assert_eq!(p.kv_ram_cache_mb, 0, "no RAM headroom on PC");
         assert!(p.ctx >= 32768);
         assert_eq!(p.vram_reserve_mb, 1024);
@@ -554,16 +572,28 @@ mod tests {
     #[test]
     fn prefill_path_selection() {
         assert_eq!(PrefillPath::parse("fp8-wmma"), PrefillPath::Fp8Wmma);
+        assert_eq!(PrefillPath::parse("iu8-wmma"), PrefillPath::Iu8Wmma);
         assert_eq!(PrefillPath::parse("int8-w4a8"), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::parse("dp4a"), PrefillPath::Off);
         assert_eq!(PrefillPath::parse(""), PrefillPath::Default);
         assert_eq!(PrefillPath::parse("bogus"), PrefillPath::Default);
-        // No FP8 kernel today: FP8 request falls back to INT8 W4A8.
-        assert_eq!(PrefillPath::Fp8Wmma.effective(false, true), PrefillPath::Int8W4A8);
-        assert_eq!(PrefillPath::Fp8Wmma.effective(true, true), PrefillPath::Fp8Wmma);
-        assert_eq!(PrefillPath::Fp8Wmma.effective(false, false), PrefillPath::Default);
-        assert_eq!(PrefillPath::Int8W4A8.effective(false, true), PrefillPath::Int8W4A8);
-        assert_eq!(PrefillPath::Default.effective(true, true), PrefillPath::Default);
+        // gfx120x: both WMMA kernels exist; default auto-selects exact iu8,
+        // FP8 only when explicitly requested.
+        assert_eq!(PrefillPath::Fp8Wmma.effective(true, true, true), PrefillPath::Fp8Wmma);
+        assert_eq!(PrefillPath::Iu8Wmma.effective(true, true, true), PrefillPath::Iu8Wmma);
+        assert_eq!(PrefillPath::Default.effective(true, true, true), PrefillPath::Iu8Wmma);
+        assert_eq!(PrefillPath::Int8W4A8.effective(true, true, true), PrefillPath::Iu8Wmma);
+        // No WMMA kernel (sm_75/gfx11): FP8/IU8 requests fall back to INT8
+        // dp4a W4A8; the default stays the plain dp4a dispatch.
+        assert_eq!(PrefillPath::Fp8Wmma.effective(false, false, true), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::Iu8Wmma.effective(false, false, true), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::Fp8Wmma.effective(false, false, false), PrefillPath::Default);
+        assert_eq!(PrefillPath::Int8W4A8.effective(false, false, true), PrefillPath::Int8W4A8);
+        assert_eq!(PrefillPath::Default.effective(false, false, true), PrefillPath::Default);
+        // Explicit dp4a opt-out wins everywhere.
+        assert_eq!(PrefillPath::Off.effective(true, true, true), PrefillPath::Off);
         assert!(PrefillPath::Int8W4A8.forces_b32());
         assert!(!PrefillPath::Default.forces_b32());
+        assert!(!PrefillPath::Off.forces_b32());
     }
 }

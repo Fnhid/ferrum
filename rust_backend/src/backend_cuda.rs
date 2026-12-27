@@ -1535,6 +1535,10 @@ impl StreamGpuDevice for CudaBackend {
         "cuda"
     }
 
+    fn arch_tag(&self) -> &str {
+        &self.info.arch
+    }
+
     fn set_device_active(&self) {
         self.ensure_ctx();
     }

@@ -1399,6 +1399,9 @@ impl StreamGpuDevice for RocmBackend {
     fn backend_tag(&self) -> &'static str {
         "rocm"
     }
+    fn arch_tag(&self) -> &str {
+        &self.info.arch
+    }
     fn set_device_active(&self) {
         RocmBackend::set_device_active(self);
     }

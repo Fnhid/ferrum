@@ -35,6 +35,11 @@ unsafe impl Sync for StreamWeightBuf {}
 
 pub trait StreamGpuDevice: Send + Sync {
     fn backend_tag(&self) -> &'static str;
+    /// Device architecture string (`gfx1201`, `sm_75`, ...); empty when
+    /// unknown. Used for arch-gated dispatch (gfx120x WMMA prefill).
+    fn arch_tag(&self) -> &str {
+        ""
+    }
     fn set_device_active(&self);
     fn free_vram(&self) -> u64;
     fn total_vram(&self) -> u64;
@@ -101,9 +106,6 @@ pub trait StreamGpuDevice: Send + Sync {
 /// verified there; `FERRUM_PREFILL_B32=1` forces it on (A/B verification),
 /// `=0` forces it off on every backend. CUDA behavior is unchanged.
 pub fn prefill_b32_enabled(backend_tag: &str, env: Option<&str>) -> bool {
-    // Surface the fp8-wmma -> int8-w4a8 resolution warning once; the
-    // int8 path itself is the b32 tile gated below.
-    let _ = prefill_path_effective();
     match env {
         Some("0") => false,
         Some("1") => true,
@@ -115,6 +117,88 @@ fn prefill_b32_env() -> Option<&'static str> {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     ENV.get_or_init(|| std::env::var("FERRUM_PREFILL_B32").ok())
         .as_deref()
+}
+
+/// RDNA4 parts with iu8/FP8 WMMA (`__builtin_amdgcn_wmma_*_gfx12`).
+pub fn is_gfx120x(arch: &str) -> bool {
+    let a = arch.trim().to_ascii_lowercase();
+    a.starts_with("gfx1200") || a.starts_with("gfx1201")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WmmaMode {
+    Off,
+    /// Exact-integer iu8 WMMA (default on gfx120x).
+    Iu8,
+    /// FP8 e4m3 WMMA template variant (explicit request only; ~3.7%
+    /// output relRMS from q re-quantization, no speed advantage).
+    Fp8,
+}
+
+/// WMMA mode for a device given the resolved prefill path.
+/// `FERRUM_WMMA=0` (opt_out) and `FERRUM_PREFILL_PATH=dp4a` both force
+/// the dp4a dispatch; non-ROCm / non-gfx120x devices never run WMMA
+/// (the kernels are stubs there).
+pub fn wmma_mode(
+    backend_tag: &str,
+    arch: &str,
+    path: crate::auto_tune::PrefillPath,
+    opt_out: bool,
+) -> WmmaMode {
+    use crate::auto_tune::PrefillPath;
+    if opt_out || backend_tag != "rocm" || !is_gfx120x(arch) {
+        return WmmaMode::Off;
+    }
+    match path {
+        PrefillPath::Fp8Wmma => WmmaMode::Fp8,
+        PrefillPath::Iu8Wmma => WmmaMode::Iu8,
+        _ => WmmaMode::Off,
+    }
+}
+
+fn wmma_opt_out() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("FERRUM_WMMA").ok().as_deref() == Some("0"))
+}
+
+/// Split-K partial buffer capacity in f32 elements (4 MiB), allocated
+/// once per plan on gfx120x. Layout `[split][b_cnt][rows]`.
+pub const WMMA_PART_ELEMS: usize = 1 << 20;
+
+/// WMMA dispatch decision for one dense GEMM: `Some(split_k)` to run
+/// the WMMA kernel, `None` to keep the dp4a tile.
+///
+/// Tile is M64 x N32 per CTA (128 threads). Prototype measurements on
+/// RX 9070 XT (N=64 chunk): WMMA beats dp4a-b8 1.5-2.3x at large M
+/// (4096x2048, 8192x2048) but loses at small M / long K (1024x2048:
+/// 2.5x slower, 2048x4096: slightly slower) because the CTA count
+/// (rows/64 x b/32) starves the 64 CUs. Split-K multiplies CTAs along
+/// K (partials + deterministic reduce) to recover occupancy; shapes
+/// that still cannot reach ~64 CTAs, small batches, and small row
+/// counts stay on dp4a.
+pub fn wmma_split_k(rows: usize, cols: usize, b_cnt: usize, is_q4k: bool) -> Option<usize> {
+    // Q4_K's dp4a baseline is the coalesced b16 MMQ tile, which beats
+    // WMMA below rows=8192 in PC measurements (0.49-0.94x); IQ4_XS's
+    // baseline is the weaker b8 tile, which WMMA beats at every
+    // measured shape >=1024 rows (1.04-3.10x).
+    let min_rows = if is_q4k { 8192 } else { 1024 };
+    if b_cnt < 32 || rows < min_rows || cols < 512 || cols % 256 != 0 {
+        return None;
+    }
+    let base_ctas = ((rows + 63) / 64) * ((b_cnt + 31) / 32);
+    let mut split = 1usize;
+    while base_ctas * split < 128 && split < 4 {
+        split *= 2;
+    }
+    // Each split needs enough K to amortize staging + reduce, and the
+    // partials must fit the fixed buffer.
+    while split > 1 && (cols / split < 512 || split * b_cnt * rows > WMMA_PART_ELEMS) {
+        split /= 2;
+    }
+    if base_ctas * split < 64 {
+        return None;
+    }
+    Some(split)
 }
 
 /// Contiguous `(ring_offset, run_len)` runs covering logical positions
@@ -976,6 +1060,256 @@ DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_xxs_b16, 98, gen_u, unpack_gen_iq3_xxs, do
 DEFINE_GEMM_SB256(q4_gemm_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_s_b8, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
 DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_s_b16, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
+
+// ---- gfx120x (RDNA4) WMMA prefill GEMM: iu8 exact + FP8 variant ----
+// CTA 128 threads (4 wave32), tile M=64 rows x N=32 tokens, K-step 32
+// (one Q8_1 scale block). Warp w owns rows w*16..w*16+15 and both
+// N16 token tiles. Fragment layout (gfx12 wave32, prototype-verified
+// on RX 9070 XT): A lane%16=row, B lane%16=token, lane group
+// g=lane/16 covers K {g*4..g*4+3, g*4+8..g*4+11} of each K16 half,
+// acc[j] is row g*8+j, col lane%16. Both operands share the K
+// labeling, so fragments load as contiguous 4-byte LDS reads.
+//
+// Weight model per 32-block: value = dl*q + dm (IQ4_XS: dm=0, q =
+// signed grid byte; Q4_K: q = unsigned nibble, dm = -dmin*m). The
+// iu8 path is exact integer math (matches dp4a up to float summation
+// order); the FP8 path re-quantizes q to e4m3 (q*448/127, scales
+// folded by 127/448) at ~3.7% output relRMS and exists only as an
+// explicitly-requested variant. Per K32 the partial is scaled by
+// dl[row]*d[tok] and the dm term adds dm[row]*s[tok] (s = d*sum(qx)).
+// Split-K: grid.z slices the K32 range; split_k>1 writes partials to
+// `part` ([split][b_cnt][rows]) for wmma_splitk_reduce, split_k==1
+// writes y directly. Non-gfx120x builds get same-name stubs so
+// module_get_fn never breaks on CUDA/gfx11; dispatch never selects
+// them there (arch-gated host side).
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define FERRUM_HAS_WMMA_GFX12 1
+typedef int ferrum_i2v __attribute__((ext_vector_type(2)));
+typedef int ferrum_i8v __attribute__((ext_vector_type(8)));
+typedef float ferrum_f8v __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int wmma_cvt_fp8_pack4(int p, bool sgn) {
+    const float s = 448.0f / 127.0f;
+    int q0 = sgn ? (int)(int8_t)(p)       : (int)(uint8_t)(p);
+    int q1 = sgn ? (int)(int8_t)(p >> 8)  : (int)(uint8_t)(p >> 8);
+    int q2 = sgn ? (int)(int8_t)(p >> 16) : (int)(uint8_t)(p >> 16);
+    int q3 = sgn ? (int)(int8_t)(p >> 24) : (int)(uint8_t)(p >> 24);
+    uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(q0 * s, q1 * s, 0, false);
+    uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(q2 * s, q3 * s, 0, false);
+    return (int)((lo & 0xffffu) | (hi << 16));
+}
+
+// FMT: 0 = IQ4_XS (136 B/superblock, signed q), 1 = Q4_K (144 B,
+// unsigned q + dm). FP8: 0 = iu8, 1 = fp8 e4m3.
+template<int FMT, int FP8>
+__device__ void wmma_gemm_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    float* __restrict__ part,
+    int cols, int rows, int b_cnt, int out_stride, int split_k
+) {
+    __shared__ uint8_t sW[64][36];
+    __shared__ uint8_t sX[32][36];
+    __shared__ float swl[64];
+    __shared__ float swm[64];
+    __shared__ float sxd[32];
+    __shared__ float sxs[32];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m0 = (int)blockIdx.x * 64;
+    const int n0 = (int)blockIdx.y * 32;
+    const int nb32 = cols >> 5;
+    const int nb256 = cols >> 8;
+    const int per = (nb32 + split_k - 1) / split_k;
+    const int k_begin = (int)blockIdx.z * per;
+    int k_end = k_begin + per;
+    if (k_end > nb32) k_end = nb32;
+    const int g = lane >> 4;
+    const int c = lane & 15;
+    const int kbase = g * 4;
+    float tot[2][8];
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) tot[nt][j] = 0.0f;
+
+    for (int k32 = k_begin; k32 < k_end; ++k32) {
+        const int bi = k32 >> 3;        // 256-superblock
+        const int ib = k32 & 7;         // 32-block inside it
+        // Stage weights: 64 rows x 8 packs of 4 q bytes.
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int row = idx >> 3;
+            const int pack = idx & 7;
+            const int r = m0 + row;
+            int qp = 0;
+            if (r < rows) {
+                if (FMT == 0) {
+                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 136;
+                    uint32_t v = *(const uint32_t*)(blk + 8 + ib * 16 + (pack & 3) * 4);
+                    qp = (pack < 4) ? iq4_pack4_lo(v) : iq4_pack4_hi(v);
+                } else {
+                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 144;
+                    uint32_t v = *(const uint32_t*)(blk + 16 + (ib >> 1) * 32 + pack * 4);
+                    qp = (int)(((ib & 1) ? (v >> 4) : v) & 0x0f0f0f0fu);
+                }
+            }
+            if (FP8) qp = wmma_cvt_fp8_pack4(qp, FMT == 0);
+            *(int*)&sW[row][pack * 4] = qp;
+        }
+        // Stage activations: 32 tokens x 8 packs (Q8_1 qs verbatim).
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128;
+            const int tok = idx >> 3;
+            const int pack = idx & 7;
+            const int t = n0 + tok;
+            int xp = 0;
+            if (t < b_cnt) xp = xq[(size_t)t * nb32 + k32].qs[pack];
+            if (FP8) xp = wmma_cvt_fp8_pack4(xp, true);
+            *(int*)&sX[tok][pack * 4] = xp;
+        }
+        if (tid < 64) {
+            const int r = m0 + tid;
+            float dl = 0.0f, dm = 0.0f;
+            if (r < rows) {
+                if (FMT == 0) {
+                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 136;
+                    float d = f16_to_f32(rd_u16(blk));
+                    uint16_t sh = rd_u16(blk + 2);
+                    const uint8_t* sl = blk + 4;
+                    int ls = (int)((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f)
+                           | (int)(((sh >> (2 * ib)) & 3) << 4);
+                    dl = d * (float)(ls - 32);
+                } else {
+                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 144;
+                    float d = f16_to_f32(rd_u16(blk));
+                    float dmin = f16_to_f32(rd_u16(blk + 2));
+                    uint8_t sc, mn;
+                    get_scale_min_k4(ib, blk + 4, &sc, &mn);
+                    dl = d * (float)sc;
+                    dm = -dmin * (float)mn;
+                }
+            }
+            if (FP8) dl *= (127.0f / 448.0f);
+            swl[tid] = dl;
+            swm[tid] = dm;
+        }
+        if (tid < 32) {
+            const int t = n0 + tid;
+            float d = 0.0f, s = 0.0f;
+            if (t < b_cnt) {
+                const block_q8_1* xb = xq + (size_t)t * nb32 + k32;
+                d = xb->d;
+                s = xb->s;
+            }
+            if (FP8) d *= (127.0f / 448.0f);
+            sxd[tid] = d;
+            sxs[tid] = s;
+        }
+        __syncthreads();
+
+        ferrum_i2v a[2];
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            a[h][0] = *(const int*)&sW[warp * 16 + c][h * 16 + kbase];
+            a[h][1] = *(const int*)&sW[warp * 16 + c][h * 16 + kbase + 8];
+        }
+        float mywl[8], mywm[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            mywl[j] = swl[warp * 16 + g * 8 + j];
+            mywm[j] = swm[warp * 16 + g * 8 + j];
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            ferrum_f8v fpart;
+            ferrum_i8v ipart;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { fpart[j] = 0.0f; ipart[j] = 0; }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                ferrum_i2v b;
+                b[0] = *(const int*)&sX[nt * 16 + c][h * 16 + kbase];
+                b[1] = *(const int*)&sX[nt * 16 + c][h * 16 + kbase + 8];
+                if (FP8) {
+                    fpart = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[h], b, fpart);
+                } else {
+                    ipart = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        FMT == 0, a[h], true, b, ipart, false);
+                }
+            }
+            const float xd = sxd[nt * 16 + c];
+            const float xs = sxs[nt * 16 + c];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float pv = FP8 ? fpart[j] : (float)ipart[j];
+                tot[nt][j] += pv * mywl[j] * xd;
+                if (FMT == 1) tot[nt][j] += mywm[j] * xs;
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+        const int tok = n0 + nt * 16 + c;
+        if (tok >= b_cnt) continue;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = m0 + warp * 16 + g * 8 + j;
+            if (r >= rows) continue;
+            if (split_k == 1) {
+                y[(size_t)tok * out_stride + r] = tot[nt][j];
+            } else {
+                part[((size_t)blockIdx.z * b_cnt + tok) * rows + r] = tot[nt][j];
+            }
+        }
+    }
+}
+#else
+#define FERRUM_HAS_WMMA_GFX12 0
+template<int FMT, int FP8>
+__device__ void wmma_gemm_impl(
+    const uint8_t*, const block_q8_1*, float*, float*,
+    int, int, int, int, int
+) {}
+#endif
+
+#define DEFINE_WMMA_GEMM(NAME, FMT, FP8) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, \
+    const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y, \
+    float* __restrict__ part, \
+    int cols, int rows, int b_cnt, int out_stride, int split_k \
+) { \
+    wmma_gemm_impl<FMT, FP8>(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k); \
+}
+DEFINE_WMMA_GEMM(q4_gemm_iq4_xs_wmma_iu8, 0, 0)
+DEFINE_WMMA_GEMM(q4_gemm_iq4_xs_wmma_fp8, 0, 1)
+DEFINE_WMMA_GEMM(q4_gemm_q4_k_wmma_iu8, 1, 0)
+DEFINE_WMMA_GEMM(q4_gemm_q4_k_wmma_fp8, 1, 1)
+
+// Deterministic split-K reduction: y[t][r] = sum_sp part[sp][t][r].
+extern "C" __global__ void wmma_splitk_reduce(
+    const float* __restrict__ part,
+    float* __restrict__ y,
+    int rows, int b_cnt, int out_stride, int split_k
+) {
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= rows * b_cnt) return;
+    int t = idx / rows;
+    int r = idx - t * rows;
+    float s = 0.0f;
+    for (int sp = 0; sp < split_k; ++sp) {
+        s += part[((size_t)sp * b_cnt + t) * rows + r];
+    }
+    y[(size_t)t * out_stride + r] = s;
+}
 
 // Fast exact Q4_K header unpack for j in 0..3 using bit ops on the 3 scale/min uint32 words.
 __device__ __forceinline__ void unpack_sc_mn_pair(
@@ -5136,6 +5470,11 @@ struct Kernels {
     embed_tok_f32: *mut core::ffi::c_void,
     gemm_iq4_xs: *mut core::ffi::c_void,
     gemm_iq4_xs_b8: *mut core::ffi::c_void,
+    gemm_iq4_xs_wmma_iu8: *mut core::ffi::c_void,
+    gemm_iq4_xs_wmma_fp8: *mut core::ffi::c_void,
+    gemm_q4_k_wmma_iu8: *mut core::ffi::c_void,
+    gemm_q4_k_wmma_fp8: *mut core::ffi::c_void,
+    wmma_splitk_reduce: *mut core::ffi::c_void,
     gemm_q4_k: *mut core::ffi::c_void,
     gemm_q4_k_b1_lds: *mut core::ffi::c_void,
     gemm_q4_k_row1: *mut core::ffi::c_void,
@@ -5270,6 +5609,9 @@ struct ScratchBufs {
     res_hc: *mut core::ffi::c_void,
     xn: *mut core::ffi::c_void,
     xq: *mut core::ffi::c_void,
+    /// WMMA split-K partials ([split][b][rows], WMMA_PART_ELEMS f32
+    /// on gfx120x, tiny placeholder elsewhere).
+    wmma_part: *mut core::ffi::c_void,
     lo_inj: *mut core::ffi::c_void,
     lo_act: *mut core::ffi::c_void,
     inject: *mut core::ffi::c_void,
@@ -5436,31 +5778,37 @@ pub struct PrefillChunkGuard<'a> {
 
 #[inline]
 /// Effective prefill GEMM path from FERRUM_PREFILL_PATH (set by --auto
-/// or the user). No FP8 WMMA kernel exists yet, so fp8-wmma resolves to
-/// the INT8 dp4a W4A8 tiled GEMM (auto_tune::PrefillPath::effective).
-fn prefill_path_effective() -> crate::auto_tune::PrefillPath {
-    static PATH: std::sync::OnceLock<crate::auto_tune::PrefillPath> = std::sync::OnceLock::new();
-    *PATH.get_or_init(|| {
-        let req = std::env::var("FERRUM_PREFILL_PATH").unwrap_or_default();
-        let want = crate::auto_tune::PrefillPath::parse(&req);
-        let eff = want.effective(false, true);
-        if want != eff {
+/// or the user) resolved against this device's kernels: gfx120x has
+/// iu8+FP8 WMMA (default auto-selects exact iu8; FP8 only on explicit
+/// request), other devices fall back to the INT8 dp4a W4A8 GEMM.
+/// `FERRUM_WMMA=0` / `FERRUM_PREFILL_PATH=dp4a` opt out to dp4a.
+fn prefill_path_effective(backend_tag: &str, arch: &str) -> crate::auto_tune::PrefillPath {
+    static WANT: std::sync::OnceLock<crate::auto_tune::PrefillPath> = std::sync::OnceLock::new();
+    let want = *WANT.get_or_init(|| {
+        crate::auto_tune::PrefillPath::parse(&std::env::var("FERRUM_PREFILL_PATH").unwrap_or_default())
+    });
+    let wmma = backend_tag == "rocm" && is_gfx120x(arch);
+    let eff = want.effective(wmma, wmma, true);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if wmma_opt_out() {
+            eprintln!("ferrum: FERRUM_WMMA=0; WMMA prefill disabled, using dp4a GEMM");
+        } else if want != eff {
             eprintln!(
-                "ferrum: FERRUM_PREFILL_PATH={} has no FP8 WMMA kernel on this build; using {} (dp4a W4A8 tiled GEMM)",
-                want.label(), eff.label()
+                "ferrum: FERRUM_PREFILL_PATH={} not available on {}/{}; using {}",
+                want.label(), backend_tag, arch, eff.label()
             );
         } else if eff.forces_b32() {
-            eprintln!("ferrum: prefill path {} (dp4a W4A8; b32 tile subject to backend gate)", eff.label());
+            eprintln!("ferrum: prefill path {} on {}/{}", eff.label(), backend_tag, arch);
         }
-        eff
-    })
+    });
+    eff
 }
 
 // NOTE: prefill_b32_enabled(backend_tag, env) at the top of this file is
-// the single gate for the b32 tile. An explicit int8-w4a8/fp8-wmma
-// prefill path (prefill_path_effective) selects the dp4a W4A8 GEMM but
-// does not force b32 past the ROCm gate or FERRUM_PREFILL_B32=0; on CUDA
-// b32 is already the default, so no behavior is lost there.
+// the single gate for the dp4a b32 tile. WMMA dispatch (launch_gemm) is
+// separate: it is arch-gated to gfx120x and shape-gated by
+// wmma_split_k, with FERRUM_WMMA=0 / FERRUM_PREFILL_PATH=dp4a opt-out.
 
 fn choose_gqa_split_k(eff_attend: usize, base_ctas: usize, max_sk: usize) -> usize {
     if max_sk <= 1 || eff_attend < 32 {
@@ -5574,6 +5922,11 @@ impl GpuStreamPlan {
             embed_tok_f32: get_k("embed_tok_f32")?,
             gemm_iq4_xs: get_k("q4_gemm_iq4_xs")?,
             gemm_iq4_xs_b8: get_k("q4_gemm_iq4_xs_b8")?,
+            gemm_iq4_xs_wmma_iu8: get_k("q4_gemm_iq4_xs_wmma_iu8")?,
+            gemm_iq4_xs_wmma_fp8: get_k("q4_gemm_iq4_xs_wmma_fp8")?,
+            gemm_q4_k_wmma_iu8: get_k("q4_gemm_q4_k_wmma_iu8")?,
+            gemm_q4_k_wmma_fp8: get_k("q4_gemm_q4_k_wmma_fp8")?,
+            wmma_splitk_reduce: get_k("wmma_splitk_reduce")?,
             gemm_q4_k: get_k("q4_gemm_q4_k")?,
             gemm_q4_k_b1_lds: get_k("q4_gemm_q4_k_b1_lds")?,
             gemm_q4_k_row1: get_k("q4_gemm_q4_k_row1")?,
@@ -5959,6 +6312,7 @@ impl GpuStreamPlan {
             res_hc: alloc_f(mb * hc_dim)?,
             xn: at(arena, 0),
             xq: alloc_dev_tracked(max_q8_blocks * q8_blk_bytes)?,
+            wmma_part: alloc_f(if is_gfx120x(rocm.arch_tag()) { WMMA_PART_ELEMS } else { 4 })?,
             lo_inj: alloc_f(mb * max_lr)?,
             lo_act: alloc_f(mb * max_lr)?,
             inject: alloc_f(mb * hc)?,
@@ -7000,6 +7354,72 @@ impl GpuStreamPlan {
         // ROCm-gated (see prefill_b32_enabled): an int8-w4a8/fp8-wmma
         // prefill path does not override the ROCm gate or FERRUM_PREFILL_B32=0.
         let use_b32 = b_cnt > 16 && prefill_b32_enabled(rocm.backend_tag(), prefill_b32_env());
+        // gfx120x WMMA prefill (iu8 exact by default, FP8 on explicit
+        // request): IQ4_XS/Q4_K dense GEMMs whose shape clears the
+        // occupancy threshold (wmma_split_k); everything else keeps
+        // the dp4a tiles below. FERRUM_WMMA=0 opts out.
+        let wmode = wmma_mode(
+            rocm.backend_tag(),
+            rocm.arch_tag(),
+            prefill_path_effective(rocm.backend_tag(), rocm.arch_tag()),
+            wmma_opt_out(),
+        );
+        if wmode != WmmaMode::Off && !x_q8.is_null() {
+            let wfn = match (w.qtype, wmode) {
+                (GgmlType::IQ4XS, WmmaMode::Iu8) => Some(self.k.gemm_iq4_xs_wmma_iu8),
+                (GgmlType::IQ4XS, WmmaMode::Fp8) => Some(self.k.gemm_iq4_xs_wmma_fp8),
+                (GgmlType::Q4K, WmmaMode::Iu8) => Some(self.k.gemm_q4_k_wmma_iu8),
+                (GgmlType::Q4K, WmmaMode::Fp8) => Some(self.k.gemm_q4_k_wmma_fp8),
+                _ => None,
+            };
+            if let (Some(wfn), Some(split)) = (wfn, wmma_split_k(w.rows, w.cols, b_cnt, w.qtype == GgmlType::Q4K)) {
+                let mut wp = w.ptr;
+                let mut xp = x_q8;
+                let mut yp = y;
+                let mut pp = self.sc.wmma_part;
+                let mut c = w.cols as i32;
+                let mut r = w.rows as i32;
+                let mut bc = b_cnt as i32;
+                let mut os = out_stride as i32;
+                let mut sk = split as i32;
+                let mut ps: [*mut core::ffi::c_void; 9] = [
+                    &mut wp as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _,
+                    &mut yp as *mut _ as *mut _,
+                    &mut pp as *mut _ as *mut _,
+                    &mut c as *mut _ as *mut _,
+                    &mut r as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _,
+                    &mut os as *mut _ as *mut _,
+                    &mut sk as *mut _ as *mut _,
+                ];
+                let gx = ((w.rows + 63) / 64) as u32;
+                let gy = ((b_cnt + 31) / 32) as u32;
+                let _ = rocm.raw_launch(wfn, gx, gy, split as u32, 128, 1, 1, 0, &mut ps);
+                if split > 1 {
+                    let mut rps: [*mut core::ffi::c_void; 6] = [
+                        &mut pp as *mut _ as *mut _,
+                        &mut yp as *mut _ as *mut _,
+                        &mut r as *mut _ as *mut _,
+                        &mut bc as *mut _ as *mut _,
+                        &mut os as *mut _ as *mut _,
+                        &mut sk as *mut _ as *mut _,
+                    ];
+                    let total = (w.rows * b_cnt) as u32;
+                    let _ = rocm.raw_launch(
+                        self.k.wmma_splitk_reduce,
+                        (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps,
+                    );
+                }
+                if debug_sync_on() {
+                    debug_sync_checkpoint(rocm, &format!(
+                        "wmma qtype={} rows={} cols={} b={} split={} mode={:?}",
+                        w.qtype as u32, w.rows, w.cols, b_cnt, split, wmode
+                    ));
+                }
+                return;
+            }
+        }
         let (fn_ptr, use_q8, gx, gy, bx) = match w.qtype {
             GgmlType::IQ4XS => {
                 if use_b8 { (self.k.gemm_iq4_xs_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
@@ -14406,7 +14826,7 @@ mod tests {
 
         for kname in [
             "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
-            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b32", "q4_gemm_q4_k_b32_m16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_iq4_xs_wmma_iu8", "q4_gemm_iq4_xs_wmma_fp8", "q4_gemm_q4_k_wmma_iu8", "q4_gemm_q4_k_wmma_fp8", "wmma_splitk_reduce", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b32", "q4_gemm_q4_k_b32_m16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
             "q4_qkvg_q4_k_b1_lds", "q4_qkvg_q4_k_b4", "q4_qkvg_q4_k_b8", "q4_qkvg_q4_k_b16", "q4_qkvg_q4_k_b32",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "q4_ffn_gate_up_swiglu_q4_k_b8", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
@@ -14783,6 +15203,332 @@ mod tests {
             }
             dev.raw_free_dev(xq_dev);
             dev.free_weight_buf(w_buf);
+        }
+        dev.module_unload(module);
+    }
+
+    #[test]
+    fn wmma_dispatch_thresholds_and_opt_out() {
+        use crate::auto_tune::PrefillPath;
+        // Arch gate: only ROCm gfx120x runs WMMA.
+        assert!(is_gfx120x("gfx1201"));
+        assert!(is_gfx120x("gfx1200"));
+        assert!(!is_gfx120x("gfx1100"));
+        assert!(!is_gfx120x("sm_75"));
+        assert_eq!(wmma_mode("rocm", "gfx1201", PrefillPath::Iu8Wmma, false), WmmaMode::Iu8);
+        assert_eq!(wmma_mode("rocm", "gfx1201", PrefillPath::Fp8Wmma, false), WmmaMode::Fp8);
+        assert_eq!(wmma_mode("rocm", "gfx1201", PrefillPath::Iu8Wmma, true), WmmaMode::Off);
+        assert_eq!(wmma_mode("rocm", "gfx1100", PrefillPath::Iu8Wmma, false), WmmaMode::Off);
+        assert_eq!(wmma_mode("cuda", "sm_89", PrefillPath::Fp8Wmma, false), WmmaMode::Off);
+        assert_eq!(wmma_mode("rocm", "gfx1201", PrefillPath::Off, false), WmmaMode::Off);
+        // Shape gate (b=64 prefill chunk): large M runs split=1,
+        // small M / long K gets split-K, tiny shapes stay on dp4a.
+        assert_eq!(wmma_split_k(8192, 2048, 64, false), Some(1));
+        assert_eq!(wmma_split_k(4096, 2048, 64, false), Some(1));
+        assert_eq!(wmma_split_k(2048, 4096, 64, false), Some(2));
+        assert_eq!(wmma_split_k(1024, 2048, 64, false), Some(4));
+        assert_eq!(wmma_split_k(1024, 512, 64, false), None); // cannot fill CUs
+        assert_eq!(wmma_split_k(512, 8192, 64, false), None); // rows too small
+        assert_eq!(wmma_split_k(4096, 2048, 16, false), None); // decode-sized batch
+        assert_eq!(wmma_split_k(4096, 1000, 64, false), None); // cols not %256
+        // Q4_K: b16 MMQ baseline wins below 8192 rows (PC-measured).
+        assert_eq!(wmma_split_k(4096, 2048, 64, true), None);
+        assert_eq!(wmma_split_k(8192, 2048, 64, true), Some(1));
+        // Split-K partials always fit the fixed buffer.
+        for rows in [1024usize, 2048, 4096, 8192, 16384] {
+            for cols in [512usize, 2048, 8192] {
+                for b in [32usize, 64, 256] {
+                    if let Some(sp) = wmma_split_k(rows, cols, b, false) {
+                        assert!(sp == 1 || sp * b * rows <= WMMA_PART_ELEMS,
+                            "rows={} cols={} b={} split={}", rows, cols, b, sp);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wmma_gemm_matches_dp4a_on_gfx120x() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        if dev.backend_tag() != "rocm" || !is_gfx120x(dev.arch_tag()) {
+            return; // WMMA kernels are stubs off gfx120x; suite test covers symbols.
+        }
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        // rows=128 (2 M-tiles), cols=512, b=37 (N tail) for both formats.
+        let (cols, rows, b_cnt) = (512usize, 128usize, 37usize);
+        let nb256 = cols / 256;
+        let nb32 = cols / 32;
+        let mut rng = 0x51ab_3c9du32;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        // block_q8_1 xq with consistent s = d * sum(qs).
+        let mut xq_raw = vec![0u8; b_cnt * nb32 * 40];
+        for blk in xq_raw.chunks_mut(40) {
+            let d = 0.05f32;
+            let mut qsum = 0i32;
+            for b in blk[8..].iter_mut() {
+                *b = next();
+                qsum += *b as i8 as i32;
+            }
+            blk[0..4].copy_from_slice(&d.to_le_bytes());
+            blk[4..8].copy_from_slice(&(d * qsum as f32).to_le_bytes());
+        }
+        unsafe {
+            let xq_dev = dev.raw_alloc_dev(xq_raw.len()).unwrap();
+            assert_eq!(dev.raw_h2d_async(xq_dev, xq_raw.as_ptr() as *const _, xq_raw.len()), 0);
+            let part_dev = dev.raw_alloc_dev(4 * b_cnt * rows * 4).unwrap();
+            // (format, blk_bytes, dp4a kernel, m_tile, n_tile)
+            for (fmt, blk_bytes, ref_k, m_tile, n_tile) in [
+                ("iq4_xs", 136usize, "q4_gemm_iq4_xs_b8", 4usize, 8usize),
+                ("q4_k", 144usize, "q4_gemm_q4_k_b16", 64usize, 16usize),
+            ] {
+                let mut w_raw = vec![0u8; rows * nb256 * blk_bytes];
+                for blk in w_raw.chunks_mut(blk_bytes) {
+                    blk[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.02).to_le_bytes());
+                    if fmt == "q4_k" {
+                        blk[2..4].copy_from_slice(&crate::quant::f32_to_f16(0.01).to_le_bytes());
+                    }
+                    for b in blk[4..].iter_mut() {
+                        *b = next();
+                    }
+                }
+                let mut vram_rem = u64::MAX;
+                let w_buf = dev.upload_weight_auto(&w_raw, true, &mut vram_rem).unwrap();
+                let run_dp4a = |kname: &str| -> Vec<f32> {
+                    let f = dev.module_get_fn(module, kname).unwrap();
+                    let (y_host, y_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                    std::ptr::write_bytes(y_host as *mut u8, 0, b_cnt * rows * 4);
+                    let mut p_w = w_buf.ptr;
+                    let mut p_xq = xq_dev;
+                    let mut p_y = y_dev;
+                    let mut p_c = cols as i32;
+                    let mut p_r = rows as i32;
+                    let mut p_b = b_cnt as i32;
+                    let mut p_os = rows as i32;
+                    let mut ps = [
+                        &mut p_w as *mut _ as *mut core::ffi::c_void,
+                        &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                        &mut p_y as *mut _ as *mut core::ffi::c_void,
+                        &mut p_c as *mut _ as *mut core::ffi::c_void,
+                        &mut p_r as *mut _ as *mut core::ffi::c_void,
+                        &mut p_b as *mut _ as *mut core::ffi::c_void,
+                        &mut p_os as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    let gx = ((rows + m_tile - 1) / m_tile) as u32;
+                    let gy = ((b_cnt + n_tile - 1) / n_tile) as u32;
+                    assert_eq!(dev.raw_launch(f, gx, gy, 1, 128, 1, 1, 0, &mut ps), 0, "launch {}", kname);
+                    dev.raw_stream_sync().unwrap();
+                    let out = std::slice::from_raw_parts(y_host as *const f32, b_cnt * rows).to_vec();
+                    dev.raw_free_host(y_host);
+                    out
+                };
+                let run_wmma = |kname: &str, split: i32| -> Vec<f32> {
+                    let f = dev.module_get_fn(module, kname).unwrap();
+                    let (y_host, y_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                    std::ptr::write_bytes(y_host as *mut u8, 0, b_cnt * rows * 4);
+                    let mut p_w = w_buf.ptr;
+                    let mut p_xq = xq_dev;
+                    let mut p_y = y_dev;
+                    let mut p_part = part_dev;
+                    let mut p_c = cols as i32;
+                    let mut p_r = rows as i32;
+                    let mut p_b = b_cnt as i32;
+                    let mut p_os = rows as i32;
+                    let mut p_sk = split;
+                    let mut ps = [
+                        &mut p_w as *mut _ as *mut core::ffi::c_void,
+                        &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                        &mut p_y as *mut _ as *mut core::ffi::c_void,
+                        &mut p_part as *mut _ as *mut core::ffi::c_void,
+                        &mut p_c as *mut _ as *mut core::ffi::c_void,
+                        &mut p_r as *mut _ as *mut core::ffi::c_void,
+                        &mut p_b as *mut _ as *mut core::ffi::c_void,
+                        &mut p_os as *mut _ as *mut core::ffi::c_void,
+                        &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    let gx = ((rows + 63) / 64) as u32;
+                    let gy = ((b_cnt + 31) / 32) as u32;
+                    assert_eq!(dev.raw_launch(f, gx, gy, split as u32, 128, 1, 1, 0, &mut ps), 0, "launch {}", kname);
+                    if split > 1 {
+                        let fr = dev.module_get_fn(module, "wmma_splitk_reduce").unwrap();
+                        let mut rps = [
+                            &mut p_part as *mut _ as *mut core::ffi::c_void,
+                            &mut p_y as *mut _ as *mut core::ffi::c_void,
+                            &mut p_r as *mut _ as *mut core::ffi::c_void,
+                            &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            &mut p_os as *mut _ as *mut core::ffi::c_void,
+                            &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                        ];
+                        let total = (rows * b_cnt) as u32;
+                        assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps), 0);
+                    }
+                    dev.raw_stream_sync().unwrap();
+                    let out = std::slice::from_raw_parts(y_host as *const f32, b_cnt * rows).to_vec();
+                    dev.raw_free_host(y_host);
+                    out
+                };
+                let y_ref = run_dp4a(ref_k);
+                let rel_rms = |y: &[f32]| -> f64 {
+                    let (mut num, mut den) = (0f64, 0f64);
+                    for i in 0..y.len() {
+                        let d = (y[i] - y_ref[i]) as f64;
+                        num += d * d;
+                        den += (y_ref[i] as f64) * (y_ref[i] as f64);
+                    }
+                    (num / den.max(1e-30)).sqrt()
+                };
+                for split in [1i32, 2, 4] {
+                    let y = run_wmma(&format!("q4_gemm_{}_wmma_iu8", fmt), split);
+                    let rr = rel_rms(&y);
+                    eprintln!("wmma {} iu8 split={} relRMS={:.3e}", fmt, split, rr);
+                    assert!(rr < 1e-5, "{} iu8 split={} relRMS={} (exact integer path)", fmt, split, rr);
+                }
+                let y = run_wmma(&format!("q4_gemm_{}_wmma_fp8", fmt), 1);
+                let rr = rel_rms(&y);
+                eprintln!("wmma {} fp8 relRMS={:.4}", fmt, rr);
+                assert!(rr < 0.06, "{} fp8 relRMS={} above e4m3 re-quantization bound", fmt, rr);
+                dev.free_weight_buf(w_buf);
+            }
+            dev.raw_free_dev(part_dev);
+            dev.raw_free_dev(xq_dev);
+        }
+        dev.module_unload(module);
+    }
+
+    /// Kernel-level A/B (gfx120x only): dp4a tile vs WMMA iu8/fp8 at
+    /// prefill shapes. Run explicitly:
+    /// `cargo test --release wmma_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wmma_bench_dp4a_vs_wmma() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        if dev.backend_tag() != "rocm" || !is_gfx120x(dev.arch_tag()) {
+            return;
+        }
+        dev.set_device_active();
+        let module = dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream").unwrap();
+        let b_cnt = 64usize;
+        let mut rng = 0x1234_5678u32;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        for (fmt, blk_bytes, ref_k, m_tile, n_tile) in [
+            ("iq4_xs", 136usize, "q4_gemm_iq4_xs_b8", 4usize, 8usize),
+            ("q4_k", 144usize, "q4_gemm_q4_k_b16", 64usize, 16usize),
+        ] {
+            for (rows, cols) in [(8192usize, 2048usize), (4096, 2048), (2048, 4096), (2048, 2048), (1024, 2048), (1024, 8192)] {
+                let nb256 = cols / 256;
+                let nb32 = cols / 32;
+                let mut w_raw = vec![0u8; rows * nb256 * blk_bytes];
+                for blk in w_raw.chunks_mut(blk_bytes) {
+                    blk[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.02).to_le_bytes());
+                    if fmt == "q4_k" {
+                        blk[2..4].copy_from_slice(&crate::quant::f32_to_f16(0.01).to_le_bytes());
+                    }
+                    for b in blk[4..].iter_mut() { *b = next(); }
+                }
+                let mut xq_raw = vec![0u8; b_cnt * nb32 * 40];
+                for blk in xq_raw.chunks_mut(40) {
+                    blk[0..4].copy_from_slice(&0.05f32.to_le_bytes());
+                    for b in blk[8..].iter_mut() { *b = next(); }
+                }
+                unsafe {
+                    let mut vram_rem = u64::MAX;
+                    let w_buf = dev.upload_weight_auto(&w_raw, true, &mut vram_rem).unwrap();
+                    let xq_dev = dev.raw_alloc_dev(xq_raw.len()).unwrap();
+                    assert_eq!(dev.raw_h2d_async(xq_dev, xq_raw.as_ptr() as *const _, xq_raw.len()), 0);
+                    let y_dev = dev.raw_alloc_dev(b_cnt * rows * 4).unwrap();
+                    let part_dev = dev.raw_alloc_dev(WMMA_PART_ELEMS * 4).unwrap();
+                    let bench = |kname: &str, wmma: bool, split: i32| -> f64 {
+                        let f = dev.module_get_fn(module, kname).unwrap();
+                        let fr = dev.module_get_fn(module, "wmma_splitk_reduce").unwrap();
+                        let launch = || {
+                            let mut p_w = w_buf.ptr;
+                            let mut p_xq = xq_dev;
+                            let mut p_y = y_dev;
+                            let mut p_part = part_dev;
+                            let mut p_c = cols as i32;
+                            let mut p_r = rows as i32;
+                            let mut p_b = b_cnt as i32;
+                            let mut p_os = rows as i32;
+                            let mut p_sk = split;
+                            if wmma {
+                                let mut ps = [
+                                    &mut p_w as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_y as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                let gx = ((rows + 63) / 64) as u32;
+                                let gy = ((b_cnt + 31) / 32) as u32;
+                                assert_eq!(dev.raw_launch(f, gx, gy, split as u32, 128, 1, 1, 0, &mut ps), 0);
+                                if split > 1 {
+                                    let mut rps = [
+                                        &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                        &mut p_y as *mut _ as *mut core::ffi::c_void,
+                                        &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                        &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                        &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                        &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                                    ];
+                                    let total = (rows * b_cnt) as u32;
+                                    assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps), 0);
+                                }
+                            } else {
+                                let mut ps = [
+                                    &mut p_w as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_y as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                let gx = ((rows + m_tile - 1) / m_tile) as u32;
+                                let gy = ((b_cnt + n_tile - 1) / n_tile) as u32;
+                                assert_eq!(dev.raw_launch(f, gx, gy, 1, 128, 1, 1, 0, &mut ps), 0);
+                            }
+                        };
+                        for _ in 0..3 { launch(); }
+                        dev.raw_stream_sync().unwrap();
+                        let iters = 50;
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..iters { launch(); }
+                        dev.raw_stream_sync().unwrap();
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+                    let t_ref = bench(ref_k, false, 1);
+                    let split = wmma_split_k(rows, cols, b_cnt, fmt == "q4_k").unwrap_or(1) as i32;
+                    let t_iu8 = bench(&format!("q4_gemm_{}_wmma_iu8", fmt), true, split);
+                    let t_fp8 = bench(&format!("q4_gemm_{}_wmma_fp8", fmt), true, split);
+                    eprintln!(
+                        "bench {} rows={} cols={} b={} {}={:.1}us wmma_iu8(split{})={:.1}us ({:.2}x) wmma_fp8={:.1}us ({:.2}x)",
+                        fmt, rows, cols, b_cnt, ref_k, t_ref, split, t_iu8, t_ref / t_iu8, t_fp8, t_ref / t_fp8
+                    );
+                    dev.raw_free_dev(part_dev);
+                    dev.raw_free_dev(y_dev);
+                    dev.raw_free_dev(xq_dev);
+                    dev.free_weight_buf(w_buf);
+                }
+            }
         }
         dev.module_unload(module);
     }
