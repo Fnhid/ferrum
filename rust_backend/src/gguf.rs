@@ -263,6 +263,20 @@ impl GgufModelFile {
         }
     }
 
+    pub fn release_cold_tensors<'a>(&self, infos: impl IntoIterator<Item = &'a TensorInfo>) {
+        let mut by_shard: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.shards.len()];
+        for ti in infos {
+            if ti.shard_idx < by_shard.len() && ti.byte_len > 0 {
+                by_shard[ti.shard_idx].push((ti.data_offset, ti.byte_len));
+            }
+        }
+        for (s_idx, ranges) in by_shard.iter().enumerate() {
+            if !ranges.is_empty() {
+                self.shards[s_idx].release_cold_ranges(ranges);
+            }
+        }
+    }
+
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).and_then(|v| v.as_str())
     }

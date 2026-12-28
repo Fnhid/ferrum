@@ -18,6 +18,7 @@ pub struct GpuInfo {
     pub arch: String,
     pub backend: String,
     pub vram_bytes: u64,
+    #[allow(dead_code)]
     pub free_bytes: u64,
 }
 

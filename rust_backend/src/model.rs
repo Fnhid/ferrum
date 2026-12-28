@@ -780,6 +780,9 @@ impl Model {
         let mut n_cpu_tensors = 0usize;
 
         let exact_override = std::env::var("FERRUM_VRAM_RESERVE_EXACT").ok().as_deref() == Some("1");
+        let dense_drafter_exact = opts.draft_model_path.is_some()
+            && cfg.n_experts == 0
+            && opts.vram_reserve_mb >= 1024;
         let ext_wddm_bytes = if cfg!(windows) {
             crate::os::windows_external_gpu_dedicated_bytes()
         } else {
@@ -791,7 +794,7 @@ impl Model {
                     g.total_vram(),
                     opts.vram_reserve_mb,
                     ext_wddm_bytes,
-                    exact_override,
+                    exact_override || dense_drafter_exact,
                 );
                 (b + (1024 * 1024 - 1)) / (1024 * 1024)
             }
@@ -986,6 +989,11 @@ impl Model {
                             (Some(d), Some(d0), Some(d1)) => Some((d, d0, d1)),
                             _ => None,
                         };
+                        let draft_reserve_mb = if gpu_stream.is_some() || dual_stream.is_some() {
+                            eff_vram_reserve_mb.min(256)
+                        } else {
+                            eff_vram_reserve_mb
+                        };
                         match DFlash2Engine::try_build(
                             darc,
                             &cfg,
@@ -995,7 +1003,7 @@ impl Model {
                             opts.n_slots.max(1),
                             opts.ctk,
                             opts.ctv,
-                            eff_vram_reserve_mb,
+                            draft_reserve_mb,
                         ) {
                             Ok(df) => {
                                 gpu_bytes_uploaded = gpu_bytes_uploaded.saturating_add(df.vram_used_bytes());
@@ -1010,6 +1018,28 @@ impl Model {
                         eprintln!("ferrum-dflash2: failed to open {} ({}), continuing without DFlash2", draft_path.display(), e);
                     }
                 }
+            }
+        }
+
+        // Release clean read-once GGUF mmap pages for weights already copied to GPU/pinned buffers,
+        // then trim the Windows working set and re-warm small hot DFlash2 CPU selector tables.
+        {
+            let all_stream = gpu_stream.is_some() || dual_stream.is_some();
+            let cold: Vec<&TensorInfo> = gguf
+                .tensors
+                .iter()
+                .filter(|(name, _)| {
+                    *name != "token_embd.weight"
+                        && *name != "per_layer_token_embd.weight"
+                        && !f32_cache.contains_key(*name)
+                        && (all_stream || gpu_bufs.contains_key(*name))
+                })
+                .map(|(_, ti)| ti)
+                .collect();
+            gguf.release_cold_tensors(cold);
+            crate::os::trim_process_working_set();
+            if let Some(ref df) = dflash {
+                df.warm_cpu_tables();
             }
         }
 
@@ -3524,16 +3554,29 @@ impl Model {
             *M15.get_or_init(|| std::env::var("FERRUM_DFLASH_MAX15").ok().as_deref() == Some("1"))
         };
         let mut eff_max = eff_max_raw;
-        if eff_max > 7 && ((self.opts.spec_draft_p_min >= 0.40 && !allow_max15) || slot.mtp_accept_ema < 0.72) {
+        if self.cfg.n_experts > 0
+            && eff_max > 7
+            && ((self.opts.spec_draft_p_min >= 0.40 && !allow_max15) || slot.mtp_accept_ema < 0.72)
+        {
             eff_max = 7;
         }
-        if eff_max > 3 && slot.tokens.len() >= 16 && slot.mtp_accept_ema > 0.0 && slot.mtp_accept_ema < 0.25 {
+        if self.cfg.n_experts > 0
+            && eff_max > 3
+            && slot.tokens.len() >= 16
+            && slot.mtp_accept_ema > 0.0
+            && slot.mtp_accept_ema < 0.25
+        {
             eff_max = 3;
         }
         // Adaptive draft budget: shrink (or disable) speculation when the
         // per-depth conditional acceptance cannot pay for the extra
         // verify positions (mapped-MoE union reads). See spec_adapt.rs.
-        if crate::spec_adapt::spec_adapt_enabled() && eff_max > 0 {
+        // Dense (non-MoE) targets verify the whole DFlash2 block at ~constant cost (WMMA tiles /
+        // single weight pass), so the MoE mapped-read cost model would only throttle them; they
+        // keep the configured budget unless FERRUM_SPEC_ADAPT=1 forces adaptation.
+        let adapt_here = self.cfg.n_experts > 0
+            || std::env::var("FERRUM_SPEC_ADAPT").ok().as_deref() == Some("1");
+        if adapt_here && crate::spec_adapt::spec_adapt_enabled() && eff_max > 0 {
             eff_max = slot
                 .spec_adapt
                 .choose(eff_max, self.spec_cost_alpha());
@@ -3576,6 +3619,28 @@ impl Model {
             crate::gpu_stream::debug_sync_checkpoint(rocm, &format!("step_after_draft pos={} eff_max={} nodes={}", pos, eff_max, tree_nodes.len()));
         }
         let t_after_draft = t0.map(|_| std::time::Instant::now());
+
+        if !tree_nodes.is_empty()
+            && self.cfg.n_experts == 0
+            && params.temperature <= 1e-5
+            && std::env::var("FERRUM_DFLASH_NGRAM_GRAFT").ok().as_deref() != Some("0")
+        {
+            let tail_start = slot.tokens.len().saturating_sub(8191);
+            let mut lookup = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+            lookup.extend_from_slice(&slot.tokens[tail_start..]);
+            lookup.push(cur_tok);
+            if let Some((n_match, ng)) = self.propose_ngram_strong(&lookup, 5) {
+                let cap = eff_max.min(if eff_max <= 7 { 7 } else { 15 });
+                if n_match >= 4 {
+                    graft_ngram_into_tree(&mut tree_nodes, &ng, 3, cap);
+                } else {
+                    let free_slots = cap.saturating_sub(tree_nodes.len());
+                    if free_slots > 0 {
+                        graft_ngram_into_tree(&mut tree_nodes, &ng, free_slots.min(2), cap);
+                    }
+                }
+            }
+        }
 
         let mut used_ngram_fallback = false;
         if tree_nodes.is_empty() && self.opts.spec_ngram_fallback && eff_max > 0 {
@@ -3625,24 +3690,17 @@ impl Model {
         let (tree_depths_packed, tree_anc_packed) = if is_linear_tree {
             (0u64, 0u64)
         } else {
+            // 4-bit nibble packing supports up to 16 batch entries (`b = 0..15`, depth/parent in 0..15).
+            // Node 0 gets sentinel parent nibble 0xf so `tree_anc_packed != 0` always distinguishes tree mode.
             let mut depths_p = 0u64;
-            let mut anc_p = 1u64; // byte 0: anchor self bit
+            let mut anc_p = 0xfu64;
             for (i, nd) in tree_nodes.iter().enumerate() {
                 let b = i + 1;
-                if b >= 8 {
+                if b >= 16 {
                     break;
                 }
-                depths_p |= (nd.depth as u64 & 0xff) << (b * 8);
-                let mut mask = 0u64;
-                let mut cur = b;
-                loop {
-                    mask |= 1u64 << cur;
-                    if cur == 0 {
-                        break;
-                    }
-                    cur = tree_nodes[cur - 1].parent;
-                }
-                anc_p |= mask << (b * 8);
+                depths_p |= ((nd.depth as u64) & 0xf) << (b * 4);
+                anc_p |= ((nd.parent as u64) & 0xf) << (b * 4);
             }
             (depths_p, anc_p)
         };
@@ -4124,6 +4182,96 @@ impl Model {
         }
         Vec::new()
     }
+
+    pub fn propose_ngram_strong(&self, history: &[u32], max_draft: usize) -> Option<(usize, Vec<u32>)> {
+        if max_draft == 0 || history.len() < 5 {
+            return None;
+        }
+        let win_start = history.len().saturating_sub(8192);
+        let win = &history[win_start..];
+        for n in [6usize, 5, 4, 3] {
+            if win.len() < n + 2 {
+                continue;
+            }
+            let needle = &win[win.len() - n..];
+            let mut i = win.len() - n;
+            while i > 0 {
+                i -= 1;
+                if &win[i..i + n] == needle {
+                    let start = i + n;
+                    let end = (start + max_draft).min(win.len() - n);
+                    if end > start {
+                        return Some((n, win[start..end].to_vec()));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+pub fn graft_ngram_into_tree(
+    tree_nodes: &mut Vec<crate::gpu_stream::DraftTreeNode>,
+    ng: &[u32],
+    max_graft: usize,
+    cap: usize,
+) -> usize {
+    if ng.is_empty() || max_graft == 0 || cap == 0 {
+        return 0;
+    }
+    let mut cur_p = 0usize;
+    let mut k = 0usize;
+    while k < ng.len() {
+        if let Some((idx, _)) = tree_nodes
+            .iter()
+            .enumerate()
+            .find(|(_, nd)| nd.parent == cur_p && nd.tok == ng[k])
+        {
+            cur_p = idx + 1;
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    if k >= ng.len() || k >= 6 {
+        return 0;
+    }
+    let want = ng.len().saturating_sub(k).min(max_graft).min(15usize.saturating_sub(k));
+    if want == 0 {
+        return 0;
+    }
+    let mut protected = vec![false; tree_nodes.len() + 1];
+    let mut p = cur_p;
+    while p > 0 && p <= tree_nodes.len() {
+        protected[p] = true;
+        p = tree_nodes[p - 1].parent;
+    }
+    let to_free = (tree_nodes.len() + want).saturating_sub(cap);
+    let mut freed = 0usize;
+    while freed < to_free && !tree_nodes.is_empty() {
+        let last_idx = tree_nodes.len() - 1;
+        let last_id = last_idx + 1;
+        let has_child = tree_nodes.iter().any(|nd| nd.parent == last_id);
+        if !protected[last_id] && !tree_nodes[last_idx].is_primary_sample && !has_child {
+            tree_nodes.pop();
+            freed += 1;
+        } else {
+            break;
+        }
+    }
+    let mut grafted = 0usize;
+    while tree_nodes.len() < cap && grafted < want && (k + grafted + 1) <= 15 {
+        tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+            tok: ng[k + grafted],
+            parent: cur_p,
+            depth: k + grafted + 1,
+            is_primary_sample: false,
+            q_dist: Vec::new(),
+        });
+        cur_p = tree_nodes.len();
+        grafted += 1;
+    }
+    grafted
 }
 
 fn should_place_on_gpu(name: &str, ti: &TensorInfo, opts: &LoadOptions, has_gpu: bool) -> bool {
@@ -4642,5 +4790,38 @@ pub mod tests {
         assert!(pc.get_into(42, &mut out));
         assert_eq!(out, src);
         assert!(!pc.get_into(u32::MAX, &mut out));
+    }
+
+    #[test]
+    fn graft_ngram_into_tree_reuses_prefix_and_keeps_parents_valid() {
+        use crate::gpu_stream::DraftTreeNode;
+        let mk = |tok, parent, depth| DraftTreeNode {
+            tok,
+            parent,
+            depth,
+            is_primary_sample: false,
+            q_dist: Vec::new(),
+        };
+        let mut nodes = vec![
+            mk(10, 0, 1), // id 1
+            mk(20, 1, 2), // id 2
+            mk(30, 2, 3), // id 3
+            mk(91, 1, 2), // id 4 (leaf)
+            mk(92, 0, 1), // id 5 (leaf)
+            mk(93, 2, 3), // id 6 (leaf)
+            mk(94, 0, 1), // id 7 (leaf)
+        ];
+        // Shares prefix [10, 20] (ids 1, 2), grafts [40, 50] under id 2 at depths 3..4, pops tail leaves 7, 6.
+        let g = graft_ngram_into_tree(&mut nodes, &[10, 20, 40, 50], 3, 7);
+        assert_eq!(g, 2);
+        assert_eq!(nodes.len(), 7);
+        assert_eq!((nodes[5].tok, nodes[5].parent, nodes[5].depth), (40, 2, 3));
+        assert_eq!((nodes[6].tok, nodes[6].parent, nodes[6].depth), (50, 6, 4));
+        // Already fully present -> 0 grafts.
+        assert_eq!(graft_ngram_into_tree(&mut nodes, &[10, 20, 40, 50], 3, 7), 0);
+        // Never pops protected ancestor even if it's at the tail.
+        let mut tiny = vec![mk(10, 0, 1)];
+        assert_eq!(graft_ngram_into_tree(&mut tiny, &[10, 20, 30], 2, 1), 0);
+        assert_eq!(tiny.len(), 1);
     }
 }

@@ -235,6 +235,31 @@ impl MmapFile {
         }
     }
 
+    pub fn release_cold_ranges(&self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() || self.ptr.is_null() || self.len == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        unsafe {
+            let page = 4096usize;
+            for &(offset, len) in ranges {
+                if len == 0 || offset >= self.len {
+                    continue;
+                }
+                let start = (offset + page - 1) & !(page - 1);
+                let end = offset.saturating_add(len).min(self.len) & !(page - 1);
+                if end > start {
+                    // MADV_DONTNEED = 4 on Linux/BSD: drop clean read-once file pages immediately.
+                    let _ = madvise(self.ptr.add(start) as *mut core::ffi::c_void, end - start, 4);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ranges;
+        }
+    }
+
     #[cfg(windows)]
     fn open_win(path: &Path) -> Result<Self, String> {
         use std::os::windows::ffi::OsStrExt;
@@ -500,7 +525,46 @@ extern "system" {
     ) -> *mut core::ffi::c_void;
     fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
     fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    fn SetProcessWorkingSetSize(
+        h_process: *mut core::ffi::c_void,
+        dw_minimum_working_set_size: usize,
+        dw_maximum_working_set_size: usize,
+    ) -> i32;
+    fn VirtualLock(lp_address: *const core::ffi::c_void, dw_size: usize) -> i32;
     fn GetLastError() -> u32;
+}
+
+/// Ask Windows to immediately trim cold clean file-mapped pages (e.g., dead read-once
+/// GGUF mmap pages after uploading weights to GPU VRAM) from the process working set.
+pub fn trim_process_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Touch one byte per 4 KiB page and best-effort `VirtualLock` on Windows so small
+/// hot CPU lookup tables (e.g., DFlash2 selector embeddings) stay resident in RAM
+/// without triggering page-decompression stalls after working-set trimming.
+pub fn warm_and_try_lock_slice(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut acc = 0u8;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let v = unsafe { core::ptr::read_volatile(bytes.as_ptr().add(off)) };
+        acc = acc.wrapping_add(v);
+        off += 4096;
+    }
+    let last = unsafe { core::ptr::read_volatile(bytes.as_ptr().add(bytes.len() - 1)) };
+    std::hint::black_box(acc.wrapping_add(last));
+    #[cfg(windows)]
+    if bytes.len() <= 256 * 1024 * 1024 {
+        unsafe {
+            let _ = VirtualLock(bytes.as_ptr() as *const core::ffi::c_void, bytes.len());
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1959,5 +2023,19 @@ mod tests {
         mm.prefetch_range(4096, 4096);
         let _ = std::fs::remove_file(&tmp);
         let _ext = windows_external_gpu_dedicated_bytes();
+    }
+
+    #[test]
+    fn trim_working_set_and_cold_release_are_safe() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_mmap_rel_{}.bin", std::process::id()));
+        std::fs::write(&tmp, vec![3u8; 64 * 1024]).unwrap();
+        let mm = MmapFile::open(&tmp).unwrap();
+        mm.release_cold_ranges(&[(0, 16 * 1024), (1024, 12 * 1024), (999_999, 4096), (0, 0)]);
+        drop(mm);
+        let _ = std::fs::remove_file(&tmp);
+        let buf = vec![42u8; 16 * 1024];
+        trim_process_working_set();
+        warm_and_try_lock_slice(&buf);
+        warm_and_try_lock_slice(&[]);
     }
 }

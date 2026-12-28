@@ -161,9 +161,31 @@ fn wmma_opt_out() -> bool {
     *OFF.get_or_init(|| std::env::var("FERRUM_WMMA").ok().as_deref() == Some("0"))
 }
 
-/// Split-K partial buffer capacity in f32 elements (4 MiB), allocated
-/// once per plan on gfx120x. Layout `[split][b_cnt][rows]`.
-pub const WMMA_PART_ELEMS: usize = 1 << 20;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZmFfnB16Mode {
+    Soa,
+    Wmma,
+    Gu2,
+}
+
+fn zm_ffn_b16_mode() -> ZmFfnB16Mode {
+    static M: std::sync::OnceLock<ZmFfnB16Mode> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("FERRUM_ZM_FFN_B16").ok().as_deref() {
+        Some("soa") => ZmFfnB16Mode::Soa,
+        Some("wmma") => ZmFfnB16Mode::Wmma,
+        _ => ZmFfnB16Mode::Gu2,
+    })
+}
+
+fn zm_wmma_b8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_ZM_WMMA_B8").ok().as_deref() == Some("1"))
+}
+
+/// Split-K partial buffer capacity in f32 elements (8 MiB), allocated
+/// once per plan on gfx120x. Layout `[split][b_cnt][rows]`. Allows
+/// split_k=4 on 19968x16 (`1,277,952` elems).
+pub const WMMA_PART_ELEMS: usize = 1 << 21;
 
 /// WMMA dispatch decision for one dense GEMM: `Some(split_k)` to run
 /// the WMMA kernel, `None` to keep the dp4a tile.
@@ -177,17 +199,27 @@ pub const WMMA_PART_ELEMS: usize = 1 << 20;
 /// that still cannot reach ~64 CTAs, small batches, and small row
 /// counts stay on dp4a.
 pub fn wmma_split_k(rows: usize, cols: usize, b_cnt: usize, is_q4k: bool) -> Option<usize> {
+    if b_cnt < 32 {
+        return None;
+    }
+    wmma_split_generic(rows, cols, b_cnt, is_q4k, 32, 128)
+}
+
+/// Split-K / occupancy plan shared by the N32 (prefill) and N16 (DFlash2 verify/draft)
+/// WMMA tiles. `tile` is the token width of one CTA; `min_ctas` is the occupancy target
+/// before raising `split_k` (128 for N32 prefill, up to 1024 for N16 IQ3_S/Q3_K/IQ2_XXS).
+fn wmma_split_generic(rows: usize, cols: usize, b_cnt: usize, is_q4k: bool, tile: usize, min_ctas: usize) -> Option<usize> {
     // Q4_K's dp4a baseline is the coalesced b16 MMQ tile, which beats
     // WMMA below rows=8192 in PC measurements (0.49-0.94x); IQ4_XS's
     // baseline is the weaker b8 tile, which WMMA beats at every
     // measured shape >=1024 rows (1.04-3.10x).
     let min_rows = if is_q4k { 8192 } else { 1024 };
-    if b_cnt < 32 || rows < min_rows || cols < 512 || cols % 256 != 0 {
+    if rows < min_rows || cols < 512 || cols % 256 != 0 {
         return None;
     }
-    let base_ctas = ((rows + 63) / 64) * ((b_cnt + 31) / 32);
+    let base_ctas = ((rows + 63) / 64) * ((b_cnt + tile - 1) / tile);
     let mut split = 1usize;
-    while base_ctas * split < 128 && split < 4 {
+    while base_ctas * split < min_ctas && split < 4 {
         split *= 2;
     }
     // Each split needs enough K to amortize staging + reduce, and the
@@ -199,6 +231,79 @@ pub fn wmma_split_k(rows: usize, cols: usize, b_cnt: usize, is_q4k: bool) -> Opt
         return None;
     }
     Some(split)
+}
+
+/// `FERRUM_WMMA_N16_ALL=1` also routes IQ4_XS/Q4_K mid batches (2..=31 tokens) to WMMA
+/// (off by default: Qwen4 production keeps its measured dp4a tiles).
+fn wmma_n16_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_WMMA_N16_ALL").ok().as_deref() == Some("1"))
+}
+
+/// WMMA tile plan for one dense GEMM: `Some((tile_tokens, split_k))` where `tile_tokens` is 16
+/// (DFlash2 verify/draft batches 9..=16) or 32 (batches >= 17), or `None` to keep dp4a.
+/// Zero-min 3-bit/6-bit formats (IQ3_S, Q3_K, IQ2_XXS, Q6_K) route `b_cnt in 2..=8` to the
+/// conflict-free SoA RG=2 dp4a kernels (416 GB/s IQ3_S, 508 GB/s Q6_K on RX 9070 XT),
+/// `b_cnt in 9..=16` to full-superblock M32xN16 `wmma_m32_c8_4w` (sk=1 when cols>=16384 &&
+/// base_ctas>=192, else split-K up to 4 targeting 1024 CTAs; Q6_K rows>=32768 uses sk=1),
+/// and `b_cnt >= 17` to dp4a unless `FERRUM_WMMA_N16_ALL=1` opts in.
+/// IQ4_XS/Q4_K keep their previous `>= 32` gate unless `FERRUM_WMMA_N16_ALL=1` opts in.
+/// The dedicated Q6_K LM-head kernel shape (`rows >= 65536 && cols <= 2048`) is left to `lm_head_q6_k_lds`.
+pub fn wmma_plan(rows: usize, cols: usize, b_cnt: usize, qtype: GgmlType) -> Option<(usize, usize)> {
+    let is_q4k = qtype == GgmlType::Q4K;
+    let new_fmt = matches!(qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS | GgmlType::Q6K);
+    if !new_fmt && !matches!(qtype, GgmlType::IQ4XS | GgmlType::Q4K) {
+        return None;
+    }
+    if qtype == GgmlType::Q6K && rows >= 65536 && cols <= 2048 {
+        return None;
+    }
+    if b_cnt >= 32 && (!new_fmt || wmma_n16_all()) {
+        return wmma_split_k(rows, cols, b_cnt, is_q4k).map(|s| (32, s));
+    }
+    if !(new_fmt || wmma_n16_all()) {
+        return None;
+    }
+    if b_cnt >= 17 {
+        if !new_fmt || wmma_n16_all() {
+            return wmma_split_generic(rows, cols, b_cnt, is_q4k, 32, 128).map(|s| (32, s));
+        }
+        return None;
+    }
+    if new_fmt {
+        let min_b = if zm_wmma_b8() { 5 } else { 9 };
+        if b_cnt >= min_b {
+            if qtype == GgmlType::Q6K {
+                if rows >= 32768 && cols >= 512 && cols % 256 == 0 {
+                    return Some((16, 1));
+                }
+                return wmma_split_generic(rows, cols, b_cnt, false, 16, 512).map(|s| (16, s));
+            }
+            if rows < 1024 || cols < 512 || cols % 256 != 0 {
+                return None;
+            }
+            let base_ctas = (rows + 31) / 32;
+            if cols <= 4096 && base_ctas >= 192 {
+                return Some((16, 1));
+            }
+            let mut split = 1usize;
+            while base_ctas * split < 1024 && split < 4 {
+                split *= 2;
+            }
+            while split > 1 && (cols / split < 512 || split * b_cnt * rows > WMMA_PART_ELEMS) {
+                split /= 2;
+            }
+            if base_ctas * split < 64 {
+                return None;
+            }
+            return Some((16, split));
+        }
+        return None;
+    }
+    if b_cnt >= 2 {
+        return wmma_split_generic(rows, cols, b_cnt, is_q4k, 16, 128).map(|s| (16, s));
+    }
+    None
 }
 
 /// Contiguous `(ring_offset, run_len)` runs covering logical positions
@@ -455,6 +560,72 @@ __device__ __forceinline__ float kv_rot_sign(int i) {
     return (z & 1ULL) ? -1.0f : 1.0f;
 }
 
+__device__ __forceinline__ void kv_fwht_reg8(float r[8], int lane) {
+    #pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        bool hi = (lane & h) != 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float self = r[k];
+            float other = FERRUM_SHFL_XOR(self, h);
+            r[k] = hi ? (other - self) : (self + other);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; k += 2) {
+        float a = r[k], b = r[k + 1];
+        r[k] = a + b; r[k + 1] = a - b;
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; k += 4) {
+        float a0 = r[k], b0 = r[k + 2], a1 = r[k + 1], b1 = r[k + 3];
+        r[k] = a0 + b0; r[k + 2] = a0 - b0;
+        r[k + 1] = a1 + b1; r[k + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float a = r[k], b = r[k + 4];
+        r[k] = a + b; r[k + 4] = a - b;
+    }
+    const float s = rsqrtf(256.0f);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) r[k] *= s;
+}
+
+__device__ __forceinline__ void kv_fwht_reg4(float r[4], int lane) {
+    #pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        bool hi = (lane & h) != 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float self = r[k];
+            float other = FERRUM_SHFL_XOR(self, h);
+            r[k] = hi ? (other - self) : (self + other);
+        }
+    }
+    float a0 = r[0], b0 = r[1], a1 = r[2], b1 = r[3];
+    r[0] = a0 + b0; r[1] = a0 - b0;
+    r[2] = a1 + b1; r[3] = a1 - b1;
+    a0 = r[0]; b0 = r[2]; a1 = r[1]; b1 = r[3];
+    r[0] = a0 + b0; r[2] = a0 - b0;
+    r[1] = a1 + b1; r[3] = a1 - b1;
+    const float s = rsqrtf(128.0f);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) r[k] *= s;
+}
+
+__device__ __forceinline__ void kv_unrotate_reg8(float r[8], int lane) {
+    kv_fwht_reg8(r, lane);
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) r[k] *= kv_rot_sign((k << 5) | lane);
+}
+
+__device__ __forceinline__ void kv_unrotate_reg4(float r[4], int lane) {
+    kv_fwht_reg4(r, lane);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) r[k] *= kv_rot_sign((k << 5) | lane);
+}
+
 __device__ __forceinline__ void kv_fwht_buf(float* buf, int hd, int lane) {
     for (int h = 1; h < hd; h <<= 1) {
         for (int i = lane; i < hd; i += 32) {
@@ -473,12 +644,61 @@ __device__ __forceinline__ void kv_fwht_buf(float* buf, int hd, int lane) {
 }
 
 __device__ __forceinline__ void kv_rotate_buf(float* buf, int hd, int lane) {
+    if (hd == 256) {
+        float r[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            int i = (k << 5) | lane;
+            r[k] = buf[i] * kv_rot_sign(i);
+        }
+        kv_fwht_reg8(r, lane);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) buf[(k << 5) | lane] = r[k];
+        __syncwarp();
+        return;
+    }
+    if (hd == 128) {
+        float r[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int i = (k << 5) | lane;
+            r[k] = buf[i] * kv_rot_sign(i);
+        }
+        kv_fwht_reg4(r, lane);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) buf[(k << 5) | lane] = r[k];
+        __syncwarp();
+        return;
+    }
     for (int i = lane; i < hd; i += 32) buf[i] *= kv_rot_sign(i);
     __syncwarp();
     kv_fwht_buf(buf, hd, lane);
 }
 
 __device__ __forceinline__ void kv_unrotate_buf(float* buf, int hd, int lane) {
+    if (hd == 256) {
+        float r[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) r[k] = buf[(k << 5) | lane];
+        kv_unrotate_reg8(r, lane);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) buf[(k << 5) | lane] = r[k];
+        __syncwarp();
+        return;
+    }
+    if (hd == 128) {
+        float r[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) r[k] = buf[(k << 5) | lane];
+        kv_fwht_reg4(r, lane);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int i = (k << 5) | lane;
+            buf[i] = r[k] * kv_rot_sign(i);
+        }
+        __syncwarp();
+        return;
+    }
     kv_fwht_buf(buf, hd, lane);
     for (int i = lane; i < hd; i += 32) buf[i] *= kv_rot_sign(i);
     __syncwarp();
@@ -523,6 +743,12 @@ __device__ __forceinline__ void kv_write_rot_head(uint8_t* dst, const float* buf
 
 // Decode element `lane` of one rotated block.
 __device__ __forceinline__ float kv_read_rot_elem(const uint8_t* blk, int kv_mode, int lane) {
+    if (kv_mode == 3) {
+        float d = f16_to_f32(*(const uint16_t*)blk);
+        uint8_t b8 = blk[2 + (lane >> 1)];
+        int code = (lane & 1) ? (int)(b8 >> 4) : (int)(b8 & 0x0fu);
+        return d * (float)(code - 7);
+    }
     int bits = (kv_mode == 2) ? 5 : 4;
     int levels = (kv_mode == 2) ? 15 : 7;
     int bit = lane * bits;
@@ -745,25 +971,44 @@ __device__ __forceinline__ float dot_gen_u(const gen_u& u, const block_q8_1* xq_
                    + u.dl1 * (float)a1 + u.dm1 * (float)s1);
 }
 
+// Zero-min (dm == 0) formats skip the unused sum(qs) dp4a chains.
+__device__ __forceinline__ float dot_gen_zm(const gen_u& u, const block_q8_1* xq_sb) {
+    const block_q8_1* xqb = xq_sb + u.ib;
+    int a0 = dp4a_s8(u.p1, xqb->qs[u.q0 + 1], dp4a_s8(u.p0, xqb->qs[u.q0], 0));
+    int a1 = dp4a_s8(u.p3, xqb->qs[u.q0 + 3], dp4a_s8(u.p2, xqb->qs[u.q0 + 2], 0));
+    return xqb->d * (u.dl0 * (float)a0 + u.dl1 * (float)a1);
+}
+
 #define DEFINE_DOT_GEN(NAME, UNPACK_FN) \
 __device__ __forceinline__ float NAME(const uint8_t* blk, int sub, const block_q8_1* xq_sb) { \
     return dot_gen_u(UNPACK_FN(blk, sub), xq_sb); \
 }
-DEFINE_DOT_GEN(dot_gen_q4_0_one, unpack_gen_q4_0)
+#define DEFINE_DOT_GEN_ZM(NAME, UNPACK_FN) \
+__device__ __forceinline__ float NAME(const uint8_t* blk, int sub, const block_q8_1* xq_sb) { \
+    return dot_gen_zm(UNPACK_FN(blk, sub), xq_sb); \
+}
+DEFINE_DOT_GEN_ZM(dot_gen_q4_0_one, unpack_gen_q4_0)
 DEFINE_DOT_GEN(dot_gen_q4_1_one, unpack_gen_q4_1)
 DEFINE_DOT_GEN(dot_gen_q5_0_one, unpack_gen_q5_0)
 DEFINE_DOT_GEN(dot_gen_q5_1_one, unpack_gen_q5_1)
-DEFINE_DOT_GEN(dot_gen_iq4_nl_one, unpack_gen_iq4_nl)
+DEFINE_DOT_GEN_ZM(dot_gen_iq4_nl_one, unpack_gen_iq4_nl)
 DEFINE_DOT_GEN(dot_gen_q2_k_one, unpack_gen_q2_k)
-DEFINE_DOT_GEN(dot_gen_q3_k_one, unpack_gen_q3_k)
-DEFINE_DOT_GEN(dot_gen_q8_k_one, unpack_gen_q8_k)
+DEFINE_DOT_GEN_ZM(dot_gen_q3_k_one, unpack_gen_q3_k)
+DEFINE_DOT_GEN_ZM(dot_gen_q8_k_one, unpack_gen_q8_k)
 DEFINE_DOT_GEN(dot_gen_iq1_s_one, unpack_gen_iq1_s)
 DEFINE_DOT_GEN(dot_gen_iq1_m_one, unpack_gen_iq1_m)
-DEFINE_DOT_GEN(dot_gen_iq2_xxs_one, unpack_gen_iq2_xxs)
-DEFINE_DOT_GEN(dot_gen_iq2_xs_one, unpack_gen_iq2_xs)
-DEFINE_DOT_GEN(dot_gen_iq2_s_one, unpack_gen_iq2_s)
-DEFINE_DOT_GEN(dot_gen_iq3_xxs_one, unpack_gen_iq3_xxs)
-DEFINE_DOT_GEN(dot_gen_iq3_s_one, unpack_gen_iq3_s)
+DEFINE_DOT_GEN_ZM(dot_gen_iq2_xxs_one, unpack_gen_iq2_xxs)
+DEFINE_DOT_GEN_ZM(dot_gen_iq2_xs_one, unpack_gen_iq2_xs)
+DEFINE_DOT_GEN_ZM(dot_gen_iq2_s_one, unpack_gen_iq2_s)
+DEFINE_DOT_GEN_ZM(dot_gen_iq3_xxs_one, unpack_gen_iq3_xxs)
+DEFINE_DOT_GEN_ZM(dot_gen_iq3_s_one, unpack_gen_iq3_s)
+
+__device__ __forceinline__ float dot_gen_iq3_s_lds(const uint8_t* blk, int sub, const block_q8_1* xq_sb, const uint32_t* s_iq3s) {
+    return dot_gen_zm(unpack_gen_iq3_s_lds(blk, sub, s_iq3s), xq_sb);
+}
+__device__ __forceinline__ float dot_gen_iq2_xxs_lds(const uint8_t* blk, int sub, const block_q8_1* xq_sb, const uint64_t* s_iq2, const uint8_t* s_ks) {
+    return dot_gen_zm(unpack_gen_iq2_xxs_lds(blk, sub, s_iq2, s_ks), xq_sb);
+}
 
 struct sb256_q45_k_u {
     float ds0, dm0, ds1, dm1;
@@ -1015,9 +1260,9 @@ extern "C" __global__ void NAME( \
     } \
 }
 
-DEFINE_GEMM_SB256(q4_gemm_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_q4_0_b8, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_q4_0_b16, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q4_0_b8, 144, gen_u, unpack_gen_q4_0, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q4_0_b16, 144, gen_u, unpack_gen_q4_0, dot_gen_zm)
 DEFINE_GEMM_SB256(q4_gemm_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_gen_q4_1_b8, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
 DEFINE_GEMM_SB256_B16(q4_gemm_gen_q4_1_b16, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
@@ -1027,39 +1272,39 @@ DEFINE_GEMM_SB256_B16(q4_gemm_gen_q5_0_b16, 176, gen_u, unpack_gen_q5_0, dot_gen
 DEFINE_GEMM_SB256(q4_gemm_gen_q5_1, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_gen_q5_1_b8, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
 DEFINE_GEMM_SB256_B16(q4_gemm_gen_q5_1_b16, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq4_nl_b8, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq4_nl_b16, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq4_nl_b8, 144, gen_u, unpack_gen_iq4_nl, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq4_nl_b16, 144, gen_u, unpack_gen_iq4_nl, dot_gen_zm)
 DEFINE_GEMM_SB256(q4_gemm_gen_q2_k, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_gen_q2_k_b8, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
 DEFINE_GEMM_SB256_B16(q4_gemm_gen_q2_k_b16, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_q3_k_b8, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_q3_k_b16, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_q8_k_b8, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_q8_k_b16, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q3_k_b8, 110, gen_u, unpack_gen_q3_k, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q3_k_b16, 110, gen_u, unpack_gen_q3_k, dot_gen_zm)
+DEFINE_GEMM_SB256(q4_gemm_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_q8_k_b8, 292, gen_u, unpack_gen_q8_k, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_q8_k_b16, 292, gen_u, unpack_gen_q8_k, dot_gen_zm)
 DEFINE_GEMM_SB256(q4_gemm_gen_iq1_s, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq1_s_b8, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
 DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq1_s_b16, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
 DEFINE_GEMM_SB256(q4_gemm_gen_iq1_m, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
 DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq1_m_b8, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
 DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq1_m_b16, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_xxs_b8, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_xxs_b16, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_xs_b8, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_xs_b16, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_s_b8, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_s_b16, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_xxs_b8, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_xxs_b16, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
-DEFINE_GEMM_SB256(q4_gemm_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
-DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_s_b8, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
-DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_s_b16, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_xxs_b8, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_xxs_b16, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_zm)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_xs_b8, 74, gen_u, unpack_gen_iq2_xs, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_xs_b16, 74, gen_u, unpack_gen_iq2_xs, dot_gen_zm)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq2_s_b8, 82, gen_u, unpack_gen_iq2_s, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq2_s_b16, 82, gen_u, unpack_gen_iq2_s, dot_gen_zm)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_xxs_b8, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_xxs_b16, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_zm)
+DEFINE_GEMM_SB256(q4_gemm_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_zm)
+DEFINE_GEMM_SB256_B8(q4_gemm_gen_iq3_s_b8, 110, gen_u, unpack_gen_iq3_s, dot_gen_zm)
+DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_s_b16, 110, gen_u, unpack_gen_iq3_s, dot_gen_zm)
 
 // ---- gfx120x (RDNA4) WMMA prefill GEMM: iu8 exact + FP8 variant ----
 // CTA 128 threads (4 wave32), tile M=64 rows x N=32 tokens, K-step 32
@@ -1082,6 +1327,56 @@ DEFINE_GEMM_SB256_B16(q4_gemm_gen_iq3_s_b16, 110, gen_u, unpack_gen_iq3_s, dot_g
 // writes y directly. Non-gfx120x builds get same-name stubs so
 // module_get_fn never breaks on CUDA/gfx11; dispatch never selects
 // them there (arch-gated host side).
+// FMT: 0 = IQ4_XS (136 B/superblock, signed q), 1 = Q4_K (144 B, unsigned q + dm),
+//      2 = IQ3_S (110 B), 3 = Q3_K (110 B, 2 scales per 32), 4 = IQ2_XXS (66 B),
+//      5 = Q6_K (210 B, 2 scales per 32). FMT >= 2 are signed, dm == 0, iu8-only.
+// FP8: 0 = iu8, 1 = fp8 e4m3 (FMT 0/1 only).
+// NT: 16-token N tiles per CTA (2 = N32 prefill tile, 1 = N16 DFlash2 verify/draft tile).
+//
+// Per 32-block (K32) element order is contiguous; `pack` (0..7) covers elements pack*4..pack*4+3.
+// The first K16 half (bytes 0..15) uses scale dl0, the second half (16..31) dl1 (equal except
+// Q3_K / Q6_K, which carry one scale per 16 elements).
+// NOTE: the 66/110/210-byte superblocks are only 2-byte aligned: never dereference u32 pointers
+// into them, use fq_rd_u32_a2 / rd_u16.
+__device__ __forceinline__ int wq_iq3_s_pack4_lds(const uint8_t* blk, int ib, int pack, const uint32_t* s_iq3s) {
+    int idx = (int)blk[2 + ib * 8 + pack] | ((((int)blk[66 + ib] >> pack) & 1) << 8);
+    uint32_t s4 = ((uint32_t)blk[74 + ib * 4 + (pack >> 1)] >> ((pack & 1) * 4)) & 0xfu;
+    return fq_sign4(s_iq3s[idx], s4);
+}
+
+__device__ __forceinline__ int wq_iq2_xxs_pack4_lds(const uint8_t* blk, int ib, int pack, const uint64_t* s_iq2, const uint8_t* s_ks) {
+    int l = pack >> 1;
+    int hi = pack & 1;
+    const uint8_t* qs = blk + 2 + ib * 8;
+    uint32_t aux0 = fq_rd_u32_a2(qs);
+    uint32_t aux1 = fq_rd_u32_a2(qs + 4);
+    uint64_t g = s_iq2[(aux0 >> (8 * l)) & 0xffu];
+    uint32_t g32 = hi ? (uint32_t)(g >> 32) : (uint32_t)g;
+    uint32_t sg = (uint32_t)s_ks[(aux1 >> (7 * l)) & 127u];
+    return fq_sign4(g32, sg >> (hi * 4));
+}
+
+__device__ __forceinline__ int wq_q3_k_pack4(const uint8_t* blk, int ib, int pack) {
+    int sub = ib * 2 + (pack >> 2);
+    int w = pack & 3;
+    int shift = ((sub & 7) >> 1) * 2;
+    int hbit = sub >> 1;
+    const uint8_t* qp = blk + 32 + (sub >> 3) * 32 + (sub & 1) * 16 + w * 4;
+    const uint8_t* hp = blk + (sub & 1) * 16 + w * 4;
+    uint32_t qw = (fq_rd_u32_a2(qp) >> shift) & 0x03030303u;
+    uint32_t hw = ((fq_rd_u32_a2(hp) >> hbit) & 0x01010101u) << 2;
+    return (int)(((qw | hw) + 0x7c7c7c7cu) ^ 0x80808080u);
+}
+
+__device__ __forceinline__ int wq_q6_k_pack4(const uint8_t* blk, int ib, int pack) {
+    int half = ib >> 2;
+    int qi = ib & 3;
+    int l0 = pack * 4;
+    uint32_t ql = fq_rd_u32_a2(blk + half * 64 + (qi & 1) * 32 + l0) >> ((qi >> 1) * 4);
+    uint32_t qh = fq_rd_u32_a2(blk + 128 + half * 32 + l0) >> (qi * 2);
+    return pack_q6_sub4(ql, qh);
+}
+
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #define FERRUM_HAS_WMMA_GFX12 1
 typedef int ferrum_i2v __attribute__((ext_vector_type(2)));
@@ -1099,9 +1394,214 @@ __device__ __forceinline__ int wmma_cvt_fp8_pack4(int p, bool sgn) {
     return (int)((lo & 0xffffu) | (hi << 16));
 }
 
-// FMT: 0 = IQ4_XS (136 B/superblock, signed q), 1 = Q4_K (144 B,
-// unsigned q + dm). FP8: 0 = iu8, 1 = fp8 e4m3.
-template<int FMT, int FP8>
+template<int FMT>
+__device__ __forceinline__ int wmma_stage_w(
+    const uint8_t* blk, int ib, int pack,
+    const uint32_t* s_iq3s, const uint64_t* s_iq2, const uint8_t* s_ks
+) {
+    if (FMT == 0) {
+        uint32_t v = *(const uint32_t*)(blk + 8 + ib * 16 + (pack & 3) * 4);
+        return (pack < 4) ? iq4_pack4_lo(v) : iq4_pack4_hi(v);
+    } else if (FMT == 1) {
+        uint32_t v = *(const uint32_t*)(blk + 16 + (ib >> 1) * 32 + pack * 4);
+        return (int)(((ib & 1) ? (v >> 4) : v) & 0x0f0f0f0fu);
+    } else if (FMT == 2) {
+        return wq_iq3_s_pack4_lds(blk, ib, pack, s_iq3s);
+    } else if (FMT == 3) {
+        return wq_q3_k_pack4(blk, ib, pack);
+    } else if (FMT == 4) {
+        return wq_iq2_xxs_pack4_lds(blk, ib, pack, s_iq2, s_ks);
+    } else {
+        return wq_q6_k_pack4(blk, ib, pack);
+    }
+}
+
+template<int FMT>
+__device__ __forceinline__ void wmma_stage_scales(const uint8_t* blk, int ib, float& dl0, float& dl1, float& dm) {
+    dm = 0.0f;
+    if (FMT == 0) {
+        float d = f16_to_f32(rd_u16(blk));
+        uint16_t sh = rd_u16(blk + 2);
+        const uint8_t* sl = blk + 4;
+        int ls = (int)((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f) | (int)(((sh >> (2 * ib)) & 3) << 4);
+        dl0 = d * (float)(ls - 32);
+        dl1 = dl0;
+    } else if (FMT == 1) {
+        float d = f16_to_f32(rd_u16(blk));
+        float dmin = f16_to_f32(rd_u16(blk + 2));
+        uint8_t sc, mn;
+        get_scale_min_k4(ib, blk + 4, &sc, &mn);
+        dl0 = d * (float)sc;
+        dl1 = dl0;
+        dm = -dmin * (float)mn;
+    } else if (FMT == 2) {
+        float d = f16_to_f32(rd_u16(blk));
+        uint8_t sc = blk[106 + (ib >> 1)];
+        int nib = (ib & 1) ? (sc >> 4) : (sc & 0x0f);
+        dl0 = d * (float)(1 + 2 * nib);
+        dl1 = dl0;
+    } else if (FMT == 3) {
+        float d = f16_to_f32(rd_u16(blk + 108));
+        dl0 = d * (float)fq_q3_k_scale(blk, ib * 2);
+        dl1 = d * (float)fq_q3_k_scale(blk, ib * 2 + 1);
+    } else if (FMT == 4) {
+        float d = f16_to_f32(rd_u16(blk));
+        uint32_t aux1 = fq_rd_u32_a2(blk + 6 + ib * 8);
+        dl0 = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        dl1 = dl0;
+    } else {
+        float d = f16_to_f32(rd_u16(blk + 208));
+        const int8_t* sc = (const int8_t*)(blk + 192) + (ib >> 2) * 8 + (ib & 3) * 2;
+        dl0 = d * (float)sc[0];
+        dl1 = d * (float)sc[1];
+    }
+}
+
+template<int FMT, int FP8, int NT>
+__device__ __forceinline__ void wmma_stage_sb_x(
+    const block_q8_1* __restrict__ xq,
+    int n0, int b_cnt, int nb32, int bi, int tid,
+    int sX_qs[8][16 * NT][9],
+    float sX_d[8][16 * NT],
+    float sX_s[FMT == 1 ? 8 : 1][FMT == 1 ? 16 * NT : 1]
+) {
+    constexpr int T = 16 * NT;
+    constexpr int T_SHIFT = (NT == 2) ? 5 : 4;
+    #pragma unroll
+    for (int i = 0; i < 8 * NT; ++i) {
+        const int idx = tid + i * 128;
+        const int pack = idx & 7;
+        const int tok = (idx >> 3) & (T - 1);
+        const int ib_x = idx >> (3 + T_SHIFT);
+        const int t = n0 + tok;
+        int xp = 0;
+        if (t < b_cnt) xp = xq[(size_t)t * nb32 + bi * 8 + ib_x].qs[pack];
+        if (FP8) xp = wmma_cvt_fp8_pack4(xp, true);
+        sX_qs[ib_x][tok][pack] = xp;
+    }
+    #pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        const int idx = tid + i * 128;
+        const int tok = idx & (T - 1);
+        const int ib_x = idx >> T_SHIFT;
+        const int t = n0 + tok;
+        float d = 0.0f, s = 0.0f;
+        if (t < b_cnt) {
+            const block_q8_1* xb = xq + (size_t)t * nb32 + bi * 8 + ib_x;
+            d = xb->d;
+            s = xb->s;
+        }
+        if (FP8) d *= (127.0f / 448.0f);
+        sX_d[ib_x][tok] = d;
+        if (FMT == 1) sX_s[ib_x][tok] = s;
+    }
+}
+
+template<int FMT, int RAW_STRIDE>
+__device__ __forceinline__ void wmma_stage_sb_w(
+    const uint8_t* __restrict__ w,
+    int m0, int rows, int nb256, int bi, int tid,
+    uint32_t s_raw[64][RAW_STRIDE]
+) {
+    constexpr int BYTES = (FMT == 0) ? 136 : (FMT == 1) ? 144 : (FMT == 2 || FMT == 3) ? 110 : (FMT == 4) ? 66 : 210;
+    constexpr int FULL_U32 = BYTES >> 2;
+    constexpr bool TAIL_U16 = (BYTES & 2) != 0;
+    const int grp = tid >> 3;
+    const int lt = tid & 7;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int row = p * 16 + grp;
+        const int r = m0 + row;
+        if (r < rows) {
+            const uint8_t* src = w + ((size_t)r * nb256 + bi) * BYTES;
+            for (int u = lt; u < FULL_U32; u += 8) {
+                s_raw[row][u] = TAIL_U16 ? fq_rd_u32_a2(src + u * 4) : *(const uint32_t*)(src + u * 4);
+            }
+            if (TAIL_U16 && lt == 0) {
+                *(uint16_t*)(&s_raw[row][FULL_U32]) = rd_u16(src + FULL_U32 * 4);
+            }
+        } else {
+            for (int u = lt; u < FULL_U32; u += 8) s_raw[row][u] = 0u;
+            if (TAIL_U16 && lt == 0) s_raw[row][FULL_U32] = 0u;
+        }
+    }
+}
+
+template<int FMT, int FP8, int NT, int RAW_STRIDE>
+__device__ __forceinline__ void wmma_compute_sb(
+    const uint32_t s_raw[64][RAW_STRIDE],
+    const int sX_qs[8][16 * NT][9],
+    const float sX_d[8][16 * NT],
+    const float sX_s[FMT == 1 ? 8 : 1][FMT == 1 ? 16 * NT : 1],
+    const uint32_t* s_iq3s, const uint64_t* s_iq2, const uint8_t* s_ks,
+    int m0, int rows, int warp, int g, int c,
+    float tot[NT][8]
+) {
+    constexpr bool TWO = (FMT == 3 || FMT == 5);
+    const uint8_t* my_blk = (const uint8_t*)s_raw[warp * 16 + c];
+    const bool valid_r = (m0 + warp * 16 + c) < rows;
+    #pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        ferrum_i2v a[2];
+        a[0][0] = wmma_stage_w<FMT>(my_blk, ib, 0 + g, s_iq3s, s_iq2, s_ks);
+        a[0][1] = wmma_stage_w<FMT>(my_blk, ib, 2 + g, s_iq3s, s_iq2, s_ks);
+        a[1][0] = wmma_stage_w<FMT>(my_blk, ib, 4 + g, s_iq3s, s_iq2, s_ks);
+        a[1][1] = wmma_stage_w<FMT>(my_blk, ib, 6 + g, s_iq3s, s_iq2, s_ks);
+        if (FP8) {
+            a[0][0] = wmma_cvt_fp8_pack4(a[0][0], FMT == 0);
+            a[0][1] = wmma_cvt_fp8_pack4(a[0][1], FMT == 0);
+            a[1][0] = wmma_cvt_fp8_pack4(a[1][0], FMT == 0);
+            a[1][1] = wmma_cvt_fp8_pack4(a[1][1], FMT == 0);
+        }
+        float r_dl0 = 0.0f, r_dl1 = 0.0f, r_dm = 0.0f;
+        if (valid_r) {
+            wmma_stage_scales<FMT>(my_blk, ib, r_dl0, r_dl1, r_dm);
+            if (FP8) { r_dl0 *= (127.0f / 448.0f); r_dl1 *= (127.0f / 448.0f); }
+        }
+        float mywl0[8], mywl1[8], mywm[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int src_lane = g * 8 + j;
+            mywl0[j] = FERRUM_SHFL(r_dl0, src_lane);
+            if (TWO) mywl1[j] = FERRUM_SHFL(r_dl1, src_lane);
+            if (FMT == 1) mywm[j] = FERRUM_SHFL(r_dm, src_lane);
+        }
+        #pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            ferrum_f8v fpart;
+            ferrum_i8v ipart;
+            ferrum_i8v ipart1;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { fpart[j] = 0.0f; ipart[j] = 0; ipart1[j] = 0; }
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                ferrum_i2v b;
+                b[0] = sX_qs[ib][nt * 16 + c][h * 4 + g];
+                b[1] = sX_qs[ib][nt * 16 + c][h * 4 + g + 2];
+                if (FP8) {
+                    fpart = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[h], b, fpart);
+                } else if (TWO && h == 1) {
+                    ipart1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        FMT != 1, a[h], true, b, ipart1, false);
+                } else {
+                    ipart = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        FMT != 1, a[h], true, b, ipart, false);
+                }
+            }
+            const float xd = sX_d[ib][nt * 16 + c];
+            const float xs = (FMT == 1) ? sX_s[ib][nt * 16 + c] : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float pv = FP8 ? fpart[j] * mywl0[j] : (float)ipart[j] * mywl0[j];
+                if (TWO) pv += (float)ipart1[j] * mywl1[j];
+                tot[nt][j] += pv * xd;
+                if (FMT == 1) tot[nt][j] += mywm[j] * xs;
+            }
+        }
+    }
+}
+
+template<int FMT, int FP8, int NT>
 __device__ void wmma_gemm_impl(
     const uint8_t* __restrict__ w,
     const block_q8_1* __restrict__ xq,
@@ -1109,153 +1609,55 @@ __device__ void wmma_gemm_impl(
     float* __restrict__ part,
     int cols, int rows, int b_cnt, int out_stride, int split_k
 ) {
-    __shared__ uint8_t sW[64][36];
-    __shared__ uint8_t sX[32][36];
-    __shared__ float swl[64];
-    __shared__ float swm[64];
-    __shared__ float sxd[32];
-    __shared__ float sxs[32];
+    constexpr int BYTES = (FMT == 0) ? 136 : (FMT == 1) ? 144 : (FMT == 2 || FMT == 3) ? 110 : (FMT == 4) ? 66 : 210;
+    constexpr int FULL_U32 = BYTES >> 2;
+    constexpr int RAW_STRIDE = (FULL_U32 + 1) | 1;
+    constexpr int T = 16 * NT;
+    __shared__ uint32_t s_raw[64][RAW_STRIDE];
+    __shared__ int sX_qs[8][T][9];
+    __shared__ float sX_d[8][T];
+    __shared__ float sX_s[FMT == 1 ? 8 : 1][FMT == 1 ? T : 1];
+    __shared__ uint32_t s_iq3s[FMT == 2 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 4 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 4 ? 128 : 1];
     const int tid = (int)threadIdx.x;
+    if (FMT == 2) {
+        for (int i = tid; i < 512; i += 128) s_iq3s[i] = IQ3S_GRID[i];
+        __syncthreads();
+    } else if (FMT == 4) {
+        for (int i = tid; i < 256; i += 128) s_iq2[i] = IQ2XXS_GRID[i];
+        s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int m0 = (int)blockIdx.x * 64;
-    const int n0 = (int)blockIdx.y * 32;
+    const int n0 = (int)blockIdx.y * T;
     const int nb32 = cols >> 5;
     const int nb256 = cols >> 8;
-    const int per = (nb32 + split_k - 1) / split_k;
-    const int k_begin = (int)blockIdx.z * per;
-    int k_end = k_begin + per;
-    if (k_end > nb32) k_end = nb32;
+    const int per_sb = (nb256 + split_k - 1) / split_k;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
     const int g = lane >> 4;
     const int c = lane & 15;
-    const int kbase = g * 4;
-    float tot[2][8];
+    float tot[NT][8];
     #pragma unroll
-    for (int nt = 0; nt < 2; ++nt)
+    for (int nt = 0; nt < NT; ++nt)
         #pragma unroll
         for (int j = 0; j < 8; ++j) tot[nt][j] = 0.0f;
 
-    for (int k32 = k_begin; k32 < k_end; ++k32) {
-        const int bi = k32 >> 3;        // 256-superblock
-        const int ib = k32 & 7;         // 32-block inside it
-        // Stage weights: 64 rows x 8 packs of 4 q bytes.
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int idx = tid + i * 128;
-            const int row = idx >> 3;
-            const int pack = idx & 7;
-            const int r = m0 + row;
-            int qp = 0;
-            if (r < rows) {
-                if (FMT == 0) {
-                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 136;
-                    uint32_t v = *(const uint32_t*)(blk + 8 + ib * 16 + (pack & 3) * 4);
-                    qp = (pack < 4) ? iq4_pack4_lo(v) : iq4_pack4_hi(v);
-                } else {
-                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 144;
-                    uint32_t v = *(const uint32_t*)(blk + 16 + (ib >> 1) * 32 + pack * 4);
-                    qp = (int)(((ib & 1) ? (v >> 4) : v) & 0x0f0f0f0fu);
-                }
-            }
-            if (FP8) qp = wmma_cvt_fp8_pack4(qp, FMT == 0);
-            *(int*)&sW[row][pack * 4] = qp;
-        }
-        // Stage activations: 32 tokens x 8 packs (Q8_1 qs verbatim).
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int idx = tid + i * 128;
-            const int tok = idx >> 3;
-            const int pack = idx & 7;
-            const int t = n0 + tok;
-            int xp = 0;
-            if (t < b_cnt) xp = xq[(size_t)t * nb32 + k32].qs[pack];
-            if (FP8) xp = wmma_cvt_fp8_pack4(xp, true);
-            *(int*)&sX[tok][pack * 4] = xp;
-        }
-        if (tid < 64) {
-            const int r = m0 + tid;
-            float dl = 0.0f, dm = 0.0f;
-            if (r < rows) {
-                if (FMT == 0) {
-                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 136;
-                    float d = f16_to_f32(rd_u16(blk));
-                    uint16_t sh = rd_u16(blk + 2);
-                    const uint8_t* sl = blk + 4;
-                    int ls = (int)((sl[ib >> 1] >> (4 * (ib & 1))) & 0x0f)
-                           | (int)(((sh >> (2 * ib)) & 3) << 4);
-                    dl = d * (float)(ls - 32);
-                } else {
-                    const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 144;
-                    float d = f16_to_f32(rd_u16(blk));
-                    float dmin = f16_to_f32(rd_u16(blk + 2));
-                    uint8_t sc, mn;
-                    get_scale_min_k4(ib, blk + 4, &sc, &mn);
-                    dl = d * (float)sc;
-                    dm = -dmin * (float)mn;
-                }
-            }
-            if (FP8) dl *= (127.0f / 448.0f);
-            swl[tid] = dl;
-            swm[tid] = dm;
-        }
-        if (tid < 32) {
-            const int t = n0 + tid;
-            float d = 0.0f, s = 0.0f;
-            if (t < b_cnt) {
-                const block_q8_1* xb = xq + (size_t)t * nb32 + k32;
-                d = xb->d;
-                s = xb->s;
-            }
-            if (FP8) d *= (127.0f / 448.0f);
-            sxd[tid] = d;
-            sxs[tid] = s;
-        }
+    for (int bi = sb_begin; bi < sb_end; ++bi) {
+        wmma_stage_sb_w<FMT, RAW_STRIDE>(w, m0, rows, nb256, bi, tid, s_raw);
+        wmma_stage_sb_x<FMT, FP8, NT>(xq, n0, b_cnt, nb32, bi, tid, sX_qs, sX_d, sX_s);
         __syncthreads();
-
-        ferrum_i2v a[2];
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            a[h][0] = *(const int*)&sW[warp * 16 + c][h * 16 + kbase];
-            a[h][1] = *(const int*)&sW[warp * 16 + c][h * 16 + kbase + 8];
-        }
-        float mywl[8], mywm[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            mywl[j] = swl[warp * 16 + g * 8 + j];
-            mywm[j] = swm[warp * 16 + g * 8 + j];
-        }
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            ferrum_f8v fpart;
-            ferrum_i8v ipart;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) { fpart[j] = 0.0f; ipart[j] = 0; }
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                ferrum_i2v b;
-                b[0] = *(const int*)&sX[nt * 16 + c][h * 16 + kbase];
-                b[1] = *(const int*)&sX[nt * 16 + c][h * 16 + kbase + 8];
-                if (FP8) {
-                    fpart = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a[h], b, fpart);
-                } else {
-                    ipart = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-                        FMT == 0, a[h], true, b, ipart, false);
-                }
-            }
-            const float xd = sxd[nt * 16 + c];
-            const float xs = sxs[nt * 16 + c];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float pv = FP8 ? fpart[j] : (float)ipart[j];
-                tot[nt][j] += pv * mywl[j] * xd;
-                if (FMT == 1) tot[nt][j] += mywm[j] * xs;
-            }
-        }
+        wmma_compute_sb<FMT, FP8, NT, RAW_STRIDE>(
+            s_raw, sX_qs, sX_d, sX_s, s_iq3s, s_iq2, s_ks, m0, rows, warp, g, c, tot);
         __syncthreads();
     }
 
     #pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
+    for (int nt = 0; nt < NT; ++nt) {
         const int tok = n0 + nt * 16 + c;
         if (tok >= b_cnt) continue;
         #pragma unroll
@@ -1270,12 +1672,754 @@ __device__ void wmma_gemm_impl(
         }
     }
 }
+
+// Coalesced direct-unpack helper for IB_CHUNK=4 N16 WMMA (FMT in {2=IQ3_S, 3=Q3_K, 4=IQ2_XXS}).
+// Unpacks 16 rows x 4 Q8_1 blocks (half a superblock) straight into bank-padded `sW`,
+// skipping `s_raw` byte reads and LDS `s_iq3s` contention (global IQ3S_GRID + hardware fq_f16).
+template<int FMT>
+__device__ __forceinline__ void wmma_c4_stage_w(
+    const uint8_t* __restrict__ w,
+    int m0, int rows, int nb256, int bi, int ib0, int tid,
+    const uint64_t* s_iq2, const uint8_t* s_ks,
+    int sW[4][64][9], float sWl0[4][64],
+    float sWl1[FMT == 3 ? 4 : 1][FMT == 3 ? 64 : 1]
+) {
+    constexpr int BYTES = (FMT == 4) ? 66 : 110;
+    const int row_p = tid >> 3;
+    const int s8 = tid & 7;
+    const int ib_l = s8 >> 1;
+    const int half = s8 & 1;
+    const int sub = (ib0 + ib_l) * 2 + half;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int row = p * 16 + row_p;
+        const int r = m0 + row;
+        if (r < rows) {
+            const uint8_t* blk = w + ((size_t)r * nb256 + bi) * BYTES;
+            gen_u u = (FMT == 2)
+                ? unpack_gen_iq3_s(blk, sub)
+                : (FMT == 4)
+                    ? unpack_gen_iq2_xxs_lds(blk, sub, s_iq2, s_ks)
+                    : unpack_gen_q3_k(blk, sub);
+            sW[ib_l][row][half * 4 + 0] = u.p0;
+            sW[ib_l][row][half * 4 + 1] = u.p1;
+            sW[ib_l][row][half * 4 + 2] = u.p2;
+            sW[ib_l][row][half * 4 + 3] = u.p3;
+            if (half == 0) sWl0[ib_l][row] = u.dl0;
+            else if (FMT == 3) sWl1[ib_l][row] = u.dl0;
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) sW[ib_l][row][half * 4 + k] = 0;
+            if (half == 0) sWl0[ib_l][row] = 0.0f;
+            else if (FMT == 3) sWl1[ib_l][row] = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ void wmma_c4_stage_x(
+    const block_q8_1* __restrict__ xq,
+    int n0, int b_cnt, int nb32, int bi, int ib0, int tid,
+    int sX_qs[4][16][9], float sX_d[4][16]
+) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 128;
+        const int pack = idx & 7;
+        const int tok = (idx >> 3) & 15;
+        const int ib_l = idx >> 7;
+        const int t = n0 + tok;
+        sX_qs[ib_l][tok][pack] = (t < b_cnt) ? xq[(size_t)t * nb32 + bi * 8 + ib0 + ib_l].qs[pack] : 0;
+    }
+    if (tid < 64) {
+        const int tok = tid & 15;
+        const int ib_l = tid >> 4;
+        const int t = n0 + tok;
+        sX_d[ib_l][tok] = (t < b_cnt) ? xq[(size_t)t * nb32 + bi * 8 + ib0 + ib_l].d : 0.0f;
+    }
+}
+
+template<int FMT>
+__device__ __forceinline__ void wmma_c4_compute(
+    const int sW[4][64][9], const int sX_qs[4][16][9],
+    const float sWl0[4][64],
+    const float sWl1[FMT == 3 ? 4 : 1][FMT == 3 ? 64 : 1],
+    const float sX_d[4][16],
+    int warp, int g, int c, float tot[8]
+) {
+    const int r_idx = warp * 16 + c;
+    #pragma unroll
+    for (int ib_l = 0; ib_l < 4; ++ib_l) {
+        ferrum_i2v a0, a1, b0v, b1v;
+        a0[0] = sW[ib_l][r_idx][0 + g]; a0[1] = sW[ib_l][r_idx][2 + g];
+        a1[0] = sW[ib_l][r_idx][4 + g]; a1[1] = sW[ib_l][r_idx][6 + g];
+        b0v[0] = sX_qs[ib_l][c][0 + g]; b0v[1] = sX_qs[ib_l][c][2 + g];
+        b1v[0] = sX_qs[ib_l][c][4 + g]; b1v[1] = sX_qs[ib_l][c][6 + g];
+        ferrum_i8v ip0, ip1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { ip0[j] = 0; ip1[j] = 0; }
+        if (FMT == 3) {
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0v, ip0, false);
+            ip1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1v, ip1, false);
+        } else {
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0v, ip0, false);
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1v, ip0, false);
+        }
+        const float xd = sX_d[ib_l][c];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float pv = (float)ip0[j] * sWl0[ib_l][warp * 16 + g * 8 + j];
+            if (FMT == 3) pv += (float)ip1[j] * sWl1[ib_l][warp * 16 + g * 8 + j];
+            tot[j] += pv * xd;
+        }
+    }
+}
+
+// Coalesced direct-unpack M64xN16 IB_CHUNK=4 WMMA for FMT in {2=IQ3_S, 3=Q3_K, 4=IQ2_XXS}.
+// ~12.5 KB LDS (IQ3_S); measured 291.5 GB/s cold-L3 at 19968x6656 b=16 sk=4 on RX 9070 XT.
+template<int FMT>
+__device__ void wmma_c4_n16_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    float* __restrict__ part,
+    int cols, int rows, int b_cnt, int out_stride, int split_k
+) {
+    __shared__ int sW[4][64][9];
+    __shared__ int sX_qs[4][16][9];
+    __shared__ float sWl0[4][64];
+    __shared__ float sWl1[FMT == 3 ? 4 : 1][FMT == 3 ? 64 : 1];
+    __shared__ float sX_d[4][16];
+    __shared__ uint64_t s_iq2[FMT == 4 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 4 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 4) {
+        for (int i = tid; i < 256; i += 128) s_iq2[i] = IQ2XXS_GRID[i];
+        s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int m0 = (int)blockIdx.x * 64, n0 = (int)blockIdx.y * 16;
+    const int nb256 = cols >> 8, nb32 = cols >> 5;
+    const int per_sb = (nb256 + split_k - 1) / split_k;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
+    float tot[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+
+    for (int bi = sb_begin; bi < sb_end; ++bi) {
+        #pragma unroll
+        for (int ib0 = 0; ib0 < 8; ib0 += 4) {
+            wmma_c4_stage_w<FMT>(w, m0, rows, nb256, bi, ib0, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+            wmma_c4_stage_x(xq, n0, b_cnt, nb32, bi, ib0, tid, sX_qs, sX_d);
+            __syncthreads();
+            wmma_c4_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, warp, g, c, tot);
+            __syncthreads();
+        }
+    }
+    const int tok = n0 + c;
+    if (tok < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = m0 + warp * 16 + g * 8 + j;
+            if (r >= rows) continue;
+            if (split_k == 1) y[(size_t)tok * out_stride + r] = tot[j];
+            else part[((size_t)blockIdx.z * b_cnt + tok) * rows + r] = tot[j];
+        }
+    }
+}
+
+// Full-superblock IB_CHUNK=8 M32xN16 4-warp WMMA for Q6_K (`output.weight`):
+// 15 KB LDS, warps 0..1 compute ib=0..3 and warps 2..3 compute ib=4..7 in parallel,
+// exit reduce reuses `(float*)sW`. Measured 380.0 GB/s cold-L3 at 32768x6656 b=16 sk=1.
+__device__ void wmma_m32_c8_4w_q6k_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    float* __restrict__ part,
+    int cols, int rows, int b_cnt, int out_stride, int split_k
+) {
+    __shared__ int sW[8][33][9];
+    __shared__ int sX_qs[8][16][9];
+    __shared__ float sWl0[8][33];
+    __shared__ float sWl1[8][33];
+    __shared__ float sX_d[8][16];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5, r_warp = warp & 1, k_warp = warp >> 1;
+    const int lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int row_g = tid >> 4, sub16 = tid & 15, ib_l = sub16 >> 1, half = sub16 & 1;
+    const int m0 = (int)blockIdx.x * 32, n0 = (int)blockIdx.y * 16;
+    const int nb256 = cols >> 8, nb32 = cols >> 5;
+    const int per_sb = (nb256 + split_k - 1) / split_k;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
+    float tot[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+
+    for (int bi = sb_begin; bi < sb_end; ++bi) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int row = p * 8 + row_g;
+            const int r = m0 + row;
+            if (r < rows) {
+                const uint8_t* blk = w + ((size_t)r * nb256 + bi) * 210;
+                const int q_half = ib_l >> 2, qi = ib_l & 3, l0 = half * 16;
+                const uint8_t* ql_h = blk + q_half * 64 + (qi & 1) * 32 + l0;
+                const uint8_t* qh_h = blk + 128 + q_half * 32 + l0;
+                const int sh_ql = (qi >> 1) * 4, sh_qh = qi * 2;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    uint32_t ql = fq_rd_u32_a2(ql_h + k * 4) >> sh_ql;
+                    uint32_t qh = fq_rd_u32_a2(qh_h + k * 4) >> sh_qh;
+                    sW[ib_l][row][half * 4 + k] = pack_q6_sub4(ql, qh);
+                }
+                float d = f16_to_f32(rd_u16(blk + 208));
+                int8_t sc = ((const int8_t*)(blk + 192))[q_half * 8 + qi * 2 + half];
+                if (half == 0) sWl0[ib_l][row] = d * (float)sc;
+                else sWl1[ib_l][row] = d * (float)sc;
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) sW[ib_l][row][half * 4 + k] = 0;
+                if (half == 0) sWl0[ib_l][row] = 0.0f;
+                else sWl1[ib_l][row] = 0.0f;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = tid + i * 128;
+            const int pack = idx & 7, tok = (idx >> 3) & 15, ibx = idx >> 7;
+            const int t = n0 + tok;
+            sX_qs[ibx][tok][pack] = (t < b_cnt) ? xq[(size_t)t * nb32 + bi * 8 + ibx].qs[pack] : 0;
+        }
+        {
+            const int tok = tid & 15, ibx = tid >> 4;
+            const int t = n0 + tok;
+            sX_d[ibx][tok] = (t < b_cnt) ? xq[(size_t)t * nb32 + bi * 8 + ibx].d : 0.0f;
+        }
+        __syncthreads();
+        const int r_idx = r_warp * 16 + c;
+        const int ib_start = k_warp * 4;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int ib = ib_start + k;
+            ferrum_i2v a0, a1, b0v, b1v;
+            a0[0] = sW[ib][r_idx][0 + g]; a0[1] = sW[ib][r_idx][2 + g];
+            a1[0] = sW[ib][r_idx][4 + g]; a1[1] = sW[ib][r_idx][6 + g];
+            b0v[0] = sX_qs[ib][c][0 + g]; b0v[1] = sX_qs[ib][c][2 + g];
+            b1v[0] = sX_qs[ib][c][4 + g]; b1v[1] = sX_qs[ib][c][6 + g];
+            ferrum_i8v ip0, ip1;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) { ip0[j] = 0; ip1[j] = 0; }
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0v, ip0, false);
+            ip1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1v, ip1, false);
+            const float xd = sX_d[ib][c];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float pv = (float)ip0[j] * sWl0[ib][r_warp * 16 + g * 8 + j]
+                         + (float)ip1[j] * sWl1[ib][r_warp * 16 + g * 8 + j];
+                tot[j] += pv * xd;
+            }
+        }
+        __syncthreads();
+    }
+    float* sRed = (float*)sW; // 16 * 32 floats = 2 KB <= 9 KB
+    const int tok = n0 + c;
+    if (k_warp == 1 && tok < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sRed[c * 32 + r_warp * 16 + g * 8 + j] = tot[j];
+    }
+    __syncthreads();
+    if (k_warp == 0 && tok < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rl = r_warp * 16 + g * 8 + j;
+            const int r = m0 + rl;
+            if (r < rows) {
+                float val = tot[j] + sRed[c * 32 + rl];
+                if (split_k == 1) y[(size_t)tok * out_stride + r] = val;
+                else part[((size_t)blockIdx.z * b_cnt + tok) * rows + r] = val;
+            }
+        }
+    }
+}
+
+// Fused gate+up+SwiGLU using coalesced direct-unpack IB_CHUNK=4 N16 WMMA (b_cnt <= 16, FMT in {2,3,4}).
+template<int FMT>
+__device__ void wmma_ffn_gu_swiglu_n16_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    int cols, int ff, int b_cnt
+) {
+    __shared__ int sW[4][64][9];
+    __shared__ int sX_qs[4][16][9];
+    __shared__ float sWl0[4][64];
+    __shared__ float sWl1[FMT == 3 ? 4 : 1][FMT == 3 ? 64 : 1];
+    __shared__ float sX_d[4][16];
+    __shared__ uint64_t s_iq2[FMT == 4 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 4 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 4) {
+        for (int i = tid; i < 256; i += 128) s_iq2[i] = IQ2XXS_GRID[i];
+        s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int m0 = (int)blockIdx.x * 64, nb32 = cols >> 5, nb256 = cols >> 8;
+    float tot_g[8], tot_u[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { tot_g[j] = 0.0f; tot_u[j] = 0.0f; }
+
+    for (int bi = 0; bi < nb256; ++bi) {
+        #pragma unroll
+        for (int ib0 = 0; ib0 < 8; ib0 += 4) {
+            wmma_c4_stage_x(xq, 0, b_cnt, nb32, bi, ib0, tid, sX_qs, sX_d);
+            wmma_c4_stage_w<FMT>(wg, m0, ff, nb256, bi, ib0, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+            __syncthreads();
+            wmma_c4_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, warp, g, c, tot_g);
+            __syncthreads();
+            wmma_c4_stage_w<FMT>(wu, m0, ff, nb256, bi, ib0, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+            __syncthreads();
+            wmma_c4_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, warp, g, c, tot_u);
+            __syncthreads();
+        }
+    }
+    if (c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = m0 + warp * 16 + g * 8 + j;
+            if (r < ff) h_out[(size_t)c * ff + r] = silu_f(tot_g[j]) * tot_u[j];
+        }
+    }
+}
+
+// Full-superblock IB_CHUNK=8 M32xN16 4-warp (2 row-warps x 2 K-warps) WMMA for zero-min 3-bit formats
+// (FMT in {2=IQ3_S, 3=Q3_K, 4=IQ2_XXS}). Reads each superblock once, 15 KB LDS (IQ3_S), exit K-reduce
+// reuses `(float*)sW`.
+template<int FMT>
+__device__ __forceinline__ void wmma_m32_c8_stage_w(
+    const uint8_t* __restrict__ w,
+    int m0, int rows, int nb256, int bi, int tid,
+    const uint64_t* s_iq2, const uint8_t* s_ks,
+    int sW[8][33][9], float sWl0[8][33],
+    float sWl1[FMT == 3 ? 8 : 1][FMT == 3 ? 33 : 1]
+) {
+    constexpr int BYTES = (FMT == 4) ? 66 : 110;
+    const int row_g = tid >> 4, sub16 = tid & 15, ib_l = sub16 >> 1, half = sub16 & 1;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int row = p * 8 + row_g;
+        const int r = m0 + row;
+        if (r < rows) {
+            const uint8_t* blk = w + ((size_t)r * nb256 + bi) * BYTES;
+            gen_u u = (FMT == 2)
+                ? unpack_gen_iq3_s(blk, sub16)
+                : (FMT == 4)
+                    ? unpack_gen_iq2_xxs_lds(blk, sub16, s_iq2, s_ks)
+                    : unpack_gen_q3_k(blk, sub16);
+            sW[ib_l][row][half * 4 + 0] = u.p0;
+            sW[ib_l][row][half * 4 + 1] = u.p1;
+            sW[ib_l][row][half * 4 + 2] = u.p2;
+            sW[ib_l][row][half * 4 + 3] = u.p3;
+            if (half == 0) sWl0[ib_l][row] = u.dl0;
+            else if (FMT == 3) sWl1[ib_l][row] = u.dl0;
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) sW[ib_l][row][half * 4 + k] = 0;
+            if (half == 0) sWl0[ib_l][row] = 0.0f;
+            else if (FMT == 3) sWl1[ib_l][row] = 0.0f;
+        }
+    }
+}
+
+__device__ __forceinline__ void wmma_m32_c8_stage_x(
+    const block_q8_1* __restrict__ xq, int b_cnt, int nb32, int bi, int tid,
+    int sX_qs[8][16][9], float sX_d[8][16]
+) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = tid + i * 128;
+        const int pack = idx & 7, tok = (idx >> 3) & 15, ibx = idx >> 7;
+        sX_qs[ibx][tok][pack] = (tok < b_cnt) ? xq[(size_t)tok * nb32 + bi * 8 + ibx].qs[pack] : 0;
+    }
+    const int tok = tid & 15, ibx = tid >> 4;
+    sX_d[ibx][tok] = (tok < b_cnt) ? xq[(size_t)tok * nb32 + bi * 8 + ibx].d : 0.0f;
+}
+
+template<int FMT>
+__device__ __forceinline__ void wmma_m32_c8_compute(
+    const int sW[8][33][9], const int sX_qs[8][16][9],
+    const float sWl0[8][33],
+    const float sWl1[FMT == 3 ? 8 : 1][FMT == 3 ? 33 : 1],
+    const float sX_d[8][16],
+    int r_warp, int k_warp, int g, int c, float tot[8]
+) {
+    const int r_idx = r_warp * 16 + c;
+    const int ib_start = k_warp * 4;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int ib = ib_start + k;
+        ferrum_i2v a0, a1, b0v, b1v;
+        a0[0] = sW[ib][r_idx][0 + g]; a0[1] = sW[ib][r_idx][2 + g];
+        a1[0] = sW[ib][r_idx][4 + g]; a1[1] = sW[ib][r_idx][6 + g];
+        b0v[0] = sX_qs[ib][c][0 + g]; b0v[1] = sX_qs[ib][c][2 + g];
+        b1v[0] = sX_qs[ib][c][4 + g]; b1v[1] = sX_qs[ib][c][6 + g];
+        ferrum_i8v ip0, ip1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { ip0[j] = 0; ip1[j] = 0; }
+        if (FMT == 3) {
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0v, ip0, false);
+            ip1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1v, ip1, false);
+        } else {
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0v, ip0, false);
+            ip0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1v, ip0, false);
+        }
+        const float xd = sX_d[ib][c];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float pv = (float)ip0[j] * sWl0[ib][r_warp * 16 + g * 8 + j];
+            if (FMT == 3) pv += (float)ip1[j] * sWl1[ib][r_warp * 16 + g * 8 + j];
+            tot[j] += pv * xd;
+        }
+    }
+}
+
+template<int FMT>
+__device__ void wmma_m32_c8_4w_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    float* __restrict__ part,
+    int cols, int rows, int b_cnt, int out_stride, int split_k
+) {
+    __shared__ int sW[8][33][9];
+    __shared__ int sX_qs[8][16][9];
+    __shared__ float sWl0[8][33];
+    __shared__ float sWl1[FMT == 3 ? 8 : 1][FMT == 3 ? 33 : 1];
+    __shared__ float sX_d[8][16];
+    __shared__ uint64_t s_iq2[FMT == 4 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 4 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 4) {
+        for (int i = tid; i < 256; i += 128) s_iq2[i] = IQ2XXS_GRID[i];
+        s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
+    const int warp = tid >> 5, r_warp = warp & 1, k_warp = warp >> 1;
+    const int lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int m0 = (int)blockIdx.x * 32, nb256 = cols >> 8, nb32 = cols >> 5;
+    const int per_sb = (nb256 + split_k - 1) / split_k;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
+    float tot[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+
+    for (int bi = sb_begin; bi < sb_end; ++bi) {
+        wmma_m32_c8_stage_w<FMT>(w, m0, rows, nb256, bi, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+        wmma_m32_c8_stage_x(xq, b_cnt, nb32, bi, tid, sX_qs, sX_d);
+        __syncthreads();
+        wmma_m32_c8_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, r_warp, k_warp, g, c, tot);
+        __syncthreads();
+    }
+    float* sRed = (float*)sW;
+    if (k_warp == 1 && c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sRed[c * 32 + r_warp * 16 + g * 8 + j] = tot[j];
+    }
+    __syncthreads();
+    if (k_warp == 0 && c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rl = r_warp * 16 + g * 8 + j;
+            const int r = m0 + rl;
+            if (r < rows) {
+                float val = tot[j] + sRed[c * 32 + rl];
+                if (split_k == 1) y[(size_t)c * out_stride + r] = val;
+                else part[((size_t)blockIdx.z * b_cnt + c) * rows + r] = val;
+            }
+        }
+    }
+}
+
+// Dual-grid FFN gate+up in ONE launch (`gx = 2 * ((ff + 31) / 32)`, `gz = split_k`).
+// Measured 274.1 GB/s (0.417 ms) cold-L3 at 19968x6656 b=16 sk=2 on RX 9070 XT.
+template<int FMT>
+__device__ void wmma_gu2_m32_c8_4w_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ yg,
+    float* __restrict__ yu,
+    float* __restrict__ part,
+    int cols, int ff, int b_cnt, int split_k
+) {
+    __shared__ int sW[8][33][9];
+    __shared__ int sX_qs[8][16][9];
+    __shared__ float sWl0[8][33];
+    __shared__ float sWl1[FMT == 3 ? 8 : 1][FMT == 3 ? 33 : 1];
+    __shared__ float sX_d[8][16];
+    __shared__ uint64_t s_iq2[FMT == 4 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 4 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 4) {
+        for (int i = tid; i < 256; i += 128) s_iq2[i] = IQ2XXS_GRID[i];
+        s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
+    const int nt = (ff + 31) >> 5;
+    const int bx = (int)blockIdx.x;
+    const bool is_up = (bx >= nt);
+    const uint8_t* w = is_up ? wu : wg;
+    const int m0 = (is_up ? (bx - nt) : bx) * 32;
+    const int warp = tid >> 5, r_warp = warp & 1, k_warp = warp >> 1;
+    const int lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int nb256 = cols >> 8, nb32 = cols >> 5;
+    const int per_sb = (nb256 + split_k - 1) / split_k;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
+    float tot[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+
+    for (int bi = sb_begin; bi < sb_end; ++bi) {
+        wmma_m32_c8_stage_w<FMT>(w, m0, ff, nb256, bi, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+        wmma_m32_c8_stage_x(xq, b_cnt, nb32, bi, tid, sX_qs, sX_d);
+        __syncthreads();
+        wmma_m32_c8_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, r_warp, k_warp, g, c, tot);
+        __syncthreads();
+    }
+    float* sRed = (float*)sW;
+    if (k_warp == 1 && c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sRed[c * 32 + r_warp * 16 + g * 8 + j] = tot[j];
+    }
+    __syncthreads();
+    if (k_warp == 0 && c < b_cnt) {
+        float* y = is_up ? yu : yg;
+        float* p_dst = is_up ? (part + (size_t)split_k * b_cnt * ff) : part;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rl = r_warp * 16 + g * 8 + j;
+            const int r = m0 + rl;
+            if (r < ff) {
+                float val = tot[j] + sRed[c * 32 + rl];
+                if (split_k == 1 && y != nullptr) y[(size_t)c * ff + r] = val;
+                else p_dst[((size_t)blockIdx.z * b_cnt + c) * ff + r] = val;
+            }
+        }
+    }
+}
+
+// Single-launch fused FFN gate+up+SwiGLU+Q8_1 using conflict-free M32xN16 IB_CHUNK=8 4-warp WMMA.
+// Eliminates wmma_part, 2x wmma_splitk_reduce, sh_g/sh_u, and swiglu_dense_q8_1 (15.7 KB LDS -> 4 CTAs/CU).
+template<int FMT>
+__device__ void wmma_ffn_gu_q8_m32_c8_4w_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int cols, int ff, int b_cnt
+) {
+    __shared__ int sW[8][33][9];
+    __shared__ int sX_qs[8][16][9];
+    __shared__ float sWl0[8][33];
+    __shared__ float sWl1[FMT == 3 ? 8 : 1][FMT == 3 ? 33 : 1];
+    __shared__ float sX_d[8][16];
+    __shared__ uint64_t s_iq2[FMT == 4 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 4 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 4) {
+        for (int i = tid; i < 256; i += 128) s_iq2[i] = IQ2XXS_GRID[i];
+        s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
+    const int warp = tid >> 5, r_warp = warp & 1, k_warp = warp >> 1;
+    const int lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int m0 = (int)blockIdx.x * 32, nb256 = cols >> 8, nb32 = cols >> 5;
+    float tg[8], tu[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) { tg[j] = 0.0f; tu[j] = 0.0f; }
+
+    for (int bi = 0; bi < nb256; ++bi) {
+        wmma_m32_c8_stage_x(xq, b_cnt, nb32, bi, tid, sX_qs, sX_d);
+        wmma_m32_c8_stage_w<FMT>(wg, m0, ff, nb256, bi, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+        __syncthreads();
+        wmma_m32_c8_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, r_warp, k_warp, g, c, tg);
+        __syncthreads();
+        wmma_m32_c8_stage_w<FMT>(wu, m0, ff, nb256, bi, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+        __syncthreads();
+        wmma_m32_c8_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, r_warp, k_warp, g, c, tu);
+        __syncthreads();
+    }
+    float* sRedG = (float*)sW;
+    float* sRedU = sRedG + 16 * 33;
+    if (k_warp == 1 && c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rl = r_warp * 16 + g * 8 + j;
+            sRedG[c * 33 + rl] = tg[j];
+            sRedU[c * 33 + rl] = tu[j];
+        }
+    }
+    __syncthreads();
+    if (k_warp == 0 && c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rl = r_warp * 16 + g * 8 + j;
+            const int r = m0 + rl;
+            float gv = tg[j] + sRedG[c * 33 + rl];
+            float uv = tu[j] + sRedU[c * 33 + rl];
+            sRedG[c * 33 + rl] = (r < ff) ? (silu_f(gv) * uv) : 0.0f;
+        }
+    }
+    __syncthreads();
+    const int ff_nb32 = ff >> 5;
+    for (int t = warp; t < b_cnt; t += 4) {
+        float v = sRedG[t * 33 + lane];
+        if (h_out && m0 + lane < ff) h_out[(size_t)t * ff + m0 + lane] = v;
+        float amax = warp_max_all(v < 0.0f ? -v : v);
+        float d = amax * (1.0f / 127.0f);
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        int qsum = warp_sum_i_all(q);
+        int g0 = lane & ~3;
+        int q0v = FERRUM_SHFL(q, g0 + 0), q1v = FERRUM_SHFL(q, g0 + 1);
+        int q2v = FERRUM_SHFL(q, g0 + 2), q3v = FERRUM_SHFL(q, g0 + 3);
+        block_q8_1* dst = hq_out + (size_t)t * ff_nb32 + (int)blockIdx.x;
+        if ((lane & 3) == 0) dst->qs[lane >> 2] = (q0v & 0xff) | ((q1v & 0xff) << 8) | ((q2v & 0xff) << 16) | ((q3v & 0xff) << 24);
+        if (lane == 0) { dst->d = d; dst->s = d * (float)qsum; }
+    }
+}
+
+// Fused multi-matrix (up to 4) projection using full-superblock M32xN16 IB_CHUNK=8 4-warp WMMA.
+// Supports `split_k >= 1` (`part` layout `[sk][b_cnt][r0+r1+r2+r3]`); measured 238.0 GB/s at [4096,4096,256] sk=4.
+template<int FMT>
+__device__ void wmma_multi4_n16_impl(
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y0, float* __restrict__ y1,
+    float* __restrict__ y2, float* __restrict__ y3,
+    float* __restrict__ part,
+    int cols, int r0, int r1, int r2, int r3, int b_cnt, int split_k
+) {
+    __shared__ int sW[8][33][9];
+    __shared__ int sX_qs[8][16][9];
+    __shared__ float sWl0[8][33];
+    __shared__ float sWl1[FMT == 3 ? 8 : 1][FMT == 3 ? 33 : 1];
+    __shared__ float sX_d[8][16];
+    __shared__ uint64_t s_iq2[1];
+    __shared__ uint8_t  s_ks[1];
+    const int tid = (int)threadIdx.x;
+    int bx = (int)blockIdx.x;
+    const uint8_t* w = nullptr;
+    float* y = nullptr;
+    int rows = 0;
+    size_t row_off = 0;
+    int t0 = (w0 && r0 > 0) ? ((r0 + 31) >> 5) : 0;
+    if (bx < t0) { w = w0; y = y0; rows = r0; row_off = 0; }
+    else {
+        bx -= t0;
+        int t1 = (w1 && r1 > 0) ? ((r1 + 31) >> 5) : 0;
+        if (bx < t1) { w = w1; y = y1; rows = r1; row_off = (size_t)r0; }
+        else {
+            bx -= t1;
+            int t2 = (w2 && r2 > 0) ? ((r2 + 31) >> 5) : 0;
+            if (bx < t2) { w = w2; y = y2; rows = r2; row_off = (size_t)(r0 + r1); }
+            else {
+                bx -= t2;
+                if (w3 && r3 > 0) { w = w3; y = y3; rows = r3; row_off = (size_t)(r0 + r1 + r2); }
+            }
+        }
+    }
+    if (!w) return;
+    const int m0 = bx * 32;
+    const int warp = tid >> 5, r_warp = warp & 1, k_warp = warp >> 1;
+    const int lane = tid & 31, g = lane >> 4, c = lane & 15;
+    const int nb256 = cols >> 8, nb32 = cols >> 5;
+    const int per_sb = (nb256 + split_k - 1) / split_k;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
+    float tot[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) tot[j] = 0.0f;
+
+    for (int bi = sb_begin; bi < sb_end; ++bi) {
+        wmma_m32_c8_stage_w<FMT>(w, m0, rows, nb256, bi, tid, s_iq2, s_ks, sW, sWl0, sWl1);
+        wmma_m32_c8_stage_x(xq, b_cnt, nb32, bi, tid, sX_qs, sX_d);
+        __syncthreads();
+        wmma_m32_c8_compute<FMT>(sW, sX_qs, sWl0, sWl1, sX_d, r_warp, k_warp, g, c, tot);
+        __syncthreads();
+    }
+    float* sRed = (float*)sW;
+    if (k_warp == 1 && c < b_cnt) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sRed[c * 32 + r_warp * 16 + g * 8 + j] = tot[j];
+    }
+    __syncthreads();
+    if (k_warp == 0 && c < b_cnt) {
+        const size_t tot_r = (size_t)r0 + (size_t)r1 + (size_t)r2 + (size_t)r3;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int rl = r_warp * 16 + g * 8 + j;
+            const int r = m0 + rl;
+            if (r < rows) {
+                float val = tot[j] + sRed[c * 32 + rl];
+                if (split_k == 1) y[(size_t)c * rows + r] = val;
+                else part[((size_t)blockIdx.z * b_cnt + c) * tot_r + row_off + r] = val;
+            }
+        }
+    }
+}
 #else
 #define FERRUM_HAS_WMMA_GFX12 0
-template<int FMT, int FP8>
+template<int FMT, int FP8, int NT>
 __device__ void wmma_gemm_impl(
     const uint8_t*, const block_q8_1*, float*, float*,
     int, int, int, int, int
+) {}
+template<int FMT>
+__device__ void wmma_c4_n16_impl(
+    const uint8_t*, const block_q8_1*, float*, float*,
+    int, int, int, int, int
+) {}
+__device__ void wmma_m32_c8_4w_q6k_impl(
+    const uint8_t*, const block_q8_1*, float*, float*,
+    int, int, int, int, int
+) {}
+template<int FMT>
+__device__ void wmma_m32_c8_4w_impl(
+    const uint8_t*, const block_q8_1*, float*, float*,
+    int, int, int, int, int
+) {}
+template<int FMT>
+__device__ void wmma_gu2_m32_c8_4w_impl(
+    const uint8_t*, const uint8_t*, const block_q8_1*, float*, float*, float*,
+    int, int, int, int
+) {}
+template<int FMT>
+__device__ void wmma_ffn_gu_swiglu_n16_impl(
+    const uint8_t*, const uint8_t*, const block_q8_1*, float*, int, int, int
+) {}
+template<int FMT>
+__device__ void wmma_ffn_gu_q8_m32_c8_4w_impl(
+    const uint8_t*, const uint8_t*, const block_q8_1*, float*, block_q8_1*, int, int, int
+) {}
+template<int FMT>
+__device__ void wmma_multi4_n16_impl(
+    const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t*,
+    const block_q8_1*, float*, float*, float*, float*, float*, int, int, int, int, int, int, int
 ) {}
 #endif
 
@@ -1287,12 +2431,112 @@ extern "C" __global__ void NAME( \
     float* __restrict__ part, \
     int cols, int rows, int b_cnt, int out_stride, int split_k \
 ) { \
-    wmma_gemm_impl<FMT, FP8>(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k); \
+    wmma_gemm_impl<FMT, FP8, 2>(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k); \
+}
+#define DEFINE_WMMA_GEMM_N16(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, \
+    const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y, \
+    float* __restrict__ part, \
+    int cols, int rows, int b_cnt, int out_stride, int split_k \
+) { \
+    wmma_gemm_impl<FMT, 0, 1>(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k); \
+}
+#define DEFINE_WMMA_GEMM_N16_M32_C8(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, \
+    const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y, \
+    float* __restrict__ part, \
+    int cols, int rows, int b_cnt, int out_stride, int split_k \
+) { \
+    wmma_m32_c8_4w_impl<FMT>(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k); \
 }
 DEFINE_WMMA_GEMM(q4_gemm_iq4_xs_wmma_iu8, 0, 0)
 DEFINE_WMMA_GEMM(q4_gemm_iq4_xs_wmma_fp8, 0, 1)
 DEFINE_WMMA_GEMM(q4_gemm_q4_k_wmma_iu8, 1, 0)
 DEFINE_WMMA_GEMM(q4_gemm_q4_k_wmma_fp8, 1, 1)
+DEFINE_WMMA_GEMM(q4_gemm_iq3_s_wmma_iu8, 2, 0)
+DEFINE_WMMA_GEMM(q4_gemm_q3_k_wmma_iu8, 3, 0)
+DEFINE_WMMA_GEMM(q4_gemm_iq2_xxs_wmma_iu8, 4, 0)
+DEFINE_WMMA_GEMM(q4_gemm_q6_k_wmma_iu8, 5, 0)
+DEFINE_WMMA_GEMM_N16(q4_gemm_iq4_xs_wmma_n16_iu8, 0)
+DEFINE_WMMA_GEMM_N16(q4_gemm_q4_k_wmma_n16_iu8, 1)
+DEFINE_WMMA_GEMM_N16_M32_C8(q4_gemm_iq3_s_wmma_n16_iu8, 2)
+DEFINE_WMMA_GEMM_N16_M32_C8(q4_gemm_q3_k_wmma_n16_iu8, 3)
+DEFINE_WMMA_GEMM_N16_M32_C8(q4_gemm_iq2_xxs_wmma_n16_iu8, 4)
+extern "C" __global__ void q4_gemm_q6_k_wmma_n16_iu8(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    float* __restrict__ part,
+    int cols, int rows, int b_cnt, int out_stride, int split_k
+) {
+    wmma_m32_c8_4w_q6k_impl(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k);
+}
+#define DEFINE_WMMA_GU2_N16(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ yg, float* __restrict__ yu, \
+    float* __restrict__ part, int cols, int ff, int b_cnt, int split_k \
+) { wmma_gu2_m32_c8_4w_impl<FMT>(wg, wu, xq, yg, yu, part, cols, ff, b_cnt, split_k); }
+DEFINE_WMMA_GU2_N16(q4_gu2_iq3_s_wmma_n16_iu8, 2)
+DEFINE_WMMA_GU2_N16(q4_gu2_q3_k_wmma_n16_iu8, 3)
+DEFINE_WMMA_GU2_N16(q4_gu2_iq2_xxs_wmma_n16_iu8, 4)
+
+#define DEFINE_WMMA_FFN_N16(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ h_out, \
+    int cols, int ff, int b_cnt \
+) { wmma_ffn_gu_swiglu_n16_impl<FMT>(wg, wu, xq, h_out, cols, ff, b_cnt); }
+DEFINE_WMMA_FFN_N16(q4_ffn_gate_up_swiglu_iq3_s_wmma_n16_iu8, 2)
+DEFINE_WMMA_FFN_N16(q4_ffn_gate_up_swiglu_q3_k_wmma_n16_iu8, 3)
+DEFINE_WMMA_FFN_N16(q4_ffn_gate_up_swiglu_iq2_xxs_wmma_n16_iu8, 4)
+
+#define DEFINE_WMMA_FFN_Q8_N16(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ h_out, \
+    block_q8_1* __restrict__ hq_out, int cols, int ff, int b_cnt \
+) { wmma_ffn_gu_q8_m32_c8_4w_impl<FMT>(wg, wu, xq, h_out, hq_out, cols, ff, b_cnt); }
+DEFINE_WMMA_FFN_Q8_N16(q4_ffn_gu_q8_iq3_s_wmma_n16_iu8, 2)
+DEFINE_WMMA_FFN_Q8_N16(q4_ffn_gu_q8_q3_k_wmma_n16_iu8, 3)
+DEFINE_WMMA_FFN_Q8_N16(q4_ffn_gu_q8_iq2_xxs_wmma_n16_iu8, 4)
+
+#define DEFINE_WMMA_MULTI4_N16(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, \
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3, \
+    const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y0, float* __restrict__ y1, \
+    float* __restrict__ y2, float* __restrict__ y3, \
+    float* __restrict__ part, \
+    int cols, int r0, int r1, int r2, int r3, int b_cnt, int split_k \
+) { wmma_multi4_n16_impl<FMT>(w0, w1, w2, w3, xq, y0, y1, y2, y3, part, cols, r0, r1, r2, r3, b_cnt, split_k); }
+DEFINE_WMMA_MULTI4_N16(q4_multi4_iq3_s_wmma_n16_iu8, 2)
+DEFINE_WMMA_MULTI4_N16(q4_multi4_q3_k_wmma_n16_iu8, 3)
+
+extern "C" __global__ void multi4_splitk_reduce(
+    const float* __restrict__ part,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2, float* __restrict__ y3,
+    int r0, int r1, int r2, int r3, int b_cnt, int split_k
+) {
+    int tot_r = r0 + r1 + r2 + r3;
+    int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= tot_r * b_cnt) return;
+    int t = idx / tot_r;
+    int ro = idx - t * tot_r;
+    float s = 0.0f;
+    for (int sp = 0; sp < split_k; ++sp) {
+        s += part[((size_t)sp * b_cnt + t) * tot_r + ro];
+    }
+    if (ro < r0) y0[(size_t)t * r0 + ro] = s;
+    else if (ro < r0 + r1) y1[(size_t)t * r1 + (ro - r0)] = s;
+    else if (ro < r0 + r1 + r2) y2[(size_t)t * r2 + (ro - r0 - r1)] = s;
+    else y3[(size_t)t * r3 + (ro - r0 - r1 - r2)] = s;
+}
 
 // Deterministic split-K reduction: y[t][r] = sum_sp part[sp][t][r].
 extern "C" __global__ void wmma_splitk_reduce(
@@ -1946,6 +3190,1001 @@ extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b1_lds(
     if (lane == 0) h_out[r] = silu_f(sg) * su;
 }
 
+// ---- Zero-min (dm == 0) 3-bit/6-bit decode & DFlash2 verify/draft: IQ3_S / Q3_K / IQ2_XXS / Q6_K ----
+// FMT: 0 = IQ3_S (110 B, s_iq3s[512] in LDS), 1 = Q3_K (110 B), 2 = IQ2_XXS (66 B, s_iq2[256]+s_ks[128] in LDS), 3 = Q6_K (210 B).
+// Note: 66/110/210-byte superblocks are only 2-byte aligned; unpackers use fq_rd_u32_a2 / rd_u32_align2.
+
+template<int FMT>
+__device__ __forceinline__ float zm_dot_slice_b1(
+    const uint8_t* blk, int sub, const block_q8_1* xsb,
+    const uint64_t* s_iq2, const uint8_t* s_ks
+) {
+    if (FMT == 0) return dot_gen_iq3_s_one(blk, sub, xsb);
+    if (FMT == 1) return dot_gen_q3_k_one(blk, sub, xsb);
+    if (FMT == 2) return dot_gen_iq2_xxs_lds(blk, sub, xsb, s_iq2, s_ks);
+    return dot_q6_k_one(blk, sub, xsb);
+}
+
+// Single-pass LDS-cached b=1 GEMV for zero-min formats (`cols <= 20480`, covers ffn_down cols=19968).
+// IQ3_S reads IQ3S_GRID directly (constant/L1 broadcast cache): avoids +2 KB LDS occupancy penalty at b=1.
+template<int FMT>
+__device__ void zm_gemm_b1_lds_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows
+) {
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : (FMT == 3) ? 210 : 110;
+    __shared__ block_q8_1 sxq[640];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    int tid = (int)threadIdx.x;
+    int nb32 = cols / 32;
+    int* dst_i = (int*)sxq;
+    const int* src_i = (const int*)xq;
+    for (int i = tid; i < nb32 * 10; i += 256) dst_i[i] = src_i[i];
+    if (FMT == 2) {
+        s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    __syncthreads();
+    int r = (int)(blockIdx.x * 8 + (tid >> 5));
+    if (r >= rows) return;
+    int lane = tid & 31;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    const uint8_t* row = w + (size_t)r * nb256 * BLK_BYTES;
+    float s = 0.0f;
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
+        s += zm_dot_slice_b1<FMT>(row + bi * BLK_BYTES, sub, sxq + bi * 8, s_iq2, s_ks);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[r] = s;
+}
+
+#define DEFINE_ZM_GEMM_B1(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq, float* __restrict__ y, \
+    int cols, int rows, int b_cnt, int out_stride \
+) { (void)b_cnt; (void)out_stride; zm_gemm_b1_lds_impl<FMT>(w, xq, y, cols, rows); }
+DEFINE_ZM_GEMM_B1(q4_gemm_iq3_s_b1_lds, 0)
+DEFINE_ZM_GEMM_B1(q4_gemm_q3_k_b1_lds, 1)
+DEFINE_ZM_GEMM_B1(q4_gemm_iq2_xxs_b1_lds, 2)
+DEFINE_ZM_GEMM_B1(q4_gemm_q6_k_b1_lds, 3)
+
+// Bank-conflict-free SoA RG=2 multi-token GEMM for zero-min formats (works for any `cols % 256 == 0`).
+// `lane = (bi_off << 4) | sub` in 0..31 maps directly onto `sX_q[kp][t][q][lane]` / `sX_d[kp][t][q][lane]`,
+// hitting 32 unique LDS banks per wave32. `BN <= 8` stages `KP=2` superblock pairs (1024 cols/barrier);
+// each warp owns 2 rows (`r0, r0+1`) to halve LDS reads; grid.x = `(rows + 15) / 16`, block.x = 256.
+template<int FMT, int BN, int KP>
+__device__ void zm_soa_rg2_stage_x(
+    const block_q8_1* __restrict__ xq, int cols, int b0, int bn, int sb0, int tid,
+    int sX_q[KP][BN][4][32], float sX_d[KP][BN][FMT == 3 ? 4 : 1][32]
+) {
+    const int nb256 = cols >> 8;
+    const int nb32 = cols >> 5;
+    const int total = KP * bn * 32;
+    for (int idx = tid; idx < total; idx += 256) {
+        const int ln = idx & 31;
+        const int rem = idx >> 5;
+        const int t = rem % bn;
+        const int kp = rem / bn;
+        const int sb = sb0 + kp * 2 + (ln >> 4);
+        const int s_sub = ln & 15;
+        if (sb < nb256) {
+            if (FMT == 3) {
+                const int half = s_sub >> 3, k8 = s_sub & 7;
+                const block_q8_1* x0 = xq + (size_t)(b0 + t) * nb32 + sb * 8 + half * 4;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    sX_q[kp][t][q][ln] = x0[q].qs[k8];
+                    sX_d[kp][t][q][ln] = x0[q].d;
+                }
+            } else {
+                const block_q8_1* xb = xq + (size_t)(b0 + t) * nb32 + sb * 8 + (s_sub >> 1);
+                const int qq0 = (s_sub & 1) * 4;
+                sX_q[kp][t][0][ln] = xb->qs[qq0 + 0];
+                sX_q[kp][t][1][ln] = xb->qs[qq0 + 1];
+                sX_q[kp][t][2][ln] = xb->qs[qq0 + 2];
+                sX_q[kp][t][3][ln] = xb->qs[qq0 + 3];
+                sX_d[kp][t][0][ln] = xb->d;
+            }
+        }
+    }
+}
+
+template<int FMT, int BN, int KP>
+__device__ void zm_soa_rg2_row(
+    int r0, const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq,
+    float* __restrict__ y, int cols, int rows, int b0, int bn, int out_stride,
+    int sX_q[KP][BN][4][32], float sX_d[KP][BN][FMT == 3 ? 4 : 1][32],
+    const uint32_t* s_iq3s, const uint64_t* s_iq2, const uint8_t* s_ks
+) {
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : (FMT == 3) ? 210 : 110;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int bi_off = lane >> 4;
+    const int nb256 = cols >> 8;
+    float acc[2][BN];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g)
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) acc[g][t] = 0.0f;
+
+    for (int sb0 = 0; sb0 < nb256; sb0 += KP * 2) {
+        zm_soa_rg2_stage_x<FMT, BN, KP>(xq, cols, b0, bn, sb0, tid, sX_q, sX_d);
+        __syncthreads();
+        #pragma unroll
+        for (int kp = 0; kp < KP; ++kp) {
+            const int sb = sb0 + kp * 2 + bi_off;
+            if (sb < nb256) {
+                if (FMT == 3) {
+                    sb256_q6_k_u wu[2];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g)
+                        if (r0 + g < rows) wu[g] = unpack_q6_k_one(w + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES, sub);
+                    #pragma unroll
+                    for (int t = 0; t < BN; ++t) {
+                        if (t < bn) {
+                            const int x0 = sX_q[kp][t][0][lane], x1 = sX_q[kp][t][1][lane], x2 = sX_q[kp][t][2][lane], x3 = sX_q[kp][t][3][lane];
+                            const float d0 = sX_d[kp][t][0][lane], d1 = sX_d[kp][t][1][lane], d2 = sX_d[kp][t][2][lane], d3 = sX_d[kp][t][3][lane];
+                            #pragma unroll
+                            for (int g = 0; g < 2; ++g) {
+                                if (r0 + g < rows) {
+                                    acc[g][t] += wu[g].s0 * d0 * (float)dp4a_s8(wu[g].p0, x0, 0)
+                                               + wu[g].s1 * d1 * (float)dp4a_s8(wu[g].p1, x1, 0)
+                                               + wu[g].s2 * d2 * (float)dp4a_s8(wu[g].p2, x2, 0)
+                                               + wu[g].s3 * d3 * (float)dp4a_s8(wu[g].p3, x3, 0);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    gen_u wu[2];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        if (r0 + g < rows) {
+                            const uint8_t* blk = w + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES;
+                            wu[g] = (FMT == 0)
+                                ? unpack_gen_iq3_s_lds(blk, sub, s_iq3s)
+                                : (FMT == 2)
+                                    ? unpack_gen_iq2_xxs_lds(blk, sub, s_iq2, s_ks)
+                                    : unpack_gen_q3_k(blk, sub);
+                        }
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < BN; ++t) {
+                        if (t < bn) {
+                            const int x0 = sX_q[kp][t][0][lane], x1 = sX_q[kp][t][1][lane], x2 = sX_q[kp][t][2][lane], x3 = sX_q[kp][t][3][lane];
+                            const float xd = sX_d[kp][t][0][lane];
+                            #pragma unroll
+                            for (int g = 0; g < 2; ++g) {
+                                if (r0 + g < rows) {
+                                    int a0 = dp4a_s8(wu[g].p1, x1, dp4a_s8(wu[g].p0, x0, 0));
+                                    int a1 = dp4a_s8(wu[g].p3, x3, dp4a_s8(wu[g].p2, x2, a0));
+                                    acc[g][t] += (wu[g].dl0 * xd) * (float)a1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int r = r0 + g;
+        if (r < rows) {
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                if (t < bn) {
+                    float sv = warp_sum(acc[g][t]);
+                    if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
+                }
+            }
+        }
+    }
+}
+
+template<int FMT, int BN, int KB_SB>
+__device__ void zm_gemm_bn_lds_impl(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq, float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    (void)KB_SB;
+    constexpr int KP = 1;
+    __shared__ int sX_q[KP][BN][4][32];
+    __shared__ float sX_d[KP][BN][FMT == 3 ? 4 : 1][32];
+    __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    const int b0 = (int)blockIdx.y * BN;
+    if (b0 >= b_cnt) return;
+    const int tid = (int)threadIdx.x;
+    if (FMT == 0) {
+        s_iq3s[tid] = IQ3S_GRID[tid];
+        s_iq3s[tid + 256] = IQ3S_GRID[tid + 256];
+    }
+    if (FMT == 2) {
+        s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    int bn = b_cnt - b0; if (bn > BN) bn = BN;
+    const int r0 = (int)(blockIdx.x * 16 + (tid >> 5) * 2);
+    zm_soa_rg2_row<FMT, BN, KP>(r0, w, xq, y, cols, rows, b0, bn, out_stride, sX_q, sX_d, s_iq3s, s_iq2, s_ks);
+}
+
+#define DEFINE_ZM_GEMM_BN(NAME, FMT, BN, KB_SB) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq, float* __restrict__ y, \
+    int cols, int rows, int b_cnt, int out_stride \
+) { zm_gemm_bn_lds_impl<FMT, BN, KB_SB>(w, xq, y, cols, rows, b_cnt, out_stride); }
+DEFINE_ZM_GEMM_BN(q4_gemm_iq3_s_b8_lds, 0, 8, 8)
+DEFINE_ZM_GEMM_BN(q4_gemm_q3_k_b8_lds, 1, 8, 8)
+DEFINE_ZM_GEMM_BN(q4_gemm_iq2_xxs_b8_lds, 2, 8, 8)
+DEFINE_ZM_GEMM_BN(q4_gemm_q6_k_b8_lds, 3, 8, 8)
+DEFINE_ZM_GEMM_BN(q4_gemm_iq3_s_b16_lds, 0, 16, 4)
+DEFINE_ZM_GEMM_BN(q4_gemm_q3_k_b16_lds, 1, 16, 4)
+DEFINE_ZM_GEMM_BN(q4_gemm_iq2_xxs_b16_lds, 2, 16, 4)
+DEFINE_ZM_GEMM_BN(q4_gemm_q6_k_b16_lds, 3, 16, 4)
+
+// Split-K SoA RG=2 GEMM for b=2..=8 long-K projections (e.g. ffn_down 6656x19968).
+// Rounds `per_sb` up to an even superblock count so `(sb0, sb0+1)` pairs never split.
+template<int FMT>
+__device__ void zm_gemm_b8_sk_impl(
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq,
+    float* __restrict__ y, float* __restrict__ part,
+    int cols, int rows, int b_cnt, int out_stride, int split_k
+) {
+    constexpr int BN = 8;
+    constexpr int KP = 1;
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : (FMT == 3) ? 210 : 110;
+    __shared__ int sX_q[KP][BN][4][32];
+    __shared__ float sX_d[KP][BN][FMT == 3 ? 4 : 1][32];
+    __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    const int b0 = (int)blockIdx.y * BN;
+    if (b0 >= b_cnt) return;
+    const int tid = (int)threadIdx.x;
+    if (FMT == 0) {
+        s_iq3s[tid] = IQ3S_GRID[tid];
+        s_iq3s[tid + 256] = IQ3S_GRID[tid + 256];
+    }
+    if (FMT == 2) {
+        s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    int bn = b_cnt - b0; if (bn > BN) bn = BN;
+    const int r0 = (int)(blockIdx.x * 16 + (tid >> 5) * 2);
+    const int lane = tid & 31, sub = lane & 15, bi_off = lane >> 4;
+    const int nb256 = cols >> 8;
+    const int raw_per = (nb256 + split_k - 1) / split_k;
+    const int per_sb = (raw_per + 1) & ~1;
+    const int sb_begin = (int)blockIdx.z * per_sb;
+    int sb_end = sb_begin + per_sb;
+    if (sb_end > nb256) sb_end = nb256;
+    float acc[2][BN];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g)
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) acc[g][t] = 0.0f;
+
+    for (int sb0 = sb_begin; sb0 < sb_end; sb0 += KP * 2) {
+        zm_soa_rg2_stage_x<FMT, BN, KP>(xq, cols, b0, bn, sb0, tid, sX_q, sX_d);
+        __syncthreads();
+        #pragma unroll
+        for (int kp = 0; kp < KP; ++kp) {
+            const int sb = sb0 + kp * 2 + bi_off;
+            if (sb < sb_end) {
+                if (FMT == 3) {
+                    sb256_q6_k_u wu[2];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g)
+                        if (r0 + g < rows) wu[g] = unpack_q6_k_one(w + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES, sub);
+                    #pragma unroll
+                    for (int t = 0; t < BN; ++t) {
+                        if (t < bn) {
+                            const int x0 = sX_q[kp][t][0][lane], x1 = sX_q[kp][t][1][lane], x2 = sX_q[kp][t][2][lane], x3 = sX_q[kp][t][3][lane];
+                            const float d0 = sX_d[kp][t][0][lane], d1 = sX_d[kp][t][1][lane], d2 = sX_d[kp][t][2][lane], d3 = sX_d[kp][t][3][lane];
+                            #pragma unroll
+                            for (int g = 0; g < 2; ++g) {
+                                if (r0 + g < rows) {
+                                    acc[g][t] += wu[g].s0 * d0 * (float)dp4a_s8(wu[g].p0, x0, 0)
+                                               + wu[g].s1 * d1 * (float)dp4a_s8(wu[g].p1, x1, 0)
+                                               + wu[g].s2 * d2 * (float)dp4a_s8(wu[g].p2, x2, 0)
+                                               + wu[g].s3 * d3 * (float)dp4a_s8(wu[g].p3, x3, 0);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    gen_u wu[2];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        if (r0 + g < rows) {
+                            const uint8_t* blk = w + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES;
+                            wu[g] = (FMT == 0)
+                                ? unpack_gen_iq3_s_lds(blk, sub, s_iq3s)
+                                : (FMT == 2)
+                                    ? unpack_gen_iq2_xxs_lds(blk, sub, s_iq2, s_ks)
+                                    : unpack_gen_q3_k(blk, sub);
+                        }
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < BN; ++t) {
+                        if (t < bn) {
+                            const int x0 = sX_q[kp][t][0][lane], x1 = sX_q[kp][t][1][lane], x2 = sX_q[kp][t][2][lane], x3 = sX_q[kp][t][3][lane];
+                            const float xd = sX_d[kp][t][0][lane];
+                            #pragma unroll
+                            for (int g = 0; g < 2; ++g) {
+                                if (r0 + g < rows) {
+                                    int a0 = dp4a_s8(wu[g].p1, x1, dp4a_s8(wu[g].p0, x0, 0));
+                                    int a1 = dp4a_s8(wu[g].p3, x3, dp4a_s8(wu[g].p2, x2, a0));
+                                    acc[g][t] += (wu[g].dl0 * xd) * (float)a1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int r = r0 + g;
+        if (r < rows) {
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                if (t < bn) {
+                    float sv = warp_sum(acc[g][t]);
+                    if (lane == 0) {
+                        if (split_k == 1) y[(size_t)(b0 + t) * out_stride + r] = sv;
+                        else part[((size_t)blockIdx.z * b_cnt + (b0 + t)) * rows + r] = sv;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_ZM_GEMM_B8_SK(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y, float* __restrict__ part, \
+    int cols, int rows, int b_cnt, int out_stride, int split_k \
+) { zm_gemm_b8_sk_impl<FMT>(w, xq, y, part, cols, rows, b_cnt, out_stride, split_k); }
+DEFINE_ZM_GEMM_B8_SK(q4_gemm_iq3_s_b8_sk_lds, 0)
+DEFINE_ZM_GEMM_B8_SK(q4_gemm_q3_k_b8_sk_lds, 1)
+DEFINE_ZM_GEMM_B8_SK(q4_gemm_iq2_xxs_b8_sk_lds, 2)
+DEFINE_ZM_GEMM_B8_SK(q4_gemm_q6_k_b8_sk_lds, 3)
+
+// Fused multi-matrix (up to 4) projection sharing SoA LDS `sX_q`/`sX_d` + LUT across `wq, wg, wk, wv`.
+// Fused Q4_K RG=1 helper reusing zm_multi4_bn_lds_impl's SoA LDS buffers (slot w3 with r3 < 0).
+template<int BN>
+__device__ void zm_q4k_rg1_row(
+    int r, const uint8_t* __restrict__ w, const block_q8_1* __restrict__ xq,
+    float* __restrict__ y, int cols, int rows, int b0, int bn, int out_stride,
+    int sX_q[1][BN][4][32], float sX_d[1][BN][1][32]
+) {
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int bi_off = lane >> 4;
+    const int j = sub >> 2;
+    const int ds_base = ((bi_off << 2) | j) * 4;
+    const int nb256 = cols >> 8;
+    const int nb32 = cols >> 5;
+    float acc[BN];
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) acc[t] = 0.0f;
+
+    for (int sb0 = 0; sb0 < nb256; sb0 += 2) {
+        const int total = bn * 32;
+        for (int idx = tid; idx < total; idx += 256) {
+            const int ln = idx & 31;
+            const int t = idx >> 5;
+            const int sb = sb0 + (ln >> 4);
+            const int s_sub = ln & 15;
+            const int sj = s_sub >> 2;
+            const int sk4 = (s_sub & 3) * 2;
+            const int sis = sj * 2;
+            if (sb < nb256) {
+                const block_q8_1* x0 = xq + (size_t)(b0 + t) * nb32 + sb * 8 + sis;
+                const block_q8_1* x1 = x0 + 1;
+                sX_q[0][t][0][ln] = x0->qs[sk4 + 0];
+                sX_q[0][t][1][ln] = x0->qs[sk4 + 1];
+                sX_q[0][t][2][ln] = x1->qs[sk4 + 0];
+                sX_q[0][t][3][ln] = x1->qs[sk4 + 1];
+                if ((s_sub & 3) == 0) {
+                    const int db = (((ln >> 4) << 2) | sj) * 4;
+                    sX_d[0][t][0][db + 0] = x0->d;
+                    sX_d[0][t][0][db + 1] = x0->s;
+                    sX_d[0][t][0][db + 2] = x1->d;
+                    sX_d[0][t][0][db + 3] = x1->s;
+                }
+            }
+        }
+        __syncthreads();
+        const int sb = sb0 + bi_off;
+        if (sb < nb256 && r < rows) {
+            const sb256_q45_k_u u = unpack_q4_k_one(w + ((size_t)r * nb256 + sb) * 144, sub);
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                if (t < bn) {
+                    const int xl0 = sX_q[0][t][0][lane], xl1 = sX_q[0][t][1][lane];
+                    const int xh0 = sX_q[0][t][2][lane], xh1 = sX_q[0][t][3][lane];
+                    const float d0 = sX_d[0][t][0][ds_base + 0], s0 = sX_d[0][t][0][ds_base + 1];
+                    const float d1 = sX_d[0][t][0][ds_base + 2], s1 = sX_d[0][t][0][ds_base + 3];
+                    int a0 = dp4a_u8s8(u.lo1, xl1, dp4a_u8s8(u.lo0, xl0, 0));
+                    int a1 = dp4a_u8s8(u.hi1, xh1, dp4a_u8s8(u.hi0, xh0, 0));
+                    acc[t] += (u.ds0 * d0 * (float)a0 - u.dm0 * s0)
+                            + (u.ds1 * d1 * (float)a1 - u.dm1 * s1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (r < rows) {
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            if (t < bn) {
+                float sv = warp_sum(acc[t]);
+                if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
+            }
+        }
+    }
+}
+
+template<int FMT, int BN, int KB_SB>
+__device__ void zm_multi4_bn_lds_impl(
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y0, float* __restrict__ y1,
+    float* __restrict__ y2, float* __restrict__ y3,
+    int cols, int r0, int r1, int r2, int r3, int b_cnt
+) {
+    (void)KB_SB;
+    constexpr int KP = 1;
+    __shared__ int sX_q[KP][BN][4][32];
+    __shared__ float sX_d[KP][BN][FMT == 3 ? 4 : 1][32];
+    __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    const int b0 = (int)blockIdx.y * BN;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0; if (bn > BN) bn = BN;
+    int bx = (int)blockIdx.x;
+    const uint8_t* w = nullptr;
+    float* y = nullptr;
+    int rows = 0;
+    bool w3_q4k = false;
+    int t0 = (w0 && r0 > 0) ? ((r0 + 15) / 16) : 0;
+    if (bx < t0) { w = w0; y = y0; rows = r0; }
+    else {
+        bx -= t0;
+        int t1 = (w1 && r1 > 0) ? ((r1 + 15) / 16) : 0;
+        if (bx < t1) { w = w1; y = y1; rows = r1; }
+        else {
+            bx -= t1;
+            int t2 = (w2 && r2 > 0) ? ((r2 + 15) / 16) : 0;
+            if (bx < t2) { w = w2; y = y2; rows = r2; }
+            else {
+                bx -= t2;
+                if (w3 && r3 != 0) {
+                    w = w3; y = y3;
+                    if (r3 < 0) { rows = -r3; w3_q4k = true; }
+                    else { rows = r3; }
+                }
+            }
+        }
+    }
+    if (!w) return;
+    const int tid = (int)threadIdx.x;
+    if (w3_q4k) {
+        const int rr = bx * 8 + (tid >> 5);
+        zm_q4k_rg1_row<BN>(rr, w, xq, y, cols, rows, b0, bn, rows, sX_q, sX_d);
+        return;
+    }
+    if (FMT == 0) {
+        s_iq3s[tid] = IQ3S_GRID[tid];
+        s_iq3s[tid + 256] = IQ3S_GRID[tid + 256];
+    }
+    if (FMT == 2) {
+        s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    const int rr0 = bx * 16 + (tid >> 5) * 2;
+    zm_soa_rg2_row<FMT, BN, KP>(rr0, w, xq, y, cols, rows, b0, bn, rows, sX_q, sX_d, s_iq3s, s_iq2, s_ks);
+}
+
+#define DEFINE_ZM_MULTI4(NAME, FMT, BN, KB_SB) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1, \
+    const uint8_t* __restrict__ w2, const uint8_t* __restrict__ w3, \
+    const block_q8_1* __restrict__ xq, \
+    float* __restrict__ y0, float* __restrict__ y1, \
+    float* __restrict__ y2, float* __restrict__ y3, \
+    int cols, int r0, int r1, int r2, int r3, int b_cnt \
+) { zm_multi4_bn_lds_impl<FMT, BN, KB_SB>(w0, w1, w2, w3, xq, y0, y1, y2, y3, cols, r0, r1, r2, r3, b_cnt); }
+DEFINE_ZM_MULTI4(q4_multi4_iq3_s_b1_lds, 0, 1, 64)
+DEFINE_ZM_MULTI4(q4_multi4_q3_k_b1_lds, 1, 1, 64)
+DEFINE_ZM_MULTI4(q4_multi4_iq3_s_b8_lds, 0, 8, 8)
+DEFINE_ZM_MULTI4(q4_multi4_q3_k_b8_lds, 1, 8, 8)
+DEFINE_ZM_MULTI4(q4_multi4_iq3_s_b16_lds, 0, 16, 4)
+DEFINE_ZM_MULTI4(q4_multi4_q3_k_b16_lds, 1, 16, 4)
+
+// Fused dense gate+up+SwiGLU for zero-min formats (decode b=1): input + LUT staged once into LDS.
+template<int FMT>
+__device__ void zm_ffn_gu_b1_lds_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    int cols, int ff
+) {
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : 110;
+    __shared__ block_q8_1 sxq[640];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    int tid = (int)threadIdx.x;
+    int nb32 = cols / 32;
+    int* dst_i = (int*)sxq;
+    const int* src_i = (const int*)xq;
+    for (int i = tid; i < nb32 * 10; i += 256) dst_i[i] = src_i[i];
+    if (FMT == 2) {
+        s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    __syncthreads();
+    int r = (int)(blockIdx.x * 8 + (tid >> 5));
+    if (r >= ff) return;
+    int lane = tid & 31;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    const uint8_t* rg = wg + (size_t)r * nb256 * BLK_BYTES;
+    const uint8_t* ru = wu + (size_t)r * nb256 * BLK_BYTES;
+    float sg = 0.0f, su = 0.0f;
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
+        const block_q8_1* xsb = sxq + bi * 8;
+        sg += zm_dot_slice_b1<FMT>(rg + bi * BLK_BYTES, sub, xsb, s_iq2, s_ks);
+        su += zm_dot_slice_b1<FMT>(ru + bi * BLK_BYTES, sub, xsb, s_iq2, s_ks);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) h_out[r] = silu_f(sg) * su;
+}
+
+#define DEFINE_ZM_FFN_B1(NAME, FMT) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ h_out, int cols, int ff \
+) { zm_ffn_gu_b1_lds_impl<FMT>(wg, wu, xq, h_out, cols, ff); }
+DEFINE_ZM_FFN_B1(q4_ffn_gate_up_swiglu_iq3_s_b1_lds, 0)
+DEFINE_ZM_FFN_B1(q4_ffn_gate_up_swiglu_q3_k_b1_lds, 1)
+DEFINE_ZM_FFN_B1(q4_ffn_gate_up_swiglu_iq2_xxs_b1_lds, 2)
+
+// Conflict-free SoA RG=2 fused gate+up+SwiGLU for b=2..16 (any `cols % 256 == 0`).
+// `KP = 1` keeps LDS compact (~5-10 KB); grid.x = `(ff + 15) / 16`, block.x = 256.
+template<int FMT, int BN, int KB_SB>
+__device__ void zm_ffn_gu_bn_lds_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    int cols, int ff, int b_cnt
+) {
+    (void)KB_SB;
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : 110;
+    constexpr int KP = 1;
+    __shared__ int sX_q[KP][BN][4][32];
+    __shared__ float sX_d[KP][BN][1][32];
+    __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    const int b0 = (int)blockIdx.y * BN;
+    if (b0 >= b_cnt) return;
+    const int tid = (int)threadIdx.x;
+    if (FMT == 0) {
+        s_iq3s[tid] = IQ3S_GRID[tid];
+        s_iq3s[tid + 256] = IQ3S_GRID[tid + 256];
+    }
+    if (FMT == 2) {
+        s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    int bn = b_cnt - b0; if (bn > BN) bn = BN;
+    const int r0 = (int)(blockIdx.x * 16 + (tid >> 5) * 2);
+    const int lane = tid & 31, sub = lane & 15, bi_off = lane >> 4;
+    const int nb256 = cols >> 8;
+    float ag[2][BN], au[2][BN];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g)
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) { ag[g][t] = 0.0f; au[g][t] = 0.0f; }
+
+    for (int sb0 = 0; sb0 < nb256; sb0 += KP * 2) {
+        zm_soa_rg2_stage_x<FMT, BN, KP>(xq, cols, b0, bn, sb0, tid, sX_q, sX_d);
+        __syncthreads();
+        const int sb = sb0 + bi_off;
+        if (sb < nb256) {
+            gen_u wgu[2], wuu[2];
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                if (r0 + g < ff) {
+                    const uint8_t* bg = wg + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES;
+                    const uint8_t* bu = wu + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES;
+                    wgu[g] = (FMT == 0) ? unpack_gen_iq3_s_lds(bg, sub, s_iq3s)
+                           : (FMT == 2) ? unpack_gen_iq2_xxs_lds(bg, sub, s_iq2, s_ks)
+                                        : unpack_gen_q3_k(bg, sub);
+                    wuu[g] = (FMT == 0) ? unpack_gen_iq3_s_lds(bu, sub, s_iq3s)
+                           : (FMT == 2) ? unpack_gen_iq2_xxs_lds(bu, sub, s_iq2, s_ks)
+                                        : unpack_gen_q3_k(bu, sub);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                if (t < bn) {
+                    const int x0 = sX_q[0][t][0][lane], x1 = sX_q[0][t][1][lane], x2 = sX_q[0][t][2][lane], x3 = sX_q[0][t][3][lane];
+                    const float xd = sX_d[0][t][0][lane];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        if (r0 + g < ff) {
+                            int g0 = dp4a_s8(wgu[g].p1, x1, dp4a_s8(wgu[g].p0, x0, 0));
+                            int g1 = dp4a_s8(wgu[g].p3, x3, dp4a_s8(wgu[g].p2, x2, g0));
+                            ag[g][t] += (wgu[g].dl0 * xd) * (float)g1;
+                            int u0 = dp4a_s8(wuu[g].p1, x1, dp4a_s8(wuu[g].p0, x0, 0));
+                            int u1 = dp4a_s8(wuu[g].p3, x3, dp4a_s8(wuu[g].p2, x2, u0));
+                            au[g][t] += (wuu[g].dl0 * xd) * (float)u1;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int r = r0 + g;
+        if (r < ff) {
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) {
+                if (t < bn) {
+                    float sg = warp_sum(ag[g][t]);
+                    float su = warp_sum(au[g][t]);
+                    if (lane == 0) h_out[(size_t)(b0 + t) * ff + r] = silu_f(sg) * su;
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_ZM_FFN_BN(NAME, FMT, BN, KB_SB) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ h_out, \
+    int cols, int ff, int b_cnt \
+) { zm_ffn_gu_bn_lds_impl<FMT, BN, KB_SB>(wg, wu, xq, h_out, cols, ff, b_cnt); }
+DEFINE_ZM_FFN_BN(q4_ffn_gate_up_swiglu_iq3_s_b8_lds, 0, 8, 8)
+DEFINE_ZM_FFN_BN(q4_ffn_gate_up_swiglu_q3_k_b8_lds, 1, 8, 8)
+DEFINE_ZM_FFN_BN(q4_ffn_gate_up_swiglu_iq2_xxs_b8_lds, 2, 8, 8)
+DEFINE_ZM_FFN_BN(q4_ffn_gate_up_swiglu_iq3_s_b16_lds, 0, 16, 4)
+DEFINE_ZM_FFN_BN(q4_ffn_gate_up_swiglu_q3_k_b16_lds, 1, 16, 4)
+DEFINE_ZM_FFN_BN(q4_ffn_gate_up_swiglu_iq2_xxs_b16_lds, 2, 16, 4)
+
+// Single-launch fused FFN gate+up+SwiGLU+Q8_1 using conflict-free SoA dp4a (b=2..=16, 512 thr = 16 warps x RG=2).
+// Portable across ROCm and CUDA; __launch_bounds__(512) guarantees <= 128 regs/thread on sm_75.
+template<int FMT>
+__device__ void zm_ffn_gu_q8_b16_soa_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int cols, int ff, int b_cnt
+) {
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : 110;
+    __shared__ int sX_q[16][4][32];
+    __shared__ float sX_d[16][32];
+    __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 0) {
+        s_iq3s[tid] = IQ3S_GRID[tid];
+        __syncthreads();
+    }
+    if (FMT == 2) {
+        if (tid < 256) s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+        __syncthreads();
+    }
+    const int wid = tid >> 5, lane = tid & 31, sub = lane & 15, bi_off = lane >> 4;
+    const int m0 = (int)blockIdx.x * 32;
+    const int r0 = m0 + wid * 2;
+    const int nb256 = cols >> 8, nb32 = cols >> 5;
+    float ag[2][16], au[2][16];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g)
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) { ag[g][t] = 0.0f; au[g][t] = 0.0f; }
+
+    for (int sb0 = 0; sb0 < nb256; sb0 += 2) {
+        const int tot = b_cnt * 32;
+        for (int idx = tid; idx < tot; idx += 512) {
+            const int ln = idx & 31, t = idx >> 5;
+            const int sb = sb0 + (ln >> 4), s_sub = ln & 15;
+            if (sb < nb256) {
+                const block_q8_1* xb = xq + (size_t)t * nb32 + sb * 8 + (s_sub >> 1);
+                const int qq0 = (s_sub & 1) * 4;
+                sX_q[t][0][ln] = xb->qs[qq0 + 0];
+                sX_q[t][1][ln] = xb->qs[qq0 + 1];
+                sX_q[t][2][ln] = xb->qs[qq0 + 2];
+                sX_q[t][3][ln] = xb->qs[qq0 + 3];
+                sX_d[t][ln] = xb->d;
+            }
+        }
+        __syncthreads();
+        const int sb = sb0 + bi_off;
+        if (sb < nb256) {
+            gen_u ug[2], uu[2];
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                if (r0 + g < ff) {
+                    const size_t off = ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES;
+                    ug[g] = (FMT == 0) ? unpack_gen_iq3_s_lds(wg + off, sub, s_iq3s)
+                          : (FMT == 2) ? unpack_gen_iq2_xxs_lds(wg + off, sub, s_iq2, s_ks)
+                                       : unpack_gen_q3_k(wg + off, sub);
+                    uu[g] = (FMT == 0) ? unpack_gen_iq3_s_lds(wu + off, sub, s_iq3s)
+                          : (FMT == 2) ? unpack_gen_iq2_xxs_lds(wu + off, sub, s_iq2, s_ks)
+                                       : unpack_gen_q3_k(wu + off, sub);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                if (t < b_cnt) {
+                    const int x0 = sX_q[t][0][lane], x1 = sX_q[t][1][lane], x2 = sX_q[t][2][lane], x3 = sX_q[t][3][lane];
+                    const float xd = sX_d[t][lane];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        if (r0 + g < ff) {
+                            int a0 = dp4a_s8(ug[g].p1, x1, dp4a_s8(ug[g].p0, x0, 0));
+                            int a1 = dp4a_s8(ug[g].p3, x3, dp4a_s8(ug[g].p2, x2, a0));
+                            ag[g][t] += (ug[g].dl0 * xd) * (float)a1;
+                            int b0i = dp4a_s8(uu[g].p1, x1, dp4a_s8(uu[g].p0, x0, 0));
+                            int b1i = dp4a_s8(uu[g].p3, x3, dp4a_s8(uu[g].p2, x2, b0i));
+                            au[g][t] += (uu[g].dl0 * xd) * (float)b1i;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    float* sOut = (float*)sX_q;
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int rl = wid * 2 + g, r = m0 + rl;
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            if (t < b_cnt) {
+                float sg = warp_sum(ag[g][t]);
+                float su = warp_sum(au[g][t]);
+                if (lane == 0) sOut[t * 33 + rl] = (r < ff) ? (silu_f(sg) * su) : 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+    const int ff_nb32 = ff >> 5;
+    for (int t = wid; t < b_cnt; t += 16) {
+        float v = sOut[t * 33 + lane];
+        if (h_out && m0 + lane < ff) h_out[(size_t)t * ff + m0 + lane] = v;
+        float amax = warp_max_all(v < 0.0f ? -v : v);
+        float d = amax * (1.0f / 127.0f);
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        int qsum = warp_sum_i_all(q);
+        int g0 = lane & ~3;
+        int q0v = FERRUM_SHFL(q, g0 + 0), q1v = FERRUM_SHFL(q, g0 + 1);
+        int q2v = FERRUM_SHFL(q, g0 + 2), q3v = FERRUM_SHFL(q, g0 + 3);
+        block_q8_1* dst = hq_out + (size_t)t * ff_nb32 + (int)blockIdx.x;
+        if ((lane & 3) == 0) dst->qs[lane >> 2] = (q0v & 0xff) | ((q1v & 0xff) << 8) | ((q2v & 0xff) << 16) | ((q3v & 0xff) << 24);
+        if (lane == 0) { dst->d = d; dst->s = d * (float)qsum; }
+    }
+}
+
+#define DEFINE_ZM_FFN_Q8_SOA(NAME, FMT) \
+extern "C" __global__ void __launch_bounds__(512) NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ h_out, \
+    block_q8_1* __restrict__ hq_out, int cols, int ff, int b_cnt \
+) { zm_ffn_gu_q8_b16_soa_impl<FMT>(wg, wu, xq, h_out, hq_out, cols, ff, b_cnt); }
+DEFINE_ZM_FFN_Q8_SOA(q4_ffn_gu_q8_iq3_s_b16_soa, 0)
+DEFINE_ZM_FFN_Q8_SOA(q4_ffn_gu_q8_q3_k_b16_soa, 1)
+DEFINE_ZM_FFN_Q8_SOA(q4_ffn_gu_q8_iq2_xxs_b16_soa, 2)
+
+// Single-launch fused FFN gate+up+SwiGLU+Q8_1 for b=2..=8 using KP=2 L0-LUT SoA dp4a (512 thr = 16 warps x RG=2).
+// Measured 357.4 GB/s cold-L3 on RX 9070 XT (IQ3_S, #pragma nounroll avoids VGPR cliff, no s_iq3s LDS bank conflicts).
+template<int FMT>
+__device__ void zm_ffn_gu_q8_b8_soa_impl(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int cols, int ff, int b_cnt
+) {
+    constexpr int BLK_BYTES = (FMT == 2) ? 66 : 110;
+    __shared__ int sX_q[2][8][4][32];
+    __shared__ float sX_d[2][8][32];
+    __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
+    __shared__ uint64_t s_iq2[FMT == 2 ? 256 : 1];
+    __shared__ uint8_t  s_ks[FMT == 2 ? 128 : 1];
+    const int tid = (int)threadIdx.x;
+    if (FMT == 0) {
+        s_iq3s[tid] = IQ3S_GRID[tid];
+    }
+    if (FMT == 2) {
+        if (tid < 256) s_iq2[tid] = IQ2XXS_GRID[tid];
+        if (tid < 128) s_ks[tid] = KSIGNS_IQ2XS[tid];
+    }
+    const int wid = tid >> 5, lane = tid & 31, sub = lane & 15, bi_off = lane >> 4;
+    const int m0 = (int)blockIdx.x * 32;
+    const int r0 = m0 + wid * 2;
+    const int nb256 = cols >> 8, nb32 = cols >> 5;
+    float ag[2][8], au[2][8];
+    #pragma unroll
+    for (int g = 0; g < 2; ++g)
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) { ag[g][t] = 0.0f; au[g][t] = 0.0f; }
+
+    const int ln = tid & 31, st_t = (tid >> 5) & 7, st_kp = tid >> 8;
+    for (int sb0 = 0; sb0 < nb256; sb0 += 4) {
+        if (st_t < b_cnt) {
+            const int sb = sb0 + st_kp * 2 + (ln >> 4), s_sub = ln & 15;
+            if (sb < nb256) {
+                const block_q8_1* xb = xq + (size_t)st_t * nb32 + sb * 8 + (s_sub >> 1);
+                const int qq0 = (s_sub & 1) * 4;
+                sX_q[st_kp][st_t][0][ln] = xb->qs[qq0 + 0];
+                sX_q[st_kp][st_t][1][ln] = xb->qs[qq0 + 1];
+                sX_q[st_kp][st_t][2][ln] = xb->qs[qq0 + 2];
+                sX_q[st_kp][st_t][3][ln] = xb->qs[qq0 + 3];
+                sX_d[st_kp][st_t][ln] = xb->d;
+            }
+        }
+        __syncthreads();
+        #pragma nounroll
+        for (int kp = 0; kp < 2; ++kp) {
+            const int sb = sb0 + kp * 2 + bi_off;
+            if (sb < nb256) {
+                gen_u ug[2], uu[2];
+                #pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    if (r0 + g < ff) {
+                        const size_t off = ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES;
+                        ug[g] = (FMT == 0) ? unpack_gen_iq3_s_lds(wg + off, sub, s_iq3s)
+                              : (FMT == 2) ? unpack_gen_iq2_xxs_lds(wg + off, sub, s_iq2, s_ks)
+                                           : unpack_gen_q3_k(wg + off, sub);
+                        uu[g] = (FMT == 0) ? unpack_gen_iq3_s_lds(wu + off, sub, s_iq3s)
+                              : (FMT == 2) ? unpack_gen_iq2_xxs_lds(wu + off, sub, s_iq2, s_ks)
+                                           : unpack_gen_q3_k(wu + off, sub);
+                    }
+                }
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < b_cnt) {
+                        const int x0 = sX_q[kp][t][0][lane], x1 = sX_q[kp][t][1][lane], x2 = sX_q[kp][t][2][lane], x3 = sX_q[kp][t][3][lane];
+                        const float xd = sX_d[kp][t][lane];
+                        #pragma unroll
+                        for (int g = 0; g < 2; ++g) {
+                            if (r0 + g < ff) {
+                                int a0 = dp4a_s8(ug[g].p1, x1, dp4a_s8(ug[g].p0, x0, 0));
+                                int a1 = dp4a_s8(ug[g].p3, x3, dp4a_s8(ug[g].p2, x2, a0));
+                                ag[g][t] += (ug[g].dl0 * xd) * (float)a1;
+                                int b0i = dp4a_s8(uu[g].p1, x1, dp4a_s8(uu[g].p0, x0, 0));
+                                int b1i = dp4a_s8(uu[g].p3, x3, dp4a_s8(uu[g].p2, x2, b0i));
+                                au[g][t] += (uu[g].dl0 * xd) * (float)b1i;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    float* sOut = (float*)sX_q;
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        const int rl = wid * 2 + g, r = m0 + rl;
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < b_cnt) {
+                float sg = warp_sum(ag[g][t]);
+                float su = warp_sum(au[g][t]);
+                if (lane == 0) sOut[t * 33 + rl] = (r < ff) ? (silu_f(sg) * su) : 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+    const int ff_nb32 = ff >> 5;
+    if (wid < b_cnt) {
+        float v = sOut[wid * 33 + lane];
+        if (h_out && m0 + lane < ff) h_out[(size_t)wid * ff + m0 + lane] = v;
+        float amax = warp_max_all(v < 0.0f ? -v : v);
+        float d = amax * (1.0f / 127.0f);
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        int qsum = warp_sum_i_all(q);
+        int g0 = lane & ~3;
+        int q0v = FERRUM_SHFL(q, g0 + 0), q1v = FERRUM_SHFL(q, g0 + 1);
+        int q2v = FERRUM_SHFL(q, g0 + 2), q3v = FERRUM_SHFL(q, g0 + 3);
+        block_q8_1* dst = hq_out + (size_t)wid * ff_nb32 + (int)blockIdx.x;
+        if ((lane & 3) == 0) dst->qs[lane >> 2] = (q0v & 0xff) | ((q1v & 0xff) << 8) | ((q2v & 0xff) << 16) | ((q3v & 0xff) << 24);
+        if (lane == 0) { dst->d = d; dst->s = d * (float)qsum; }
+    }
+}
+
+#define DEFINE_ZM_FFN_Q8_B8_SOA(NAME, FMT) \
+extern "C" __global__ void __launch_bounds__(512) NAME( \
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, \
+    const block_q8_1* __restrict__ xq, float* __restrict__ h_out, \
+    block_q8_1* __restrict__ hq_out, int cols, int ff, int b_cnt \
+) { zm_ffn_gu_q8_b8_soa_impl<FMT>(wg, wu, xq, h_out, hq_out, cols, ff, b_cnt); }
+DEFINE_ZM_FFN_Q8_B8_SOA(q4_ffn_gu_q8_iq3_s_b8_soa, 0)
+DEFINE_ZM_FFN_Q8_B8_SOA(q4_ffn_gu_q8_q3_k_b8_soa, 1)
+DEFINE_ZM_FFN_Q8_B8_SOA(q4_ffn_gu_q8_iq2_xxs_b8_soa, 2)
+
+// Fused gu2 split-K reduction + SwiGLU + Q8_1 quantization in 1 launch (replaces 2x reduce + swiglu).
+extern "C" __global__ void gu2_splitk_swiglu_q8_1_k(
+    const float* __restrict__ part_gu,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int ff, int b_cnt, int split_k
+) {
+    int bi = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    int nb_ff = ff / 32;
+    if (bi >= nb_ff || b >= b_cnt) return;
+    int lane = threadIdx.x;
+    int i = bi * 32 + lane;
+    float g = 0.0f, u = 0.0f;
+    for (int s = 0; s < split_k; ++s) {
+        g += part_gu[((size_t)s * b_cnt + b) * ff + i];
+        u += part_gu[((size_t)(split_k + s) * b_cnt + b) * ff + i];
+    }
+    float v = silu_f(g) * u;
+    if (h_out) h_out[(size_t)b * ff + i] = v;
+    float amax = warp_max_all(v < 0.0f ? -v : v);
+    float d = amax * (1.0f / 127.0f);
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    int qsum = warp_sum_i_all(q);
+    int g0 = (lane & ~3);
+    int q0 = FERRUM_SHFL(q, g0 + 0);
+    int q1 = FERRUM_SHFL(q, g0 + 1);
+    int q2 = FERRUM_SHFL(q, g0 + 2);
+    int q3 = FERRUM_SHFL(q, g0 + 3);
+    int qb = b * nb_ff + bi;
+    if ((lane & 3) == 0) {
+        hq_out[qb].qs[lane >> 2] =
+            (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+    }
+    if (lane == 0) {
+        hq_out[qb].d = d;
+        hq_out[qb].s = d * (float)qsum;
+    }
+}
+
 extern "C" __global__ void logit_scale_softcap_k(
     float* __restrict__ logits,
     int n, float scale, float softcap
@@ -2323,21 +4562,21 @@ DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_x
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q4_k,   144, sb256_q45_k_u,  unpack_q4_k_one,   dot_q45_k_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q5_k,   176, sb256_q45_k_u,  unpack_q5_k_one,   dot_q45_k_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_q6_k,   210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_zm)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q5_1, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_zm)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q2_k, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_zm)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_zm)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq1_s, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
 DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq1_m, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
-DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_zm)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_zm)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_zm)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_zm)
+DEFINE_MOE_GU_GROUPED_SB256(moe_gu_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_zm)
 
 #define DEFINE_MOE_DOWN_GROUPED_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
 extern "C" __global__ void NAME( \
@@ -2398,21 +4637,21 @@ DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q4_k, 144, sb256_q45_k_u, unpack_q4_k
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q5_k, 176, sb256_q45_k_u, unpack_q5_k_one, dot_q45_k_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_q6_k, 210, sb256_q6_k_u,   unpack_q6_k_one,   dot_q6_k_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_0, 144, gen_u, unpack_gen_q4_0, dot_gen_zm)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q4_1, 160, gen_u, unpack_gen_q4_1, dot_gen_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q5_0, 176, gen_u, unpack_gen_q5_0, dot_gen_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q5_1, 192, gen_u, unpack_gen_q5_1, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq4_nl, 144, gen_u, unpack_gen_iq4_nl, dot_gen_zm)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q2_k, 84, gen_u, unpack_gen_q2_k, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q3_k, 110, gen_u, unpack_gen_q3_k, dot_gen_zm)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_q8_k, 292, gen_u, unpack_gen_q8_k, dot_gen_zm)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq1_s, 50, gen_u, unpack_gen_iq1_s, dot_gen_u)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq1_m, 56, gen_u, unpack_gen_iq1_m, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_u)
-DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_u)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xxs, 66, gen_u, unpack_gen_iq2_xxs, dot_gen_zm)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2_xs, dot_gen_zm)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_zm)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_zm)
+DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_zm)
 
 extern "C" __global__ void q4_gemm_bf16(
     const uint8_t* __restrict__ w,
@@ -3582,8 +5821,8 @@ extern "C" __global__ void qkv_prep_std_kv_k(
     if (h >= total_h || b >= b_cnt) return;
     int lane = threadIdx.x;
     int cache_pos = pos0 + b;
-    int pos = (tree_anc_packed != 0ULL && b < 8)
-        ? (pos0 + (int)((tree_depths_packed >> (b * 8)) & 0xffu))
+    int pos = (tree_anc_packed != 0ULL && b < 16)
+        ? (pos0 + (int)((tree_depths_packed >> (b * 4)) & 0xfu))
         : cache_pos;
     int phys_pos = (ring_cap > 0)
         ? (ring_base + (cache_pos % ring_cap))
@@ -3778,6 +6017,168 @@ extern "C" __global__ void rms_norm_residual_add_k(
     }
 }
 
+extern "C" __global__ void rms_norm_res_add_prenorm_q8_1_k(
+    float* __restrict__ res,
+    const float* __restrict__ proj,
+    const float* __restrict__ post_norm_w,
+    int d, float post_eps,
+    const float* __restrict__ pre_norm_w,
+    float pre_eps,
+    float* __restrict__ block_in_f32_opt,
+    block_q8_1* __restrict__ block_in_q_out,
+    int b_cnt
+) {
+    int b = (int)blockIdx.x;
+    if (b >= b_cnt) return;
+    size_t off = (size_t)b * d;
+    extern __shared__ float sv[];
+    __shared__ float sm[16];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int nw = blockDim.x >> 5;
+
+    float ss = 0.0f;
+    float sc_post = 1.0f;
+    float ss2 = 0.0f;
+    if ((d & 3) == 0 && d <= 8192) {
+        int d4 = d >> 2;
+        const f32x4* proj4 = (const f32x4*)(proj + off);
+        f32x4* res4 = (f32x4*)(res + off);
+        f32x4* sv4 = (f32x4*)sv;
+        const f32x4* pnw4 = (const f32x4*)post_norm_w;
+        f32x4 pv[8];
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = (int)threadIdx.x + m * (int)blockDim.x;
+            if (i < d4) {
+                f32x4 v = proj4[i];
+                pv[m] = v;
+                if (post_norm_w) ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        if (post_norm_w) {
+            ss = warp_sum(ss);
+            if (lane == 0) sm[wid] = ss;
+            __syncthreads();
+            if (wid == 0) {
+                float t = (lane < nw) ? sm[lane] : 0.0f;
+                t = warp_sum_all(t);
+                if (lane == 0) sm[0] = rsqrtf((t / (float)d) + post_eps);
+            }
+            __syncthreads();
+            sc_post = sm[0];
+        }
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            int i = (int)threadIdx.x + m * (int)blockDim.x;
+            if (i < d4) {
+                f32x4 r0 = res4[i], s0 = pv[m];
+                if (pnw4) {
+                    f32x4 w = pnw4[i];
+                    s0.x *= sc_post * w.x;
+                    s0.y *= sc_post * w.y;
+                    s0.z *= sc_post * w.z;
+                    s0.w *= sc_post * w.w;
+                }
+                r0.x += s0.x; r0.y += s0.y; r0.z += s0.z; r0.w += s0.w;
+                res4[i] = r0;
+                sv4[i] = r0;
+                ss2 += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+            }
+        }
+    } else {
+        if ((d & 3) == 0) {
+            int d4 = d >> 2;
+            const f32x4* proj4 = (const f32x4*)(proj + off);
+            f32x4* sv4 = (f32x4*)sv;
+            for (int i = (int)threadIdx.x; i < d4; i += (int)blockDim.x) {
+                f32x4 v = proj4[i];
+                sv4[i] = v;
+                if (post_norm_w) ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        } else {
+            for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+                float v = proj[off + i];
+                sv[i] = v;
+                if (post_norm_w) ss += v * v;
+            }
+        }
+        if (post_norm_w) {
+            ss = warp_sum(ss);
+            if (lane == 0) sm[wid] = ss;
+            __syncthreads();
+            if (wid == 0) {
+                float t = (lane < nw) ? sm[lane] : 0.0f;
+                t = warp_sum_all(t);
+                if (lane == 0) sm[0] = rsqrtf((t / (float)d) + post_eps);
+            }
+            __syncthreads();
+            sc_post = sm[0];
+        }
+        if ((d & 3) == 0) {
+            int d4 = d >> 2;
+            f32x4* res4 = (f32x4*)(res + off);
+            f32x4* sv4 = (f32x4*)sv;
+            const f32x4* pnw4 = (const f32x4*)post_norm_w;
+            for (int i = (int)threadIdx.x; i < d4; i += (int)blockDim.x) {
+                f32x4 r0 = res4[i], s0 = sv4[i];
+                if (pnw4) {
+                    f32x4 w = pnw4[i];
+                    s0.x *= sc_post * w.x;
+                    s0.y *= sc_post * w.y;
+                    s0.z *= sc_post * w.z;
+                    s0.w *= sc_post * w.w;
+                }
+                r0.x += s0.x; r0.y += s0.y; r0.z += s0.z; r0.w += s0.w;
+                res4[i] = r0;
+                sv4[i] = r0;
+                ss2 += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+            }
+        } else {
+            for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+                float add_v = post_norm_w ? (sv[i] * sc_post * post_norm_w[i]) : sv[i];
+                float r_v = res[off + i] + add_v;
+                res[off + i] = r_v;
+                sv[i] = r_v;
+                ss2 += r_v * r_v;
+            }
+        }
+    }
+    ss2 = warp_sum(ss2);
+    if (lane == 0) sm[wid] = ss2;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < nw) ? sm[lane] : 0.0f;
+        t = warp_sum_all(t);
+        if (lane == 0) sm[0] = rsqrtf((t / (float)d) + pre_eps);
+    }
+    __syncthreads();
+    float sc2 = sm[0];
+    if (block_in_q_out != nullptr && (d & 31) == 0) {
+        int nb = d >> 5;
+        for (int bi = wid; bi < nb; bi += nw) {
+            int idx = bi * 32 + lane;
+            float xn = sv[idx] * sc2 * (pre_norm_w ? pre_norm_w[idx] : 1.0f);
+            if (block_in_f32_opt != nullptr) block_in_f32_opt[off + idx] = xn;
+            float amax = warp_max_all(xn < 0.0f ? -xn : xn);
+            float dq = amax * (1.0f / 127.0f);
+            float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(xn * id);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            int qsum = warp_sum_i_all(q);
+            int g0 = lane & ~3;
+            int q0 = FERRUM_SHFL(q, g0 + 0), q1 = FERRUM_SHFL(q, g0 + 1), q2 = FERRUM_SHFL(q, g0 + 2), q3 = FERRUM_SHFL(q, g0 + 3);
+            block_q8_1* dst = block_in_q_out + (size_t)b * nb + bi;
+            if ((lane & 3) == 0) dst->qs[lane >> 2] = (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+            if (lane == 0) { dst->d = dq; dst->s = dq * (float)qsum; }
+        }
+    } else if (block_in_f32_opt != nullptr) {
+        for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
+            block_in_f32_opt[off + i] = sv[i] * sc2 * (pre_norm_w ? pre_norm_w[i] : 1.0f);
+        }
+    }
+}
+
 extern "C" __global__ void swiglu_dense_f32_k(
     const float* __restrict__ g_or_gu,
     const float* __restrict__ up_opt,
@@ -3820,7 +6221,7 @@ extern "C" __global__ void swiglu_dense_q8_1_k(
         u = g_or_gu[(size_t)b * 2 * ff + ff + i];
     }
     float v = silu_f(g) * u;
-    h_out[(size_t)b * ff + i] = v;
+    if (h_out) h_out[(size_t)b * ff + i] = v;
     float amax = warp_max_all(v < 0.0f ? -v : v);
     float d = amax * (1.0f / 127.0f);
     float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -4152,7 +6553,8 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     float* __restrict__ out_direct,
     int n_heads, int n_kv_heads, int hd, int pos0, int split_k, int kv_mode, int sel_stride,
     int swa_win, int ring_cap, int ring_base, int non_causal_end,
-    uint64_t tree_depths_packed, uint64_t tree_anc_packed
+    uint64_t tree_depths_packed, uint64_t tree_anc_packed,
+    block_q8_1* __restrict__ out_q_direct
 ) {
     __shared__ float sk_lds[8][256];
     __shared__ float sv_lds[8][256];
@@ -4173,17 +6575,24 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
 
     int sel_n = (sel_pos_all && sel_len_all) ? sel_len_all[b] : -1;
     bool use_sel = (sel_n >= 0);
-    bool use_tree = (!use_sel && non_causal_end <= 0 && tree_anc_packed != 0ULL && b < 8);
-    uint32_t amask = use_tree ? (uint32_t)((tree_anc_packed >> (b * 8)) & 0xffu) : 0u;
-    int tree_anc_pos[8];
+    bool use_tree = (!use_sel && non_causal_end <= 0 && tree_anc_packed != 0ULL && b < 16);
+    int tree_anc_pos[16];
     int n_anc = 0;
     if (use_tree) {
+        uint32_t amask = 0u;
+        int cur = b;
         #pragma unroll
-        for (int jb = 0; jb < 8; ++jb) {
+        for (int hop = 0; hop < 16; ++hop) {
+            amask |= (1u << cur);
+            if (cur == 0) break;
+            cur = (int)((tree_anc_packed >> (cur * 4)) & 0xfu);
+        }
+        #pragma unroll
+        for (int jb = 0; jb < 16; ++jb) {
             if ((amask >> jb) & 1u) tree_anc_pos[n_anc++] = pos0 + jb;
         }
     }
-    int depth_b = use_tree ? (int)((tree_depths_packed >> (b * 8)) & 0xffu) : b;
+    int depth_b = use_tree ? (int)((tree_depths_packed >> (b * 4)) & 0xfu) : b;
     int end_pos = (non_causal_end > 0) ? non_causal_end : (pos0 + depth_b + 1);
     int start_t = (!use_sel && swa_win > 0 && end_pos > swa_win) ? (end_pos - swa_win) : 0;
     int n_pref = use_tree ? ((pos0 > start_t) ? (pos0 - start_t) : 0) : 0;
@@ -4215,40 +6624,52 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     for (int base_idx = i0; base_idx < i1; base_idx += 8) {
         int tile_n = i1 - base_idx;
         if (tile_n > 8) tile_n = 8;
-        for (int s = wid; s < tile_n; s += n_warps) {
-            int idx = base_idx + s;
-            int t = use_sel
-                ? sel_b[idx]
-                : (use_tree ? ((idx < n_pref) ? (start_t + idx) : tree_anc_pos[idx - n_pref]) : (start_t + idx));
-            int phys_pos = (ring_cap > 0)
-                ? (ring_base + (t % ring_cap))
-                : ((page_table[t >> 8] << 8) | (t & 255));
-            if (kv_mode >= 2) {
-                int bb = (kv_mode == 2) ? 22 : 18;
-                size_t rot_stride = (size_t)n_kv_heads * nb_h * bb;
-                const uint8_t* kp = k_cache + (size_t)phys_pos * rot_stride + kvh * nb_h * bb;
-                const uint8_t* vp = v_cache + (size_t)phys_pos * rot_stride + kvh * nb_h * bb;
-                for (int bi = 0; bi < nb_h; ++bi) {
-                    sk_lds[s][bi * 32 + lane] = kv_read_rot_elem(kp + bi * bb, kv_mode, lane);
-                    sv_lds[s][bi * 32 + lane] = kv_read_rot_elem(vp + bi * bb, kv_mode, lane);
-                }
-            } else if (kv_mode == 1) {
-                const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
-                const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
-                for (int d = lane; d < hd; d += 32) {
-                    int bi = d >> 5;
-                    int j = d & 31;
-                    const uint8_t* kblk = kp + bi * 34;
-                    const uint8_t* vblk = vp + bi * 34;
-                    sk_lds[s][d] = f16_to_f32(*(const uint16_t*)kblk) * (float)((const int8_t*)(kblk + 2))[j];
-                    sv_lds[s][d] = f16_to_f32(*(const uint16_t*)vblk) * (float)((const int8_t*)(vblk + 2))[j];
-                }
-            } else {
-                const uint16_t* kp = ((const uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
-                const uint16_t* vp = ((const uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
-                for (int d = lane; d < hd; d += 32) {
-                    sk_lds[s][d] = f16_to_f32(kp[d]);
-                    sv_lds[s][d] = f16_to_f32(vp[d]);
+        if (kv_mode >= 2) {
+            int bb = (kv_mode == 2) ? 22 : 18;
+            size_t rot_stride = (size_t)n_kv_heads * nb_h * bb;
+            int total_blks = tile_n * nb_h;
+            for (int u = wid; u < total_blks; u += n_warps) {
+                int s = u / nb_h;
+                int bi = u - s * nb_h;
+                int idx = base_idx + s;
+                int t = use_sel
+                    ? sel_b[idx]
+                    : (use_tree ? ((idx < n_pref) ? (start_t + idx) : tree_anc_pos[idx - n_pref]) : (start_t + idx));
+                int phys_pos = (ring_cap > 0)
+                    ? (ring_base + (t % ring_cap))
+                    : ((page_table[t >> 8] << 8) | (t & 255));
+                const uint8_t* kp = k_cache + (size_t)phys_pos * rot_stride + (kvh * nb_h + bi) * bb;
+                const uint8_t* vp = v_cache + (size_t)phys_pos * rot_stride + (kvh * nb_h + bi) * bb;
+                sk_lds[s][bi * 32 + lane] = kv_read_rot_elem(kp, kv_mode, lane);
+                sv_lds[s][bi * 32 + lane] = kv_read_rot_elem(vp, kv_mode, lane);
+            }
+        } else {
+            for (int s = wid; s < tile_n; s += n_warps) {
+                int idx = base_idx + s;
+                int t = use_sel
+                    ? sel_b[idx]
+                    : (use_tree ? ((idx < n_pref) ? (start_t + idx) : tree_anc_pos[idx - n_pref]) : (start_t + idx));
+                int phys_pos = (ring_cap > 0)
+                    ? (ring_base + (t % ring_cap))
+                    : ((page_table[t >> 8] << 8) | (t & 255));
+                if (kv_mode == 1) {
+                    const uint8_t* kp = k_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
+                    const uint8_t* vp = v_cache + (size_t)phys_pos * q8_stride + kvh * nb_h * 34;
+                    for (int d = lane; d < hd; d += 32) {
+                        int bi = d >> 5;
+                        int j = d & 31;
+                        const uint8_t* kblk = kp + bi * 34;
+                        const uint8_t* vblk = vp + bi * 34;
+                        sk_lds[s][d] = f16_to_f32(*(const uint16_t*)kblk) * (float)((const int8_t*)(kblk + 2))[j];
+                        sv_lds[s][d] = f16_to_f32(*(const uint16_t*)vblk) * (float)((const int8_t*)(vblk + 2))[j];
+                    }
+                } else {
+                    const uint16_t* kp = ((const uint16_t*)k_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+                    const uint16_t* vp = ((const uint16_t*)v_cache) + (size_t)phys_pos * kv_dim + kvh * hd;
+                    for (int d = lane; d < hd; d += 32) {
+                        sk_lds[s][d] = f16_to_f32(kp[d]);
+                        sv_lds[s][d] = f16_to_f32(vp[d]);
+                    }
                 }
             }
         }
@@ -4278,10 +6699,8 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
         __syncthreads();
     }
 
-    if (kv_mode >= 2 && split_k == 1) {
-        // Accumulator lives in rotated V space: stage per-warp into LDS
-        // (8 tile rows, so warps go in waves of 8), unrotate, then apply
-        // gate in original space. All warps join the barriers.
+    if (kv_mode >= 2 && split_k == 1 && hd != 256 && hd != 128) {
+        // Fallback for non-128/256 head_dim: stage per-warp into LDS (waves of 8), unrotate, apply gate.
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         for (int base_wid = 0; base_wid < n_warps; base_wid += 8) {
             __syncthreads();
@@ -4307,8 +6726,41 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
     if (!valid_h) return;
     if (split_k == 1) {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (kv_mode >= 2 && hd == 256) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) acc[k] *= inv_l;
+            kv_unrotate_reg8(acc, lane);
+            inv_l = 1.0f;
+        } else if (kv_mode >= 2 && hd == 128) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[k] *= inv_l;
+            kv_unrotate_reg4(acc, lane);
+            inv_l = 1.0f;
+        }
         float* od = out_direct + ((size_t)b * n_heads + h) * hd;
         const float* gd = gate_all ? (gate_all + ((size_t)b * n_heads + h) * hd) : nullptr;
+        if (out_q_direct != nullptr && (hd & 31) == 0 && hd <= 256) {
+            block_q8_1* oq_base = out_q_direct + ((size_t)b * n_heads + h) * nb_h;
+            for (int k = 0; k < nb_h && k < 8; ++k) {
+                int d = k * 32 + lane;
+                float gm = gd ? sigmoid_f(gd[d]) : 1.0f;
+                float v = acc[k] * inv_l * gm;
+                od[d] = v;
+                float amax = warp_max_all(v < 0.0f ? -v : v);
+                float dq = amax * (1.0f / 127.0f);
+                float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(v * id);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                int qsum = warp_sum_i_all(q);
+                int g0 = lane & ~3;
+                int q0 = FERRUM_SHFL(q, g0 + 0), q1 = FERRUM_SHFL(q, g0 + 1), q2 = FERRUM_SHFL(q, g0 + 2), q3 = FERRUM_SHFL(q, g0 + 3);
+                block_q8_1* dst = oq_base + k;
+                if ((lane & 3) == 0) dst->qs[lane >> 2] = (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+                if (lane == 0) { dst->d = dq; dst->s = dq * (float)qsum; }
+            }
+            return;
+        }
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             int d = k * 32 + lane;
@@ -4364,20 +6816,32 @@ extern "C" __global__ void gqa_splitk_reduce_gate_k(
     }
     float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
     if (kv_mode >= 2) {
-        __shared__ float abuf[256];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int d = k * 32 + lane;
-            if (k < per_lane && d < hd) abuf[d] = acc[k] * inv_l;
+        if (hd == 256) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) acc[k] *= inv_l;
+            kv_unrotate_reg8(acc, lane);
+            inv_l = 1.0f;
+        } else if (hd == 128) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) acc[k] *= inv_l;
+            kv_unrotate_reg4(acc, lane);
+            inv_l = 1.0f;
+        } else {
+            __shared__ float abuf[256];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int d = k * 32 + lane;
+                if (k < per_lane && d < hd) abuf[d] = acc[k] * inv_l;
+            }
+            __syncwarp();
+            kv_unrotate_buf(abuf, hd, lane);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                int d = k * 32 + lane;
+                if (k < per_lane && d < hd) acc[k] = abuf[d];
+            }
+            inv_l = 1.0f;
         }
-        __syncwarp();
-        kv_unrotate_buf(abuf, hd, lane);
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            int d = k * 32 + lane;
-            if (k < per_lane && d < hd) acc[k] = abuf[d];
-        }
-        inv_l = 1.0f;
     }
     float* od = out + ((size_t)b * n_heads + h) * hd;
     const float* gd = gate_all ? (gate_all + ((size_t)b * n_heads + h) * hd) : nullptr;
@@ -4436,7 +6900,8 @@ extern "C" __global__ void argmax_stage1_k(
     const float* __restrict__ logits,
     float* __restrict__ part_v,
     uint32_t* __restrict__ part_i,
-    int vocab, int n_blocks, int b_cnt
+    int vocab, int n_blocks, int b_cnt,
+    float logit_scale, float softcap
 ) {
     int blk = blockIdx.x;
     int b = blockIdx.y;
@@ -4447,6 +6912,8 @@ extern "C" __global__ void argmax_stage1_k(
     int stride = n_blocks * blockDim.x;
     for (int i = blk * blockDim.x + threadIdx.x; i < vocab; i += stride) {
         float v = row[i];
+        if (logit_scale != 1.0f) v *= logit_scale;
+        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
         if (v > bv) { bv = v; bi = (uint32_t)i; }
     }
     __shared__ float smv[8];
@@ -4532,11 +6999,12 @@ extern "C" __global__ void topk_stage1_k(
     const float* __restrict__ logits,
     float* __restrict__ part_val,
     uint32_t* __restrict__ part_id,
-    int vocab, int chunk_sz, int n_blk, int k, int b_cnt
+    int vocab, int chunk_sz, int n_blk, int k, int b_cnt,
+    float logit_scale, float softcap
 ) {
-    __shared__ float s_val[4096];
     __shared__ float wv[8];
     __shared__ int wi[8];
+    __shared__ int s_win_j;
 
     int blk = (int)blockIdx.x;
     int b = (int)blockIdx.y;
@@ -4551,11 +7019,23 @@ extern "C" __global__ void topk_stage1_k(
     if (cnt < 0) cnt = 0;
 
     const float* row = logits + (size_t)b * vocab;
-    for (int j = tid; j < cnt; j += 256) {
-        float v = row[base + j];
-        s_val[j] = (v == v && v > -1e30f) ? v : -1e30f;
+    float rv[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        int j = tid + m * 256;
+        if (j < cnt) {
+            float v = row[base + j];
+            if (v == v && v > -1e30f) {
+                if (logit_scale != 1.0f) v *= logit_scale;
+                if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+                rv[m] = (v == v && v > -1e30f) ? v : -1e30f;
+            } else {
+                rv[m] = -1e30f;
+            }
+        } else {
+            rv[m] = -3.4e38f;
+        }
     }
-    __syncthreads();
 
     float* out_v = part_val + ((size_t)b * n_blk + blk) * k;
     uint32_t* out_i = part_id + ((size_t)b * n_blk + blk) * k;
@@ -4570,12 +7050,15 @@ extern "C" __global__ void topk_stage1_k(
         }
         float bv = -3.4e38f;
         int bj = -1;
-        for (int j = tid; j < cnt; j += 256) {
-            float v = s_val[j];
-            if (v < -1e35f) continue;
-            if (bj < 0 || v > bv || (v == bv && j < bj)) {
-                bv = v;
-                bj = j;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            int j = tid + m * 256;
+            if (j < cnt) {
+                float v = rv[m];
+                if (v >= -1e35f && (bj < 0 || v > bv || (v == bv && j < bj))) {
+                    bv = v;
+                    bj = j;
+                }
             }
         }
         #pragma unroll
@@ -4605,14 +7088,22 @@ extern "C" __global__ void topk_stage1_k(
                 if (bj >= 0) {
                     out_v[r] = bv;
                     out_i[r] = (uint32_t)(base + bj);
-                    s_val[bj] = -3.4e38f;
                 } else {
                     out_v[r] = -3.4e38f;
                     out_i[r] = 0xffffffffu;
                 }
+                s_win_j = bj;
             }
         }
         __syncthreads();
+        int win_j = s_win_j;
+        if (win_j >= 0 && (win_j & 255) == tid) {
+            int wm = win_j >> 8;
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (m == wm) rv[m] = -3.4e38f;
+            }
+        }
     }
 }
 
@@ -4622,11 +7113,10 @@ extern "C" __global__ void topk_stage2_k(
     topk_pair_t* __restrict__ out_pairs,
     int total_cands, int k, int b_cnt
 ) {
-    __shared__ float s_val[4096];
-    __shared__ uint32_t s_id[4096];
     __shared__ float wv[8];
     __shared__ uint32_t wid_arr[8];
     __shared__ int wpos[8];
+    __shared__ int s_win_j;
 
     int b = (int)blockIdx.x;
     if (b >= b_cnt) return;
@@ -4636,25 +7126,34 @@ extern "C" __global__ void topk_stage2_k(
 
     const float* pv = part_val + (size_t)b * total_cands;
     const uint32_t* pi = part_id + (size_t)b * total_cands;
-    for (int j = tid; j < total_cands; j += 256) {
-        s_val[j] = pv[j];
-        s_id[j] = pi[j];
+    float rv[16];
+    uint32_t ri[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        int j = tid + m * 256;
+        if (j < total_cands) {
+            rv[m] = pv[j];
+            ri[m] = pi[j];
+        } else {
+            rv[m] = -3.4e38f;
+            ri[m] = 0xffffffffu;
+        }
     }
-    __syncthreads();
 
     topk_pair_t* dst = out_pairs + (size_t)b * k;
     for (int r = 0; r < k; ++r) {
         float bv = -3.4e38f;
         uint32_t bid = 0xffffffffu;
         int bj = -1;
-        for (int j = tid; j < total_cands; j += 256) {
-            uint32_t cid = s_id[j];
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            uint32_t cid = ri[m];
             if (cid == 0xffffffffu) continue;
-            float v = s_val[j];
+            float v = rv[m];
             if (bj < 0 || v > bv || (v == bv && cid < bid)) {
                 bv = v;
                 bid = cid;
-                bj = j;
+                bj = tid + m * 256;
             }
         }
         #pragma unroll
@@ -4688,13 +7187,21 @@ extern "C" __global__ void topk_stage2_k(
             if (lane == 0) {
                 dst[r].id = (bid != 0xffffffffu) ? bid : 0u;
                 dst[r].val = bv;
-                if (bj >= 0) {
-                    s_id[bj] = 0xffffffffu;
-                    s_val[bj] = -3.4e38f;
-                }
+                s_win_j = bj;
             }
         }
         __syncthreads();
+        int win_j = s_win_j;
+        if (win_j >= 0 && (win_j & 255) == tid) {
+            int wm = win_j >> 8;
+            #pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                if (m == wm) {
+                    ri[m] = 0xffffffffu;
+                    rv[m] = -3.4e38f;
+                }
+            }
+        }
     }
 }
 
@@ -5151,7 +7658,7 @@ struct FERRUM_ALIGN(8) LayerKvDesc {
 };
 
 // 1-launch multi-layer KV cache & DFlash2 tap compaction after non-contiguous tree acceptance.
-// Grid: `(n_layers + 1, 1, 1)`, block: `128`. `src_map_packed` byte `m` holds source batch index `bm` (`m = 1..n_compact-1`).
+// Grid: `(n_layers + 1, 1, 1)`, block: `128`. `src_map_packed` nibble `m` holds source batch index `bm` (`m = 1..n_compact-1`, up to 16).
 extern "C" __global__ void compact_tree_kv_taps_k(
     const LayerKvDesc* __restrict__ layers,
     const int* __restrict__ page_table,
@@ -5163,7 +7670,7 @@ extern "C" __global__ void compact_tree_kv_taps_k(
     if (li == n_layers) {
         if (!feat_dev || feat_cols <= 0) return;
         for (int m = 1; m < n_compact; ++m) {
-            int bm = (int)((src_map_packed >> (m * 8)) & 0xffu);
+            int bm = (int)((src_map_packed >> (m * 4)) & 0xfu);
             if (bm == m) continue;
             float* dst = feat_dev + (size_t)m * feat_cols;
             const float* src = feat_dev + (size_t)bm * feat_cols;
@@ -5175,7 +7682,7 @@ extern "C" __global__ void compact_tree_kv_taps_k(
     LayerKvDesc ld = layers[li];
     if (!ld.k_pool || !ld.v_pool || ld.kv_row_bytes <= 0) return;
     for (int m = 1; m < n_compact; ++m) {
-        int bm = (int)((src_map_packed >> (m * 8)) & 0xffu);
+        int bm = (int)((src_map_packed >> (m * 4)) & 0xfu);
         if (bm == m) continue;
         int src_p = pos0 + bm;
         int dst_p = pos0 + m;
@@ -5849,9 +8356,39 @@ struct Kernels {
     gemm_iq4_xs_wmma_fp8: *mut core::ffi::c_void,
     gemm_q4_k_wmma_iu8: *mut core::ffi::c_void,
     gemm_q4_k_wmma_fp8: *mut core::ffi::c_void,
+    /// N32 iu8 WMMA for the new formats: [IQ3_S, Q3_K, IQ2_XXS, Q6_K].
+    gemm_wmma_n32_ext: [*mut core::ffi::c_void; 4],
+    /// N16 iu8 WMMA: [IQ4_XS, Q4_K, IQ3_S, Q3_K, IQ2_XXS, Q6_K].
+    gemm_wmma_n16: [*mut core::ffi::c_void; 6],
     wmma_splitk_reduce: *mut core::ffi::c_void,
     gemm_q4_k: *mut core::ffi::c_void,
     gemm_q4_k_b1_lds: *mut core::ffi::c_void,
+    gemm_iq3_s_b1_lds: *mut core::ffi::c_void,
+    gemm_q3_k_b1_lds: *mut core::ffi::c_void,
+    gemm_iq2_xxs_b1_lds: *mut core::ffi::c_void,
+    gemm_q6_k_b1_lds: *mut core::ffi::c_void,
+    gemm_zm_b8_lds: [*mut core::ffi::c_void; 4],
+    gemm_zm_b8_sk_lds: [*mut core::ffi::c_void; 4],
+    gemm_zm_b16_lds: [*mut core::ffi::c_void; 4],
+    #[allow(dead_code)]
+    multi4_zm_b1_lds: [*mut core::ffi::c_void; 2],
+    multi4_zm_b8_lds: [*mut core::ffi::c_void; 2],
+    multi4_zm_b16_lds: [*mut core::ffi::c_void; 2],
+    #[allow(dead_code)]
+    multi4_zm_wmma_n16: [*mut core::ffi::c_void; 2],
+    multi4_splitk_reduce: *mut core::ffi::c_void,
+    ffn_gu_swiglu_iq3_s_b1_lds: *mut core::ffi::c_void,
+    ffn_gu_swiglu_q3_k_b1_lds: *mut core::ffi::c_void,
+    ffn_gu_swiglu_iq2_xxs_b1_lds: *mut core::ffi::c_void,
+    ffn_gu_zm_b8_lds: [*mut core::ffi::c_void; 3],
+    ffn_gu_zm_b16_lds: [*mut core::ffi::c_void; 3],
+    #[allow(dead_code)]
+    ffn_gu_zm_wmma_n16: [*mut core::ffi::c_void; 3],
+    ffn_gu_q8_zm_wmma_n16: [*mut core::ffi::c_void; 3],
+    ffn_gu_q8_zm_b16_soa: [*mut core::ffi::c_void; 3],
+    ffn_gu_q8_zm_b8_soa: [*mut core::ffi::c_void; 3],
+    gu2_zm_wmma_n16: [*mut core::ffi::c_void; 3],
+    gu2_splitk_swiglu_q8_1: *mut core::ffi::c_void,
     gemm_q4_k_row1: *mut core::ffi::c_void,
     gemm_q4_k_mmq_b4: *mut core::ffi::c_void,
     gemm_q4_k_b8: *mut core::ffi::c_void,
@@ -5923,6 +8460,7 @@ struct Kernels {
     qkv_prep_imrope_kv: *mut core::ffi::c_void,
     qkv_prep_std_kv: *mut core::ffi::c_void,
     rms_norm_residual_add: *mut core::ffi::c_void,
+    rms_norm_res_add_prenorm_q8_1: *mut core::ffi::c_void,
     swiglu_dense_f32: *mut core::ffi::c_void,
     swiglu_dense_q8_1: *mut core::ffi::c_void,
     qsa_write_raw: *mut core::ffi::c_void,
@@ -6200,19 +8738,22 @@ fn prefill_path_effective(backend_tag: &str, arch: &str) -> crate::auto_tune::Pr
 // wmma_split_k, with FERRUM_WMMA=0 / FERRUM_PREFILL_PATH=dp4a opt-out.
 
 fn choose_gqa_split_k(eff_attend: usize, base_ctas: usize, max_sk: usize) -> usize {
-    if max_sk <= 1 || eff_attend < 32 {
+    let min_chunk = if base_ctas >= 8 { 128 } else if base_ctas >= 4 { 64 } else { 16 };
+    if max_sk <= 1 || eff_attend < min_chunk * 2 {
         return 1;
     }
-    let by_len = ((eff_attend + 15) / 16).min(max_sk);
+    let by_len = (eff_attend / min_chunk).max(1).min(max_sk);
     let need_occ = ((64 + base_ctas.max(1) - 1) / base_ctas.max(1)).min(by_len);
-    let base_sk = if eff_attend >= 512 {
-        16.min(max_sk)
+    let base_sk = if base_ctas >= 64 {
+        1
+    } else if eff_attend >= 512 {
+        (128 / base_ctas.max(1)).clamp(2, 16).min(max_sk)
     } else if eff_attend >= 256 {
-        8.min(max_sk)
+        (64 / base_ctas.max(1)).clamp(2, 8).min(max_sk)
     } else {
         1
     };
-    need_occ.max(base_sk).max(1)
+    need_occ.max(base_sk.min(by_len)).max(1)
 }
 
 unsafe impl Send for GpuStreamPlan {}
@@ -6315,9 +8856,101 @@ impl GpuStreamPlan {
             gemm_iq4_xs_wmma_fp8: get_k("q4_gemm_iq4_xs_wmma_fp8")?,
             gemm_q4_k_wmma_iu8: get_k("q4_gemm_q4_k_wmma_iu8")?,
             gemm_q4_k_wmma_fp8: get_k("q4_gemm_q4_k_wmma_fp8")?,
+            gemm_wmma_n32_ext: [
+                get_k("q4_gemm_iq3_s_wmma_iu8")?,
+                get_k("q4_gemm_q3_k_wmma_iu8")?,
+                get_k("q4_gemm_iq2_xxs_wmma_iu8")?,
+                get_k("q4_gemm_q6_k_wmma_iu8")?,
+            ],
+            gemm_wmma_n16: [
+                get_k("q4_gemm_iq4_xs_wmma_n16_iu8")?,
+                get_k("q4_gemm_q4_k_wmma_n16_iu8")?,
+                get_k("q4_gemm_iq3_s_wmma_n16_iu8")?,
+                get_k("q4_gemm_q3_k_wmma_n16_iu8")?,
+                get_k("q4_gemm_iq2_xxs_wmma_n16_iu8")?,
+                get_k("q4_gemm_q6_k_wmma_n16_iu8")?,
+            ],
             wmma_splitk_reduce: get_k("wmma_splitk_reduce")?,
             gemm_q4_k: get_k("q4_gemm_q4_k")?,
             gemm_q4_k_b1_lds: get_k("q4_gemm_q4_k_b1_lds")?,
+            gemm_iq3_s_b1_lds: get_k("q4_gemm_iq3_s_b1_lds")?,
+            gemm_q3_k_b1_lds: get_k("q4_gemm_q3_k_b1_lds")?,
+            gemm_iq2_xxs_b1_lds: get_k("q4_gemm_iq2_xxs_b1_lds")?,
+            gemm_q6_k_b1_lds: get_k("q4_gemm_q6_k_b1_lds")?,
+            gemm_zm_b8_lds: [
+                get_k("q4_gemm_iq3_s_b8_lds")?,
+                get_k("q4_gemm_q3_k_b8_lds")?,
+                get_k("q4_gemm_iq2_xxs_b8_lds")?,
+                get_k("q4_gemm_q6_k_b8_lds")?,
+            ],
+            gemm_zm_b8_sk_lds: [
+                get_k("q4_gemm_iq3_s_b8_sk_lds")?,
+                get_k("q4_gemm_q3_k_b8_sk_lds")?,
+                get_k("q4_gemm_iq2_xxs_b8_sk_lds")?,
+                get_k("q4_gemm_q6_k_b8_sk_lds")?,
+            ],
+            gemm_zm_b16_lds: [
+                get_k("q4_gemm_iq3_s_b16_lds")?,
+                get_k("q4_gemm_q3_k_b16_lds")?,
+                get_k("q4_gemm_iq2_xxs_b16_lds")?,
+                get_k("q4_gemm_q6_k_b16_lds")?,
+            ],
+            multi4_zm_b1_lds: [
+                get_k("q4_multi4_iq3_s_b1_lds")?,
+                get_k("q4_multi4_q3_k_b1_lds")?,
+            ],
+            multi4_zm_b8_lds: [
+                get_k("q4_multi4_iq3_s_b8_lds")?,
+                get_k("q4_multi4_q3_k_b8_lds")?,
+            ],
+            multi4_zm_b16_lds: [
+                get_k("q4_multi4_iq3_s_b16_lds")?,
+                get_k("q4_multi4_q3_k_b16_lds")?,
+            ],
+            multi4_zm_wmma_n16: [
+                get_k("q4_multi4_iq3_s_wmma_n16_iu8")?,
+                get_k("q4_multi4_q3_k_wmma_n16_iu8")?,
+            ],
+            multi4_splitk_reduce: get_k("multi4_splitk_reduce")?,
+            ffn_gu_swiglu_iq3_s_b1_lds: get_k("q4_ffn_gate_up_swiglu_iq3_s_b1_lds")?,
+            ffn_gu_swiglu_q3_k_b1_lds: get_k("q4_ffn_gate_up_swiglu_q3_k_b1_lds")?,
+            ffn_gu_swiglu_iq2_xxs_b1_lds: get_k("q4_ffn_gate_up_swiglu_iq2_xxs_b1_lds")?,
+            ffn_gu_zm_b8_lds: [
+                get_k("q4_ffn_gate_up_swiglu_iq3_s_b8_lds")?,
+                get_k("q4_ffn_gate_up_swiglu_q3_k_b8_lds")?,
+                get_k("q4_ffn_gate_up_swiglu_iq2_xxs_b8_lds")?,
+            ],
+            ffn_gu_zm_b16_lds: [
+                get_k("q4_ffn_gate_up_swiglu_iq3_s_b16_lds")?,
+                get_k("q4_ffn_gate_up_swiglu_q3_k_b16_lds")?,
+                get_k("q4_ffn_gate_up_swiglu_iq2_xxs_b16_lds")?,
+            ],
+            ffn_gu_zm_wmma_n16: [
+                get_k("q4_ffn_gate_up_swiglu_iq3_s_wmma_n16_iu8")?,
+                get_k("q4_ffn_gate_up_swiglu_q3_k_wmma_n16_iu8")?,
+                get_k("q4_ffn_gate_up_swiglu_iq2_xxs_wmma_n16_iu8")?,
+            ],
+            ffn_gu_q8_zm_wmma_n16: [
+                get_k("q4_ffn_gu_q8_iq3_s_wmma_n16_iu8")?,
+                get_k("q4_ffn_gu_q8_q3_k_wmma_n16_iu8")?,
+                get_k("q4_ffn_gu_q8_iq2_xxs_wmma_n16_iu8")?,
+            ],
+            ffn_gu_q8_zm_b16_soa: [
+                get_k("q4_ffn_gu_q8_iq3_s_b16_soa")?,
+                get_k("q4_ffn_gu_q8_q3_k_b16_soa")?,
+                get_k("q4_ffn_gu_q8_iq2_xxs_b16_soa")?,
+            ],
+            ffn_gu_q8_zm_b8_soa: [
+                get_k("q4_ffn_gu_q8_iq3_s_b8_soa")?,
+                get_k("q4_ffn_gu_q8_q3_k_b8_soa")?,
+                get_k("q4_ffn_gu_q8_iq2_xxs_b8_soa")?,
+            ],
+            gu2_zm_wmma_n16: [
+                get_k("q4_gu2_iq3_s_wmma_n16_iu8")?,
+                get_k("q4_gu2_q3_k_wmma_n16_iu8")?,
+                get_k("q4_gu2_iq2_xxs_wmma_n16_iu8")?,
+            ],
+            gu2_splitk_swiglu_q8_1: get_k("gu2_splitk_swiglu_q8_1_k")?,
             gemm_q4_k_row1: get_k("q4_gemm_q4_k_row1")?,
             gemm_q4_k_mmq_b4: get_k("q4_gemm_q4_k_mmq_b4")?,
             gemm_q4_k_b8: get_k("q4_gemm_q4_k_b8")?,
@@ -6389,6 +9022,7 @@ impl GpuStreamPlan {
             qkv_prep_imrope_kv: get_k("qkv_prep_imrope_kv_k")?,
             qkv_prep_std_kv: get_k("qkv_prep_std_kv_k")?,
             rms_norm_residual_add: get_k("rms_norm_residual_add_k")?,
+            rms_norm_res_add_prenorm_q8_1: get_k("rms_norm_res_add_prenorm_q8_1_k")?,
             swiglu_dense_f32: get_k("swiglu_dense_f32_k")?,
             swiglu_dense_q8_1: get_k("swiglu_dense_q8_1_k")?,
             qsa_write_raw: get_k("qsa_write_raw_k")?,
@@ -6796,11 +9430,12 @@ impl GpuStreamPlan {
         };
         let total_vram = rocm.total_vram();
         let free_vram = rocm.free_vram();
+        let dense_drafter_exact = cfg.n_experts == 0 && (1024..1792).contains(&vram_reserve_mb);
         let eff_reserve = crate::model::compute_effective_vram_reserve_bytes(
             total_vram,
             vram_reserve_mb,
             ext_wddm_bytes,
-            exact_override,
+            exact_override || dense_drafter_exact,
         );
         let req_reserve = vram_reserve_mb.saturating_mul(1024 * 1024);
         let already_hip = total_vram.saturating_sub(free_vram).max(state_bytes_total);
@@ -6812,7 +9447,16 @@ impl GpuStreamPlan {
             .tensors
             .keys()
             .filter(|nm| !nm.contains("per_layer_token_embd") && tensor_needed_for_shard(nm, full_cfg.n_layers, full_cfg.n_nextn_layers, shard, tied_output))
-            .map(|nm| (crate::model::priority_tier_with_tied(nm, tied_output), crate::model::layer_index_of(nm), nm.clone()))
+            .map(|nm| {
+                // On non-nextn models with >40 trunk layers (e.g. 52-layer Muse-Glimmer),
+                // `blk.40.*` is a regular trunk layer, not MTP nextn.
+                let tier = if full_cfg.n_nextn_layers == 0 && !nm.contains("nextn") && nm.starts_with("blk.40.") {
+                    if nm.contains("_exps") { 4 } else { 1 }
+                } else {
+                    crate::model::priority_tier_with_tied(nm, tied_output)
+                };
+                (tier, crate::model::layer_index_of(nm), nm.clone())
+            })
             .collect();
         names.sort();
 
@@ -7800,13 +10444,13 @@ impl GpuStreamPlan {
     }
 
     fn compact_tree_kv_and_taps_unlocked(&self, rocm: &dyn StreamGpuDevice, slot_id: usize, pos0: usize, accepted_b: &[usize]) {
-        let n_compact = accepted_b.len().min(8);
+        let n_compact = accepted_b.len().min(16);
         if n_compact <= 1 {
             return;
         }
         let mut src_map = 0u64;
         for (m, &bm) in accepted_b.iter().take(n_compact).enumerate() {
-            src_map |= ((bm & 0xff) as u64) << (m * 8);
+            src_map |= ((bm & 0xf) as u64) << (m * 4);
         }
         let (feat_dev, feat_cols) = {
             let g = self.dflash_taps.lock().unwrap();
@@ -7918,14 +10562,26 @@ impl GpuStreamPlan {
             wmma_opt_out(),
         );
         if wmode != WmmaMode::Off && !x_q8.is_null() {
-            let wfn = match (w.qtype, wmode) {
-                (GgmlType::IQ4XS, WmmaMode::Iu8) => Some(self.k.gemm_iq4_xs_wmma_iu8),
-                (GgmlType::IQ4XS, WmmaMode::Fp8) => Some(self.k.gemm_iq4_xs_wmma_fp8),
-                (GgmlType::Q4K, WmmaMode::Iu8) => Some(self.k.gemm_q4_k_wmma_iu8),
-                (GgmlType::Q4K, WmmaMode::Fp8) => Some(self.k.gemm_q4_k_wmma_fp8),
+            let plan = wmma_plan(w.rows, w.cols, b_cnt, w.qtype);
+            let tile = plan.map(|p| p.0).unwrap_or(32);
+            let wfn = match (w.qtype, wmode, tile) {
+                (GgmlType::IQ4XS, WmmaMode::Iu8, 32) => Some(self.k.gemm_iq4_xs_wmma_iu8),
+                (GgmlType::IQ4XS, WmmaMode::Fp8, 32) => Some(self.k.gemm_iq4_xs_wmma_fp8),
+                (GgmlType::Q4K, WmmaMode::Iu8, 32) => Some(self.k.gemm_q4_k_wmma_iu8),
+                (GgmlType::Q4K, WmmaMode::Fp8, 32) => Some(self.k.gemm_q4_k_wmma_fp8),
+                (GgmlType::IQ4XS, WmmaMode::Iu8, 16) => Some(self.k.gemm_wmma_n16[0]),
+                (GgmlType::Q4K, WmmaMode::Iu8, 16) => Some(self.k.gemm_wmma_n16[1]),
+                (GgmlType::IQ3S, WmmaMode::Iu8, 32) => Some(self.k.gemm_wmma_n32_ext[0]),
+                (GgmlType::Q3K, WmmaMode::Iu8, 32) => Some(self.k.gemm_wmma_n32_ext[1]),
+                (GgmlType::IQ2XXS, WmmaMode::Iu8, 32) => Some(self.k.gemm_wmma_n32_ext[2]),
+                (GgmlType::Q6K, WmmaMode::Iu8, 32) => Some(self.k.gemm_wmma_n32_ext[3]),
+                (GgmlType::IQ3S, WmmaMode::Iu8, 16) => Some(self.k.gemm_wmma_n16[2]),
+                (GgmlType::Q3K, WmmaMode::Iu8, 16) => Some(self.k.gemm_wmma_n16[3]),
+                (GgmlType::IQ2XXS, WmmaMode::Iu8, 16) => Some(self.k.gemm_wmma_n16[4]),
+                (GgmlType::Q6K, WmmaMode::Iu8, 16) => Some(self.k.gemm_wmma_n16[5]),
                 _ => None,
             };
-            if let (Some(wfn), Some(split)) = (wfn, wmma_split_k(w.rows, w.cols, b_cnt, w.qtype == GgmlType::Q4K)) {
+            if let (Some(wfn), Some((_, split))) = (wfn, plan) {
                 let mut wp = w.ptr;
                 let mut xp = x_q8;
                 let mut yp = y;
@@ -7946,8 +10602,13 @@ impl GpuStreamPlan {
                     &mut os as *mut _ as *mut _,
                     &mut sk as *mut _ as *mut _,
                 ];
-                let gx = ((w.rows + 63) / 64) as u32;
-                let gy = ((b_cnt + 31) / 32) as u32;
+                let m_tile = if matches!(w.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS | GgmlType::Q6K) && tile == 16 {
+                    32
+                } else {
+                    64
+                };
+                let gx = ((w.rows + m_tile - 1) / m_tile) as u32;
+                let gy = ((b_cnt + tile - 1) / tile) as u32;
                 let _ = rocm.raw_launch(wfn, gx, gy, split as u32, 128, 1, 1, 0, &mut ps);
                 if split > 1 {
                     let mut rps: [*mut core::ffi::c_void; 6] = [
@@ -8010,6 +10671,12 @@ impl GpuStreamPlan {
             GgmlType::Q6K => {
                 if w.rows >= 65536 && w.cols <= 2048 {
                     (self.k.lm_head_q6_k_lds, true, ((w.rows + 7) / 8) as u32, ((b_cnt + 3) / 4) as u32, 256u32)
+                } else if b_cnt == 1 && w.cols % 256 == 0 && w.cols <= 20480 && w.rows > 256 {
+                    (self.k.gemm_q6_k_b1_lds, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
+                } else if w.cols % 256 == 0 && b_cnt >= 9 {
+                    (self.k.gemm_zm_b16_lds[3], true, ((w.rows + 15) / 16) as u32, ((b_cnt + 15) / 16) as u32, 256u32)
+                } else if w.cols % 256 == 0 && b_cnt >= 2 {
+                    (self.k.gemm_zm_b8_lds[3], true, ((w.rows + 15) / 16) as u32, ((b_cnt + 7) / 8) as u32, 256u32)
                 } else if use_b8 {
                     (self.k.gemm_q6_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
                 } else {
@@ -8033,6 +10700,76 @@ impl GpuStreamPlan {
                 }
             }
             GgmlType::F16 => (self.k.gemm_f16, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32),
+            qt @ (GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS) if w.cols % 256 == 0 => {
+                let zi = match qt { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+                let zm_b8_sk = {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| std::env::var("FERRUM_ZM_B8_SK").ok().as_deref() != Some("0"))
+                };
+                if zm_b8_sk
+                    && (2..=8).contains(&b_cnt)
+                    && w.cols >= 16384
+                    && w.rows <= 8192
+                    && is_gfx120x(rocm.arch_tag())
+                    && !self.sc.wmma_part.is_null()
+                    && !x_q8.is_null()
+                {
+                    let sk = if (w.cols >> 8) % 6 == 0 && 3 * b_cnt * w.rows <= WMMA_PART_ELEMS {
+                        3usize
+                    } else if 2 * b_cnt * w.rows <= WMMA_PART_ELEMS {
+                        2usize
+                    } else {
+                        1usize
+                    };
+                    if sk > 1 {
+                        let mut wp = w.ptr;
+                        let mut xp = x_q8;
+                        let mut yp = y;
+                        let mut pp = self.sc.wmma_part;
+                        let mut c = w.cols as i32;
+                        let mut r = w.rows as i32;
+                        let mut bc = b_cnt as i32;
+                        let mut os = out_stride as i32;
+                        let mut ski = sk as i32;
+                        let mut ps: [*mut core::ffi::c_void; 9] = [
+                            &mut wp as *mut _ as *mut _,
+                            &mut xp as *mut _ as *mut _,
+                            &mut yp as *mut _ as *mut _,
+                            &mut pp as *mut _ as *mut _,
+                            &mut c as *mut _ as *mut _,
+                            &mut r as *mut _ as *mut _,
+                            &mut bc as *mut _ as *mut _,
+                            &mut os as *mut _ as *mut _,
+                            &mut ski as *mut _ as *mut _,
+                        ];
+                        let gx = ((w.rows + 15) / 16) as u32;
+                        let _ = rocm.raw_launch(self.k.gemm_zm_b8_sk_lds[zi], gx, 1, sk as u32, 256, 1, 1, 0, &mut ps);
+                        let mut rps: [*mut core::ffi::c_void; 6] = [
+                            &mut pp as *mut _ as *mut _,
+                            &mut yp as *mut _ as *mut _,
+                            &mut r as *mut _ as *mut _,
+                            &mut bc as *mut _ as *mut _,
+                            &mut os as *mut _ as *mut _,
+                            &mut ski as *mut _ as *mut _,
+                        ];
+                        let total = (w.rows * b_cnt) as u32;
+                        let _ = rocm.raw_launch(self.k.wmma_splitk_reduce, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps);
+                        return;
+                    }
+                }
+                if b_cnt == 1 && w.cols <= 20480 && w.rows > 256 {
+                    let k1 = match zi {
+                        0 => self.k.gemm_iq3_s_b1_lds,
+                        1 => self.k.gemm_q3_k_b1_lds,
+                        _ => self.k.gemm_iq2_xxs_b1_lds,
+                    };
+                    (k1, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
+                } else if b_cnt >= 9 {
+                    (self.k.gemm_zm_b16_lds[zi], true, ((w.rows + 15) / 16) as u32, ((b_cnt + 15) / 16) as u32, 256u32)
+                } else {
+                    (self.k.gemm_zm_b8_lds[zi], true, ((w.rows + 15) / 16) as u32, ((b_cnt + 7) / 8) as u32, 256u32)
+                }
+            }
             qt if qt.is_generic() && w.cols % 256 == 0 => {
                 // Generic formats cap at the b16 tile (no b32 dispatch).
                 let gi = gen_index(qt).unwrap();
@@ -8159,6 +10896,170 @@ impl GpuStreamPlan {
             eprintln!("ferrum-debug-multi4 cols={} rows=[{},{},{},{}] b={} gx={} gy={} bx={} mapped=[{:?}] w=[{:p},{:p},{:p},{:p}] y=[{:p},{:p},{:p},{:p}] xq={:p} fn={:p}", cols, rs[0], rs[1], rs[2], rs[3], b_cnt, gx, gy, bx, entries.map(|e| e.0.map(|w| w.is_mapped)), wp[0], wp[1], wp[2], wp[3], yp[0], yp[1], yp[2], yp[3], xq_dev, fn_ptr);
         }
         let _ = rocm.raw_launch(fn_ptr, gx as u32, gy, 1, bx, 1, 1, 0, &mut ps);
+        true
+    }
+
+    /// Fuses 2..=4 projections sharing `(qtype in {IQ3S, Q3K}, cols % 256 == 0, xq_dev)` into one
+    /// launch for `b_cnt in 2..=16` (`wmma_sb256` N16 on gfx120x when WMMA is enabled, else
+    /// chunked LDS-`sxq` dp4a). `b_cnt == 1` stays on the dedicated `b1_lds` GEMV.
+    unsafe fn try_launch_multi_zm(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        entries: [(Option<GpuWeight>, *mut core::ffi::c_void); 4],
+        xq_dev: *mut core::ffi::c_void,
+        b_cnt: usize,
+    ) -> bool {
+        if b_cnt < 2 || b_cnt > 16 || xq_dev.is_null() {
+            return false;
+        }
+        let mut target_qt: Option<GgmlType> = None;
+        let mut cols = 0usize;
+        let mut present = 0usize;
+        let mut w3_is_q4k = false;
+        for (i, (wo, _)) in entries.into_iter().enumerate() {
+            if let Some(w) = wo {
+                if w.cols == 0 || w.cols % 256 != 0 {
+                    return false;
+                }
+                if i == 3 && w.qtype == GgmlType::Q4K {
+                    if target_qt.is_none() || w.cols != cols {
+                        return false;
+                    }
+                    w3_is_q4k = true;
+                    present += 1;
+                    continue;
+                }
+                if !matches!(w.qtype, GgmlType::IQ3S | GgmlType::Q3K) {
+                    return false;
+                }
+                match target_qt {
+                    None => { target_qt = Some(w.qtype); cols = w.cols; }
+                    Some(qt) if qt == w.qtype && cols == w.cols => {}
+                    _ => return false,
+                }
+                present += 1;
+            }
+        }
+        if present < 2 || target_qt.is_none() {
+            return false;
+        }
+        let zi = if target_qt == Some(GgmlType::IQ3S) { 0 } else { 1 };
+        let wmode = wmma_mode(
+            rocm.backend_tag(),
+            rocm.arch_tag(),
+            prefill_path_effective(rocm.backend_tag(), rocm.arch_tag()),
+            wmma_opt_out(),
+        );
+        let use_wmma = wmode == WmmaMode::Iu8;
+        let min_b = if zm_wmma_b8() { 5 } else { 9 };
+        if use_wmma && b_cnt >= min_b {
+            if w3_is_q4k {
+                return false;
+            }
+            let mut gx = 0usize;
+            let mut tot_r = 0usize;
+            let mut wp = [std::ptr::null_mut(); 4];
+            let mut yp = [std::ptr::null_mut(); 4];
+            let mut rs = [0i32; 4];
+            for i in 0..4 {
+                if let Some(w) = entries[i].0 {
+                    wp[i] = w.ptr;
+                    yp[i] = entries[i].1;
+                    rs[i] = w.rows as i32;
+                    tot_r += w.rows;
+                    gx += (w.rows + 31) / 32;
+                }
+            }
+            if gx == 0 || cols < 512 {
+                return false;
+            }
+            let mut sk = 1usize;
+            if !self.sc.wmma_part.is_null() {
+                while gx * sk < 1024 && sk < 4 {
+                    sk *= 2;
+                }
+                while sk > 1 && (cols / sk < 512 || sk * b_cnt * tot_r > WMMA_PART_ELEMS) {
+                    sk /= 2;
+                }
+            }
+            let mut w0 = wp[0]; let mut w1 = wp[1]; let mut w2 = wp[2]; let mut w3 = wp[3];
+            let mut xp = xq_dev;
+            let mut y0 = yp[0]; let mut y1 = yp[1]; let mut y2 = yp[2]; let mut y3 = yp[3];
+            let mut pp = self.sc.wmma_part;
+            let mut ci = cols as i32;
+            let mut r0 = rs[0]; let mut r1 = rs[1]; let mut r2 = rs[2]; let mut r3 = rs[3];
+            let mut bc = b_cnt as i32;
+            let mut ski = sk as i32;
+            let mut ps: [*mut core::ffi::c_void; 17] = [
+                &mut w0 as *mut _ as *mut _, &mut w1 as *mut _ as *mut _,
+                &mut w2 as *mut _ as *mut _, &mut w3 as *mut _ as *mut _,
+                &mut xp as *mut _ as *mut _,
+                &mut y0 as *mut _ as *mut _, &mut y1 as *mut _ as *mut _,
+                &mut y2 as *mut _ as *mut _, &mut y3 as *mut _ as *mut _,
+                &mut pp as *mut _ as *mut _,
+                &mut ci as *mut _ as *mut _,
+                &mut r0 as *mut _ as *mut _, &mut r1 as *mut _ as *mut _,
+                &mut r2 as *mut _ as *mut _, &mut r3 as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.multi4_zm_wmma_n16[zi], gx as u32, 1, sk as u32, 128, 1, 1, 0, &mut ps);
+            if sk > 1 {
+                let total = (tot_r * b_cnt) as u32;
+                let mut rps: [*mut core::ffi::c_void; 11] = [
+                    &mut pp as *mut _ as *mut _,
+                    &mut y0 as *mut _ as *mut _, &mut y1 as *mut _ as *mut _,
+                    &mut y2 as *mut _ as *mut _, &mut y3 as *mut _ as *mut _,
+                    &mut r0 as *mut _ as *mut _, &mut r1 as *mut _ as *mut _,
+                    &mut r2 as *mut _ as *mut _, &mut r3 as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.multi4_splitk_reduce, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps);
+            }
+            return true;
+        }
+        let (fn_ptr, m_tile, bx) = if b_cnt <= 8 {
+            (self.k.multi4_zm_b8_lds[zi], 16usize, 256u32)
+        } else {
+            (self.k.multi4_zm_b16_lds[zi], 16usize, 256u32)
+        };
+        let mut gx = 0usize;
+        let mut wp = [std::ptr::null_mut(); 4];
+        let mut yp = [std::ptr::null_mut(); 4];
+        let mut rs = [0i32; 4];
+        for i in 0..4 {
+            if let Some(w) = entries[i].0 {
+                wp[i] = w.ptr;
+                yp[i] = entries[i].1;
+                if i == 3 && w3_is_q4k {
+                    rs[i] = -(w.rows as i32);
+                    gx += (w.rows + 7) / 8;
+                } else {
+                    rs[i] = w.rows as i32;
+                    gx += (w.rows + m_tile - 1) / m_tile;
+                }
+            }
+        }
+        if gx == 0 {
+            return false;
+        }
+        let mut w0 = wp[0]; let mut w1 = wp[1]; let mut w2 = wp[2]; let mut w3 = wp[3];
+        let mut xp = xq_dev;
+        let mut y0 = yp[0]; let mut y1 = yp[1]; let mut y2 = yp[2]; let mut y3 = yp[3];
+        let mut ci = cols as i32;
+        let mut r0 = rs[0]; let mut r1 = rs[1]; let mut r2 = rs[2]; let mut r3 = rs[3];
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 15] = [
+            &mut w0 as *mut _ as *mut _, &mut w1 as *mut _ as *mut _,
+            &mut w2 as *mut _ as *mut _, &mut w3 as *mut _ as *mut _,
+            &mut xp as *mut _ as *mut _,
+            &mut y0 as *mut _ as *mut _, &mut y1 as *mut _ as *mut _,
+            &mut y2 as *mut _ as *mut _, &mut y3 as *mut _ as *mut _,
+            &mut ci as *mut _ as *mut _,
+            &mut r0 as *mut _ as *mut _, &mut r1 as *mut _ as *mut _,
+            &mut r2 as *mut _ as *mut _, &mut r3 as *mut _ as *mut _,
+            &mut bc as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(fn_ptr, gx as u32, 1, 1, bx, 1, 1, 0, &mut ps);
         true
     }
 
@@ -8555,7 +11456,9 @@ impl GpuStreamPlan {
             let mut nce0 = 0i32;
             let mut td0 = 0u64;
             let mut ta0 = 0u64;
-            let mut ps: [*mut core::ffi::c_void; 24] = [
+            let fuse_oq_direct_l = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
+            let mut oqd: *mut core::ffi::c_void = if fuse_oq_direct_l { self.sc.fa_out_q } else { std::ptr::null_mut() };
+            let mut ps: [*mut core::ffi::c_void; 25] = [
                 &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
                 &mut gp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
                 &mut spp as *mut _ as *mut _, &mut slen as *mut _ as *mut _,
@@ -8566,6 +11469,7 @@ impl GpuStreamPlan {
                 &mut sel_st as *mut _ as *mut _, &mut swa0 as *mut _ as *mut _,
                 &mut rcap0 as *mut _ as *mut _, &mut rbase0 as *mut _ as *mut _, &mut nce0 as *mut _ as *mut _,
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
+                &mut oqd as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(
                 self.k.gqa_paged_shared_decode,
@@ -8580,6 +11484,7 @@ impl GpuStreamPlan {
             );
         }
         debug_sync_checkpoint(rocm, &format!("trunk_gqa b={} split_k={}", b_cnt, split_k));
+        let fuse_oq_direct = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.sc.fa_pm;
@@ -8600,7 +11505,7 @@ impl GpuStreamPlan {
             ];
             let _ = rocm.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
-        if !fuse_oq {
+        if !fuse_oq && !fuse_oq_direct {
             self.launch_quant(rocm, self.sc.fa_out, self.sc.fa_out_q, b_cnt * q_dim);
         }
         self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
@@ -8699,11 +11604,60 @@ impl GpuStreamPlan {
             b_cnt,
         );
         if !fused_qkvg {
-            self.launch_gemm(rocm, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, b_cnt, q_dim);
-            self.launch_gemm(rocm, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, b_cnt, kv_dim);
-            self.launch_gemm(rocm, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, b_cnt, kv_dim);
-            if let Some(wg) = wg_opt {
-                self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.fa_gate, b_cnt, q_dim);
+            let all_e = [
+                (Some(wq), self.sc.fa_qg, q_dim),
+                (wg_opt, self.sc.fa_gate, q_dim),
+                (Some(wk), self.sc.fa_k, kv_dim),
+                (Some(wv), self.sc.fa_v, kv_dim),
+            ];
+            let mut fused_zm = false;
+            if matches!(wq.qtype, GgmlType::IQ3S | GgmlType::Q3K) && b_cnt <= 16 && wq.cols % 256 == 0 {
+                let wmode_l = wmma_mode(
+                    rocm.backend_tag(),
+                    rocm.arch_tag(),
+                    prefill_path_effective(rocm.backend_tag(), rocm.arch_tag()),
+                    wmma_opt_out(),
+                );
+                let min_b_l = if zm_wmma_b8() { 5 } else { 9 };
+                let mix_q4k = {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| std::env::var("FERRUM_MULTI4_MIX_Q4K").ok().as_deref() == Some("1"))
+                };
+                let dp4a_q4k_ok = mix_q4k && b_cnt >= 2 && !(wmode_l == WmmaMode::Iu8 && b_cnt >= min_b_l);
+                let mut grp: [(Option<GpuWeight>, *mut core::ffi::c_void); 4] = [(None, std::ptr::null_mut()); 4];
+                let mut g_idx = 0usize;
+                let mut rem = [false; 4];
+                for (i, &(wo, yo, _)) in all_e.iter().enumerate() {
+                    if let Some(w) = wo {
+                        if w.qtype == wq.qtype && w.cols == wq.cols && g_idx < 4 {
+                            grp[g_idx] = (Some(w), yo);
+                            g_idx += 1;
+                        } else if i == 3 && dp4a_q4k_ok && w.qtype == GgmlType::Q4K && w.cols == wq.cols && grp[3].0.is_none() {
+                            grp[3] = (Some(w), yo);
+                        } else {
+                            rem[i] = true;
+                        }
+                    }
+                }
+                let n_grp = grp.iter().filter(|e| e.0.is_some()).count();
+                if n_grp >= 2 && self.try_launch_multi_zm(rocm, grp, self.sc.block_in_q, b_cnt) {
+                    fused_zm = true;
+                    for (i, &(wo, yo, rows)) in all_e.iter().enumerate() {
+                        if rem[i] {
+                            if let Some(w) = wo {
+                                self.launch_gemm(rocm, w, self.sc.block_in, self.sc.block_in_q, yo, b_cnt, rows);
+                            }
+                        }
+                    }
+                }
+            }
+            if !fused_zm {
+                self.launch_gemm(rocm, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, b_cnt, q_dim);
+                self.launch_gemm(rocm, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, b_cnt, kv_dim);
+                self.launch_gemm(rocm, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, b_cnt, kv_dim);
+                if let Some(wg) = wg_opt {
+                    self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.fa_gate, b_cnt, q_dim);
+                }
             }
         }
 
@@ -8795,7 +11749,9 @@ impl GpuStreamPlan {
             let mut nce = 0i32;
             let mut td = tree_depths_packed;
             let mut ta = tree_anc_packed;
-            let mut ps: [*mut core::ffi::c_void; 24] = [
+            let fuse_oq_direct_l = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
+            let mut oqd: *mut core::ffi::c_void = if fuse_oq_direct_l { self.sc.fa_out_q } else { std::ptr::null_mut() };
+            let mut ps: [*mut core::ffi::c_void; 25] = [
                 &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
                 &mut gp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
                 &mut spp as *mut _ as *mut _, &mut slen as *mut _ as *mut _,
@@ -8806,6 +11762,7 @@ impl GpuStreamPlan {
                 &mut sel_st as *mut _ as *mut _, &mut swa as *mut _ as *mut _,
                 &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _, &mut nce as *mut _ as *mut _,
                 &mut td as *mut _ as *mut _, &mut ta as *mut _ as *mut _,
+                &mut oqd as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(
                 self.k.gqa_paged_shared_decode,
@@ -8819,6 +11776,7 @@ impl GpuStreamPlan {
                 &mut ps,
             );
         }
+        let fuse_oq_direct = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.sc.fa_pm;
@@ -8839,7 +11797,7 @@ impl GpuStreamPlan {
             ];
             let _ = rocm.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
-        if !fuse_oq {
+        if !fuse_oq && !fuse_oq_direct {
             self.launch_quant(rocm, self.sc.fa_out, self.sc.fa_out_q, b_cnt * q_dim);
         }
         self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
@@ -8866,6 +11824,205 @@ impl GpuStreamPlan {
             .or_else(|| self.weights.get(&format!("{}.post_ffw_norm.weight", pre)))
             .map(|w| w.ptr)
             .unwrap_or(std::ptr::null_mut())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_launch_gu2_q8_wmma(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        wg: GpuWeight,
+        wu: GpuWeight,
+        xq_dev: *mut core::ffi::c_void,
+        h_out: *mut core::ffi::c_void,
+        hq_out: *mut core::ffi::c_void,
+        b_cnt: usize,
+    ) -> bool {
+        let min_b = if zm_wmma_b8() { 5 } else { 9 };
+        if !(min_b..=16).contains(&b_cnt)
+            || xq_dev.is_null()
+            || hq_out.is_null()
+            || self.sc.wmma_part.is_null()
+            || !matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+            || wu.qtype != wg.qtype
+            || wg.cols != wu.cols
+            || wg.rows != wu.rows
+            || wg.cols < 512
+            || wg.cols % 256 != 0
+            || wg.rows < 256
+            || wg.rows % 32 != 0
+        {
+            return false;
+        }
+        let wmode = wmma_mode(
+            rocm.backend_tag(),
+            rocm.arch_tag(),
+            prefill_path_effective(rocm.backend_tag(), rocm.arch_tag()),
+            wmma_opt_out(),
+        );
+        if wmode != WmmaMode::Iu8 {
+            return false;
+        }
+        let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+        let ff = wg.rows;
+        let sk = if wg.cols >= 4096
+            && wg.cols / 2 >= 512
+            && 4 * b_cnt * ff <= WMMA_PART_ELEMS
+        {
+            2usize
+        } else if 2 * b_cnt * ff <= WMMA_PART_ELEMS {
+            1usize
+        } else {
+            return false;
+        };
+        let mut wgp = wg.ptr;
+        let mut wup = wu.ptr;
+        let mut xp = xq_dev;
+        let mut ygp: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut yup: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut pp = self.sc.wmma_part;
+        let mut ci = wg.cols as i32;
+        let mut ffi = ff as i32;
+        let mut bc = b_cnt as i32;
+        let mut ski = sk as i32;
+        let mut ps: [*mut core::ffi::c_void; 10] = [
+            &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+            &mut xp as *mut _ as *mut _, &mut ygp as *mut _ as *mut _, &mut yup as *mut _ as *mut _,
+            &mut pp as *mut _ as *mut _, &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+            &mut bc as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+        ];
+        let gx = (2 * ((ff + 31) / 32)) as u32;
+        let _ = rocm.raw_launch(self.k.gu2_zm_wmma_n16[zi], gx, 1, sk as u32, 128, 1, 1, 0, &mut ps);
+        let mut hp = h_out;
+        let mut hqp = hq_out;
+        let mut rps: [*mut core::ffi::c_void; 6] = [
+            &mut pp as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut hqp as *mut _ as *mut _,
+            &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(self.k.gu2_splitk_swiglu_q8_1, (ff / 32) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut rps);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_launch_gu2_wmma(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        wg: GpuWeight,
+        wu: GpuWeight,
+        xq_dev: *mut core::ffi::c_void,
+        yg: *mut core::ffi::c_void,
+        yu: *mut core::ffi::c_void,
+        b_cnt: usize,
+    ) -> bool {
+        if !(9..=16).contains(&b_cnt)
+            || xq_dev.is_null()
+            || !matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+            || wu.qtype != wg.qtype
+            || wg.cols != wu.cols
+            || wg.rows != wu.rows
+            || wg.cols < 512
+            || wg.cols % 256 != 0
+            || wg.rows < 256
+            || wg.rows % 32 != 0
+        {
+            return false;
+        }
+        let wmode = wmma_mode(
+            rocm.backend_tag(),
+            rocm.arch_tag(),
+            prefill_path_effective(rocm.backend_tag(), rocm.arch_tag()),
+            wmma_opt_out(),
+        );
+        if wmode != WmmaMode::Iu8 {
+            return false;
+        }
+        let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+        let ff = wg.rows;
+        let sk = if !self.sc.wmma_part.is_null()
+            && wg.cols >= 4096
+            && wg.cols / 2 >= 512
+            && 4 * b_cnt * ff <= WMMA_PART_ELEMS
+        {
+            2usize
+        } else {
+            1usize
+        };
+        let mut wgp = wg.ptr;
+        let mut wup = wu.ptr;
+        let mut xp = xq_dev;
+        let mut ygp = yg;
+        let mut yup = yu;
+        let mut pp = self.sc.wmma_part;
+        let mut ci = wg.cols as i32;
+        let mut ffi = ff as i32;
+        let mut bc = b_cnt as i32;
+        let mut ski = sk as i32;
+        let mut ps: [*mut core::ffi::c_void; 10] = [
+            &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+            &mut xp as *mut _ as *mut _, &mut ygp as *mut _ as *mut _, &mut yup as *mut _ as *mut _,
+            &mut pp as *mut _ as *mut _, &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+            &mut bc as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+        ];
+        let gx = (2 * ((ff + 31) / 32)) as u32;
+        let _ = rocm.raw_launch(self.k.gu2_zm_wmma_n16[zi], gx, 1, sk as u32, 128, 1, 1, 0, &mut ps);
+        if sk > 1 {
+            let total = (ff * b_cnt) as u32;
+            let mut r = ff as i32;
+            let mut os = ff as i32;
+            let mut rps_g: [*mut core::ffi::c_void; 6] = [
+                &mut pp as *mut _ as *mut _, &mut ygp as *mut _ as *mut _,
+                &mut r as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut os as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.wmma_splitk_reduce, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps_g);
+            let mut pp_u = (self.sc.wmma_part as *mut f32).add(sk * b_cnt * ff) as *mut core::ffi::c_void;
+            let mut rps_u: [*mut core::ffi::c_void; 6] = [
+                &mut pp_u as *mut _ as *mut _, &mut yup as *mut _ as *mut _,
+                &mut r as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut os as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.wmma_splitk_reduce, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps_u);
+        }
+        true
+    }
+
+    unsafe fn launch_std_post_add_and_prenorm_q8_1(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        post_norm_w: *mut core::ffi::c_void,
+        pre_norm_name: &str,
+        b_cnt: usize,
+    ) -> bool {
+        let d = cfg.n_embd;
+        if d > 12288 || d % 32 != 0 {
+            return false;
+        }
+        let Some(&pre_nw) = self.weights.get(pre_norm_name) else {
+            return false;
+        };
+        let mut rp = self.sc.res_hc;
+        let mut pp = self.sc.block_out;
+        let mut pnw = post_norm_w;
+        let mut di = d as i32;
+        let mut pep = cfg.post_norm_eps;
+        let mut nw = pre_nw.ptr;
+        let mut ep = cfg.rms_eps;
+        let mut bif = if self.std_needs_f32_block_in { self.sc.block_in } else { std::ptr::null_mut() };
+        let mut biq = self.sc.block_in_q;
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 10] = [
+            &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _,
+            &mut pnw as *mut _ as *mut _, &mut di as *mut _ as *mut _,
+            &mut pep as *mut _ as *mut _, &mut nw as *mut _ as *mut _,
+            &mut ep as *mut _ as *mut _, &mut bif as *mut _ as *mut _,
+            &mut biq as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(
+            self.k.rms_norm_res_add_prenorm_q8_1,
+            b_cnt as u32, 1, 1, 256, 1, 1,
+            (d * 4) as u32, &mut ps,
+        );
+        true
     }
 
     unsafe fn launch_std_post_attn_add(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) {
@@ -8904,6 +12061,140 @@ impl GpuStreamPlan {
             self.weights.get(&format!("{}.ffn_up.weight", pre)),
         ) {
             let ff = wg.rows;
+            let wmode = wmma_mode(
+                rocm.backend_tag(),
+                rocm.arch_tag(),
+                prefill_path_effective(rocm.backend_tag(), rocm.arch_tag()),
+                wmma_opt_out(),
+            );
+            let zm_b16_mode = zm_ffn_b16_mode();
+            let zm_min_b = if zm_wmma_b8() { 5 } else { 9 };
+            let zm_wmma_split = b_cnt >= zm_min_b && wmode == WmmaMode::Iu8;
+            if zm_b16_mode == ZmFfnB16Mode::Gu2
+                && (zm_min_b..=16).contains(&b_cnt)
+                && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+                && wu.qtype == wg.qtype
+                && wg.cols == wu.cols
+                && wg.cols % 256 == 0
+                && ff >= 256
+                && ff % 32 == 0
+            {
+                let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+                let h_opt = if need_f32_h { self.sc.sh_h } else { std::ptr::null_mut() };
+                if self.try_launch_gu2_q8_wmma(rocm, wg, wu, self.sc.block_in_q, h_opt, self.sc.sh_hq, b_cnt) {
+                    self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+                    return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
+                }
+            }
+            if (9..=16).contains(&b_cnt)
+                && zm_b16_mode != ZmFfnB16Mode::Gu2
+                && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+                && wu.qtype == wg.qtype
+                && wg.cols == wu.cols
+                && wg.cols % 256 == 0
+                && ff >= 256
+                && ff % 32 == 0
+            {
+                let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+                let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+                let mut wgp = wg.ptr;
+                let mut wup = wu.ptr;
+                let mut xp = self.sc.block_in_q;
+                let mut hp = if need_f32_h { self.sc.sh_h } else { std::ptr::null_mut() };
+                let mut hqp = self.sc.sh_hq;
+                let mut ci = wg.cols as i32;
+                let mut ffi = ff as i32;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 8] = [
+                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                    &mut hqp as *mut _ as *mut _, &mut ci as *mut _ as *mut _,
+                    &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let (kfn, bx) = if zm_b16_mode == ZmFfnB16Mode::Wmma && wmode == WmmaMode::Iu8 {
+                    (self.k.ffn_gu_q8_zm_wmma_n16[zi], 128u32)
+                } else {
+                    (self.k.ffn_gu_q8_zm_b16_soa[zi], 512u32)
+                };
+                let _ = rocm.raw_launch(kfn, (ff / 32) as u32, 1, 1, bx, 1, 1, 0, &mut ps);
+                self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+                return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
+            }
+            if (2..=8).contains(&b_cnt)
+                && !zm_wmma_split
+                && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+                && wu.qtype == wg.qtype
+                && wg.cols == wu.cols
+                && wg.cols % 256 == 0
+                && ff >= 256
+                && ff % 32 == 0
+            {
+                let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+                let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+                let mut wgp = wg.ptr;
+                let mut wup = wu.ptr;
+                let mut xp = self.sc.block_in_q;
+                let mut hp = if need_f32_h { self.sc.sh_h } else { std::ptr::null_mut() };
+                let mut hqp = self.sc.sh_hq;
+                let mut ci = wg.cols as i32;
+                let mut ffi = ff as i32;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 8] = [
+                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                    &mut hqp as *mut _ as *mut _, &mut ci as *mut _ as *mut _,
+                    &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.ffn_gu_q8_zm_b8_soa[zi], (ff / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps);
+                self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+                return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
+            }
+            if b_cnt <= 16
+                && !zm_wmma_split
+                && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+                && wu.qtype == wg.qtype
+                && wg.cols == wu.cols
+                && wg.cols % 256 == 0
+                && ff >= 256
+            {
+                let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+                let mut wgp = wg.ptr;
+                let mut wup = wu.ptr;
+                let mut xp = self.sc.block_in_q;
+                let mut hp = self.sc.sh_h;
+                let mut ci = wg.cols as i32;
+                let mut ffi = ff as i32;
+                if b_cnt == 1 && wg.cols <= 20480 {
+                    let kfn = match zi {
+                        0 => self.k.ffn_gu_swiglu_iq3_s_b1_lds,
+                        1 => self.k.ffn_gu_swiglu_q3_k_b1_lds,
+                        _ => self.k.ffn_gu_swiglu_iq2_xxs_b1_lds,
+                    };
+                    let mut ps: [*mut core::ffi::c_void; 6] = [
+                        &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                        &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(kfn, ((ff + 7) / 8) as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+                } else {
+                    let (kfn, gx, bx) = if b_cnt <= 8 {
+                        (self.k.ffn_gu_zm_b8_lds[zi], ((ff + 15) / 16) as u32, 256u32)
+                    } else {
+                        (self.k.ffn_gu_zm_b16_lds[zi], ((ff + 15) / 16) as u32, 256u32)
+                    };
+                    let mut bc = b_cnt as i32;
+                    let mut ps: [*mut core::ffi::c_void; 7] = [
+                        &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                        &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                        &mut bc as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(kfn, gx, 1, 1, bx, 1, 1, 0, &mut ps);
+                }
+                self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * ff);
+                self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+                return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
+            }
             if b_cnt == 1
                 && wg.qtype == GgmlType::Q4K
                 && wu.qtype == GgmlType::Q4K
@@ -8978,8 +12269,10 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
                 return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
             }
-            self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, ff);
-            self.launch_gemm(rocm, wu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, ff);
+            if !self.try_launch_gu2_wmma(rocm, wg, wu, self.sc.block_in_q, self.sc.sh_g, self.sc.sh_u, b_cnt) {
+                self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, ff);
+                self.launch_gemm(rocm, wu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, ff);
+            }
             (self.sc.sh_g, self.sc.sh_u, ff, wg.is_mapped || wu.is_mapped || wdn.is_mapped)
         } else if let Some(&wgu) = self.weights.get(&format!("{}.ffn_gate_up.weight", pre)) {
             let ff = wgu.rows / 2;
@@ -8991,9 +12284,10 @@ impl GpuStreamPlan {
             return false;
         };
         if ff > 0 && ff % 32 == 0 {
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
             let mut gp = g_ptr;
             let mut up = u_ptr;
-            let mut hp = self.sc.sh_h;
+            let mut hp = if need_f32_h { self.sc.sh_h } else { std::ptr::null_mut() };
             let mut hqp = self.sc.sh_hq;
             let mut ffi = ff as i32;
             let mut bc = b_cnt as i32;
@@ -9035,12 +12329,35 @@ impl GpuStreamPlan {
         let _ = rocm.raw_launch(self.k.rms_norm_residual_add, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
     }
 
+    unsafe fn launch_logit_scale_softcap(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        head_b: usize,
+    ) {
+        if (cfg.logit_scale - 1.0).abs() > 1e-7 || cfg.final_logit_softcap > 0.0 {
+            let n = head_b * cfg.vocab_size;
+            let mut lp = self.sc.logits;
+            let mut ni = n as i32;
+            let mut sc = cfg.logit_scale;
+            let mut cap = cfg.final_logit_softcap;
+            let mut ps: [*mut core::ffi::c_void; 4] = [
+                &mut lp as *mut _ as *mut _,
+                &mut ni as *mut _ as *mut _,
+                &mut sc as *mut _ as *mut _,
+                &mut cap as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.logit_scale_softcap, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+        }
+    }
+
     unsafe fn launch_output_head_proj(
         &self,
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         res_head_src: *mut core::ffi::c_void,
         head_b: usize,
+        apply_scale_softcap: bool,
     ) {
         if cfg.arch.is_qwen4() {
             self.launch_hc_mix(
@@ -9057,19 +12374,8 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
             }
         }
-        if (cfg.logit_scale - 1.0).abs() > 1e-7 || cfg.final_logit_softcap > 0.0 {
-            let n = head_b * cfg.vocab_size;
-            let mut lp = self.sc.logits;
-            let mut ni = n as i32;
-            let mut sc = cfg.logit_scale;
-            let mut cap = cfg.final_logit_softcap;
-            let mut ps: [*mut core::ffi::c_void; 4] = [
-                &mut lp as *mut _ as *mut _,
-                &mut ni as *mut _ as *mut _,
-                &mut sc as *mut _ as *mut _,
-                &mut cap as *mut _ as *mut _,
-            ];
-            let _ = rocm.raw_launch(self.k.logit_scale_softcap, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+        if apply_scale_softcap {
+            self.launch_logit_scale_softcap(rocm, cfg, head_b);
         }
     }
 
@@ -9519,7 +12825,15 @@ impl GpuStreamPlan {
         wg.is_mapped
     }
 
-    unsafe fn launch_argmax(&self, rocm: &dyn StreamGpuDevice, vocab: usize, b_cnt: usize, out_dev: *mut core::ffi::c_void) {
+    unsafe fn launch_argmax_scaled(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        vocab: usize,
+        b_cnt: usize,
+        logit_scale: f32,
+        softcap: f32,
+        out_dev: *mut core::ffi::c_void,
+    ) {
         let n_blk = 256u32;
         {
             let mut lp = self.sc.logits;
@@ -9528,9 +12842,12 @@ impl GpuStreamPlan {
             let mut vi = vocab as i32;
             let mut nbi = n_blk as i32;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 6] = [
+            let mut sc = logit_scale;
+            let mut cap = softcap;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
                 &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
                 &mut vi as *mut _ as *mut _, &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut sc as *mut _ as *mut _, &mut cap as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.argmax_stage1, n_blk, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
@@ -9550,11 +12867,18 @@ impl GpuStreamPlan {
         }
     }
 
+    #[allow(dead_code)]
+    unsafe fn launch_argmax(&self, rocm: &dyn StreamGpuDevice, vocab: usize, b_cnt: usize, out_dev: *mut core::ffi::c_void) {
+        self.launch_argmax_scaled(rocm, vocab, b_cnt, 1.0, 0.0, out_dev);
+    }
+
     unsafe fn launch_argmax_with_margin(
         &self,
         rocm: &dyn StreamGpuDevice,
         vocab: usize,
         b_cnt: usize,
+        logit_scale: f32,
+        softcap: f32,
         out_dev: *mut core::ffi::c_void,
         margin_dev: *mut core::ffi::c_void,
     ) {
@@ -9567,9 +12891,12 @@ impl GpuStreamPlan {
             let mut vi = vocab as i32;
             let mut nbi = n_blk as i32;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 6] = [
+            let mut sc = logit_scale;
+            let mut cap = softcap;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
                 &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
                 &mut vi as *mut _ as *mut _, &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut sc as *mut _ as *mut _, &mut cap as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.argmax_stage1, n_blk, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
@@ -9589,12 +12916,14 @@ impl GpuStreamPlan {
         }
     }
 
-    unsafe fn launch_topk(
+    unsafe fn launch_topk_scaled(
         &self,
         rocm: &dyn StreamGpuDevice,
         vocab: usize,
         b_cnt: usize,
         k: usize,
+        logit_scale: f32,
+        softcap: f32,
         out_dev: *mut core::ffi::c_void,
     ) -> Option<usize> {
         let n_blk = (vocab + TOPK_CHUNK_SZ - 1) / TOPK_CHUNK_SZ;
@@ -9603,6 +12932,9 @@ impl GpuStreamPlan {
         }
         let k_eff = k.min(vocab);
         let total_cands = n_blk * k_eff;
+        if total_cands > 4096 {
+            return None;
+        }
         {
             let mut lp = self.sc.logits;
             let mut pv = self.sc.topk_pv;
@@ -9612,10 +12944,13 @@ impl GpuStreamPlan {
             let mut nbi = n_blk as i32;
             let mut ki = k_eff as i32;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 8] = [
+            let mut sc = logit_scale;
+            let mut cap = softcap;
+            let mut ps: [*mut core::ffi::c_void; 10] = [
                 &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
                 &mut vi as *mut _ as *mut _, &mut csz as *mut _ as *mut _, &mut nbi as *mut _ as *mut _,
                 &mut ki as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut sc as *mut _ as *mut _, &mut cap as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.topk_stage1, n_blk as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
@@ -9633,6 +12968,17 @@ impl GpuStreamPlan {
             let _ = rocm.raw_launch(self.k.topk_stage2, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
         }
         Some(k_eff)
+    }
+
+    unsafe fn launch_topk(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        vocab: usize,
+        b_cnt: usize,
+        k: usize,
+        out_dev: *mut core::ffi::c_void,
+    ) -> Option<usize> {
+        self.launch_topk_scaled(rocm, vocab, b_cnt, k, 1.0, 0.0, out_dev)
     }
 
     /// Execute a trunk batch `[0..b_cnt)` starting at `pos0` inside `slot_id`.
@@ -9749,22 +13095,42 @@ impl GpuStreamPlan {
                 (std::ptr::null_mut(), 0, 0)
             };
 
+            let mut prev_prenorm_fused = false;
             for l in 0..cfg.n_layers {
                 let pre = format!("blk.{}", l);
                 if !cfg.arch.is_qwen4() {
-                    self.launch_std_rms_norm(
-                        rocm, cfg, &format!("{}.attn_norm.weight", pre),
-                        self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
-                    );
+                    if !prev_prenorm_fused {
+                        self.launch_std_rms_norm(
+                            rocm, cfg, &format!("{}.attn_norm.weight", pre),
+                            self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
+                        );
+                    }
                     let pt = self.prof_start(rocm);
                     self.launch_std_attn_layer(rocm, cfg, l, &pre, slot_id, sl.pt_dev, pos0, b_cnt, tree_depths_packed, tree_anc_packed);
                     self.prof_end(rocm, pt, 3);
-                    self.launch_std_post_attn_add(rocm, cfg, &pre, b_cnt);
-
+                    let ffn_n = format!("{}.ffn_norm.weight", pre);
+                    let alt_n = format!("{}.post_attention_norm.weight", pre);
+                    let pre_ffn_name = if self.weights.contains_key(&ffn_n) { ffn_n.as_str() } else { alt_n.as_str() };
+                    let paw = self.std_post_attn_norm_ptr(&pre);
                     let pf = self.prof_start(rocm);
-                    let is_pcie = self.launch_std_pre_ffn_norm_and_ffn(rocm, cfg, &pre, b_cnt);
+                    let is_pcie = if self.launch_std_post_add_and_prenorm_q8_1(rocm, cfg, paw, pre_ffn_name, b_cnt) {
+                        self.launch_std_ffn_body_only(rocm, cfg, &pre, b_cnt)
+                    } else {
+                        self.launch_std_post_attn_add(rocm, cfg, &pre, b_cnt);
+                        self.launch_std_pre_ffn_norm_and_ffn(rocm, cfg, &pre, b_cnt)
+                    };
                     self.prof_end(rocm, pf, if is_pcie { 5 } else { 4 });
-                    self.launch_std_post_ffn_add(rocm, cfg, &pre, b_cnt);
+                    let fpw = self.std_post_ffn_norm_ptr(&pre);
+                    if l + 1 < cfg.n_layers {
+                        let next_attn_n = format!("blk.{}.attn_norm.weight", l + 1);
+                        prev_prenorm_fused = self.launch_std_post_add_and_prenorm_q8_1(rocm, cfg, fpw, &next_attn_n, b_cnt);
+                        if !prev_prenorm_fused {
+                            self.launch_std_post_ffn_add(rocm, cfg, &pre, b_cnt);
+                        }
+                    } else {
+                        prev_prenorm_fused = false;
+                        self.launch_std_post_ffn_add(rocm, cfg, &pre, b_cnt);
+                    }
                     self.maybe_capture_dflash_tap(rocm, l, self.sc.res_hc, d, b_cnt);
                     continue;
                 }
@@ -9916,17 +13282,22 @@ impl GpuStreamPlan {
                 self.sc.res_hc
             };
             let head_b = if last_logit_only { 1 } else { b_cnt };
-            self.launch_output_head_proj(rocm, cfg, res_head_src, head_b);
+            self.launch_output_head_proj(rocm, cfg, res_head_src, head_b, matches!(logit_mode, LogitMode::Full));
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
                 LogitMode::Argmax => {
-                    self.launch_argmax(rocm, cfg.vocab_size, head_b, self.sc.argmax_out_dev);
+                    self.launch_argmax_scaled(
+                        rocm, cfg.vocab_size, head_b, cfg.logit_scale, cfg.final_logit_softcap, self.sc.argmax_out_dev,
+                    );
                     LogitMode::Argmax
                 }
                 LogitMode::TopK(req_k) => {
-                    if let Some(k_eff) = self.launch_topk(rocm, cfg.vocab_size, head_b, req_k, self.sc.topk_out_dev) {
+                    if let Some(k_eff) = self.launch_topk_scaled(
+                        rocm, cfg.vocab_size, head_b, req_k, cfg.logit_scale, cfg.final_logit_softcap, self.sc.topk_out_dev,
+                    ) {
                         LogitMode::TopK(k_eff)
                     } else {
+                        self.launch_logit_scale_softcap(rocm, cfg, head_b);
                         let _ = rocm.raw_d2h_async(self.sc.logits_host, self.sc.logits, head_b * cfg.vocab_size * 4);
                         LogitMode::Full
                     }
@@ -10227,7 +13598,9 @@ impl GpuStreamPlan {
             );
             if let Some(&wout) = self.weights.get("output.weight") {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, 1, cfg.vocab_size);
-                self.launch_argmax_with_margin(rocm, cfg.vocab_size, 1, tok_out_dev, margin_out_dev);
+                self.launch_argmax_with_margin(
+                    rocm, cfg.vocab_size, 1, cfg.logit_scale, cfg.final_logit_softcap, tok_out_dev, margin_out_dev,
+                );
             }
         }
     }
@@ -12203,9 +15576,12 @@ impl Tp2StreamPlan {
             let mut vi = r.local_cfg.vocab_size as i32;
             let mut nbi = n_blk as i32;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 6] = [
+            let mut sc = self.full_cfg.logit_scale;
+            let mut cap = self.full_cfg.final_logit_softcap;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
                 &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
                 &mut vi as *mut _ as *mut _, &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                &mut sc as *mut _ as *mut _, &mut cap as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(r.k.argmax_stage1, n_blk, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
@@ -12491,7 +15867,7 @@ impl Tp2StreamPlan {
                 } else {
                     r.sc.res_hc
                 };
-                r.launch_output_head_proj(dev, &r.local_cfg, res_head_src, head_b);
+                r.launch_output_head_proj(dev, &r.local_cfg, res_head_src, head_b, matches!(logit_mode, LogitMode::Full));
             }
 
             let res = match logit_mode {
@@ -12505,8 +15881,14 @@ impl Tp2StreamPlan {
                     Ok(TrunkBatchOut { argmax_ids: ids, topk: Vec::new(), logits: Vec::new() })
                 }
                 LogitMode::TopK(req_k) => {
-                    let k0 = self.ranks[0].launch_topk(dev0, self.ranks[0].local_cfg.vocab_size, head_b, req_k, self.ranks[0].sc.topk_out_dev);
-                    let k1 = self.ranks[1].launch_topk(dev1, self.ranks[1].local_cfg.vocab_size, head_b, req_k, self.ranks[1].sc.topk_out_dev);
+                    let k0 = self.ranks[0].launch_topk_scaled(
+                        dev0, self.ranks[0].local_cfg.vocab_size, head_b, req_k,
+                        self.full_cfg.logit_scale, self.full_cfg.final_logit_softcap, self.ranks[0].sc.topk_out_dev,
+                    );
+                    let k1 = self.ranks[1].launch_topk_scaled(
+                        dev1, self.ranks[1].local_cfg.vocab_size, head_b, req_k,
+                        self.full_cfg.logit_scale, self.full_cfg.final_logit_softcap, self.ranks[1].sc.topk_out_dev,
+                    );
                     if let (Some(ke0), Some(ke1)) = (k0, k1) {
                         dev0.raw_stream_sync()?;
                         dev1.raw_stream_sync()?;
@@ -12530,8 +15912,10 @@ impl Tp2StreamPlan {
                         let v0 = self.ranks[0].local_cfg.vocab_size;
                         let v1 = self.ranks[1].local_cfg.vocab_size;
                         dev0.set_device_active();
+                        self.ranks[0].launch_logit_scale_softcap(dev0, &self.ranks[0].local_cfg, head_b);
                         let _ = dev0.raw_d2h_async(self.ranks[0].sc.logits_host, self.ranks[0].sc.logits, head_b * v0 * 4);
                         dev1.set_device_active();
+                        self.ranks[1].launch_logit_scale_softcap(dev1, &self.ranks[1].local_cfg, head_b);
                         let _ = dev1.raw_d2h_async(self.ranks[1].sc.logits_host, self.ranks[1].sc.logits, head_b * v1 * 4);
                         dev0.raw_stream_sync()?;
                         dev1.raw_stream_sync()?;
@@ -13285,17 +16669,22 @@ impl Pp2StreamPlan {
                 s1.sc.res_hc
             };
             let head_b = if last_logit_only { 1 } else { b_cnt };
-            s1.launch_output_head_proj(dev1, &s1.local_cfg, res_head_src, head_b);
+            s1.launch_output_head_proj(dev1, &s1.local_cfg, res_head_src, head_b, matches!(logit_mode, LogitMode::Full));
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
                 LogitMode::Argmax => {
-                    s1.launch_argmax(dev1, cfg.vocab_size, head_b, s1.sc.argmax_out_dev);
+                    s1.launch_argmax_scaled(
+                        dev1, cfg.vocab_size, head_b, cfg.logit_scale, cfg.final_logit_softcap, s1.sc.argmax_out_dev,
+                    );
                     LogitMode::Argmax
                 }
                 LogitMode::TopK(req_k) => {
-                    if let Some(ke) = s1.launch_topk(dev1, cfg.vocab_size, head_b, req_k, s1.sc.topk_out_dev) {
+                    if let Some(ke) = s1.launch_topk_scaled(
+                        dev1, cfg.vocab_size, head_b, req_k, cfg.logit_scale, cfg.final_logit_softcap, s1.sc.topk_out_dev,
+                    ) {
                         LogitMode::TopK(ke)
                     } else {
+                        s1.launch_logit_scale_softcap(dev1, &s1.local_cfg, head_b);
                         let _ = dev1.raw_d2h_async(s1.sc.logits_host, s1.sc.logits, head_b * cfg.vocab_size * 4);
                         LogitMode::Full
                     }
@@ -13563,27 +16952,70 @@ impl DFlash2Config {
 pub struct DraftTreeNode {
     pub tok: u32,
     pub parent: usize, // index into batch: 0 = cur_tok anchor, 1..=nodes.len() = prior DraftTreeNode
-    pub depth: usize,  // 1..=7
+    pub depth: usize,  // 1..=15
     pub is_primary_sample: bool,
     pub q_dist: Vec<(u32, f32)>,
 }
 
+struct SelectorTable {
+    bytes: Box<[u8]>,
+    qtype: GgmlType,
+    cols: usize,
+    rows: usize,
+    row_bytes: usize,
+}
+
+impl SelectorTable {
+    fn from_gguf(gguf: &GgufModelFile, name: &str) -> Result<Self, String> {
+        let ti = gguf
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("missing {} in dflash GGUF", name))?;
+        let cols = ti.cols();
+        let rows = ti.rows();
+        let row_bytes = ti.qtype.row_bytes(cols);
+        let bytes = gguf.tensor_bytes(ti).to_vec().into_boxed_slice();
+        Ok(Self {
+            bytes,
+            qtype: ti.qtype,
+            cols,
+            rows,
+            row_bytes,
+        })
+    }
+
+    #[inline]
+    fn read_row(&self, tok_id: u32, dst: &mut [f32]) {
+        if self.rows == 0 || self.cols == 0 || self.row_bytes == 0 {
+            return;
+        }
+        let row_idx = (tok_id as usize).min(self.rows - 1);
+        let off = row_idx * self.row_bytes;
+        let row = &self.bytes[off..off + self.row_bytes];
+        let n = dst.len().min(self.cols);
+        if self.qtype == GgmlType::BF16 {
+            for i in 0..n {
+                let bits = u16::from_le_bytes([row[i * 2], row[i * 2 + 1]]) as u32;
+                dst[i] = f32::from_bits(bits << 16);
+            }
+        } else {
+            crate::quant::dequantize_row(self.qtype, row, &mut dst[..n]);
+        }
+    }
+}
+
 struct DFlash2CpuData {
-    gguf: std::sync::Arc<GgufModelFile>,
-    prev_ti: TensorInfo,
-    next_ti: TensorInfo,
+    prev_tab: SelectorTable,
+    next_tab: SelectorTable,
     mask_emb: Vec<f32>,
     cfg: DFlash2Config,
+    is_moe_target: bool,
 }
 
 impl DFlash2CpuData {
-    fn read_selector_row(&self, ti: &TensorInfo, tok_id: u32, dst: &mut [f32]) {
-        let cols = ti.cols();
-        let row_idx = (tok_id as usize).min(ti.rows().saturating_sub(1));
-        let rb = ti.qtype.row_bytes(cols);
-        let raw = self.gguf.tensor_bytes(ti);
-        let n = dst.len().min(cols);
-        crate::quant::dequantize_row(ti.qtype, &raw[row_idx * rb..(row_idx + 1) * rb], &mut dst[..n]);
+    #[inline]
+    fn read_selector_row(&self, tab: &SelectorTable, tok_id: u32, dst: &mut [f32]) {
+        tab.read_row(tok_id, dst);
     }
 
     fn walk_selector_lattice(
@@ -13625,7 +17057,7 @@ impl DFlash2CpuData {
             if k_len == 0 {
                 break;
             }
-            self.read_selector_row(&self.prev_ti, prev_id, &mut pred_vec);
+            self.read_selector_row(&self.prev_tab, prev_id, &mut pred_vec);
             let gate = &gates[p * rank..(p + 1) * rank];
             for r in 0..rank {
                 cond[r] = pred_vec[r] * gate[r];
@@ -13640,7 +17072,7 @@ impl DFlash2CpuData {
             };
             let inv_cap = if cap > 0.0 { 1.0 / cap } else { 0.0 };
             for (k, &(cid, unary)) in row_cands.iter().enumerate() {
-                self.read_selector_row(&self.next_ti, cid, &mut succ_vec);
+                self.read_selector_row(&self.next_tab, cid, &mut succ_vec);
                 let mut dot = 0.0f32;
                 for r in 0..rank {
                     dot += succ_vec[r] * cond[r];
@@ -13732,7 +17164,7 @@ impl DFlash2CpuData {
     ) -> (usize, f32) {
         let rank = self.cfg.selector_rank;
         let k_len = row_cands.len();
-        self.read_selector_row(&self.prev_ti, prev_id, pred_vec);
+        self.read_selector_row(&self.prev_tab, prev_id, pred_vec);
         for r in 0..rank {
             cond[r] = pred_vec[r] * gate[r];
         }
@@ -13746,7 +17178,7 @@ impl DFlash2CpuData {
         let mut best_k = 0usize;
         let mut best_s = f32::NEG_INFINITY;
         for (k, &(cid, unary)) in row_cands.iter().enumerate() {
-            self.read_selector_row(&self.next_ti, cid, succ_vec);
+            self.read_selector_row(&self.next_tab, cid, succ_vec);
             let mut dot = 0.0f32;
             for r in 0..rank {
                 dot += succ_vec[r] * cond[r];
@@ -13788,6 +17220,7 @@ impl DFlash2CpuData {
         temp: f32,
         rng_seed: u64,
         linear_only: bool,
+        req_nodes: usize,
     ) -> Vec<DraftTreeNode> {
         let tree_on = !linear_only && {
             static TO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -13807,13 +17240,24 @@ impl DFlash2CpuData {
                 })
                 .collect();
         }
-        let max_d = cands.len().min(7);
+        let target_cap = req_nodes.min(if self.is_moe_target { 7 } else { 15 });
+        let max_d = cands.len().min(target_cap);
         if max_d == 0 {
             return Vec::new();
         }
         let rank = self.cfg.selector_rank;
         let stochastic = temp > 1e-5;
-        let eff_temp = if stochastic { temp } else { 1.0 };
+        let sel_temp = {
+            static ST: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+            ST.get_or_init(|| {
+                std::env::var("FERRUM_DFLASH_SEL_TEMP")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            })
+            .unwrap_or(if self.is_moe_target { 1.0 } else { 1.25 })
+        };
+        let eff_temp = if stochastic { temp } else { sel_temp };
         let mut rng = if rng_seed == 0 { 0x85eb_ca6b_c2b2_ae35 } else { rng_seed ^ 0x85eb_ca6b };
         let mut next_f64 = || -> f64 {
             let mut x = rng;
@@ -13931,11 +17375,121 @@ impl DFlash2CpuData {
             return nodes;
         }
 
-        // Greedy EAGLE-2 best-first expected-acceptance expansion with tile-ratio cost gate (`N_TILE=4` vs `N_TILE=8`).
+        // Greedy EAGLE-2 best-first expected-acceptance expansion with optional primary-chain spine protection.
         if cands[0].is_empty() {
             return nodes;
         }
-        {
+        let first_thresh = if p_min > 0.0 { (p_min * 0.35).min(0.18) } else { 0.0f32 };
+        let b16_gain = {
+            static G: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+            G.get_or_init(|| {
+                std::env::var("FERRUM_DFLASH_B16_GAIN")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v >= 1.0)
+            })
+            .unwrap_or(if self.is_moe_target { 1.10 } else { 1.20 })
+        };
+        let node_min_override = {
+            static NM: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+            *NM.get_or_init(|| {
+                std::env::var("FERRUM_DFLASH_NODE_MIN")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+            })
+        };
+        let node_min = node_min_override.unwrap_or(if p_min <= 0.0 {
+            0.0
+        } else if self.is_moe_target {
+            0.04
+        } else {
+            0.012
+        });
+        let depth_gamma = {
+            static DG: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            *DG.get_or_init(|| {
+                std::env::var("FERRUM_DFLASH_DEPTH_GAMMA")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+            })
+        };
+        let spine_override = {
+            static SP: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            *SP.get_or_init(|| match std::env::var("FERRUM_DFLASH_SPINE").ok().as_deref() {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            })
+        };
+        let spine_on = spine_override.unwrap_or(false);
+        let max_spine = (target_cap / 3).clamp(2, 4);
+        let spine_min = {
+            static SM: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            *SM.get_or_init(|| {
+                std::env::var("FERRUM_DFLASH_SPINE_MIN")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.42)
+            })
+        };
+        let mut node_probs: Vec<f32> = Vec::with_capacity(target_cap);
+
+        if spine_on {
+            let mut cur_prev = cur_tok;
+            let mut parent_b = 0usize;
+            let mut cum_p = 1.0f32;
+            for dep in 1..=max_d {
+                let row_cands = &cands[dep - 1];
+                if row_cands.is_empty() {
+                    break;
+                }
+                let gate = &gates[(dep - 1) * rank..dep * rank];
+                let (best_k, best_p_eff) = self.score_selector_step(
+                    cur_prev, row_cands, gate, eff_temp,
+                    &mut pred_vec, &mut succ_vec, &mut cond, &mut probs,
+                );
+                if best_p_eff <= 0.0 {
+                    break;
+                }
+                let raw_best_p = if (eff_temp - 1.0).abs() <= 1e-5 {
+                    best_p_eff
+                } else {
+                    let mut raw_sum = 0.0f32;
+                    for &pr in &probs {
+                        raw_sum += (pr / best_p_eff).powf(eff_temp);
+                    }
+                    if raw_sum.is_finite() && raw_sum > 0.0 { 1.0 / raw_sum } else { 0.0 }
+                };
+                let mut dist = Vec::with_capacity(row_cands.len());
+                for k in 0..row_cands.len() {
+                    dist.push((row_cands[k].0, probs[k]));
+                }
+                expanded_tables.push((parent_b, dep, cum_p, dist));
+                if nodes.is_empty() {
+                    if raw_best_p <= 0.0 || raw_best_p < first_thresh {
+                        return nodes;
+                    }
+                } else if raw_best_p < spine_min || nodes.len() >= max_spine {
+                    break;
+                }
+                let tok = row_cands[best_k].0;
+                cum_p *= probs[best_k];
+                nodes.push(DraftTreeNode {
+                    tok,
+                    parent: parent_b,
+                    depth: dep,
+                    is_primary_sample: false,
+                    q_dist: Vec::new(),
+                });
+                node_probs.push(cum_p);
+                parent_b = nodes.len();
+                cur_prev = tok;
+            }
+        } else {
             let gate0 = &gates[..rank];
             let (_, best_p0) = self.score_selector_step(
                 cur_tok, &cands[0], gate0, eff_temp,
@@ -13951,30 +17505,29 @@ impl DFlash2CpuData {
             expanded_tables.push((0usize, 1usize, 1.0f32, dist));
         }
 
-        let target_cap = 7usize.min(max_d);
-        let first_thresh = if p_min > 0.0 { (p_min * 0.35).min(0.18) } else { 0.0f32 };
-        let mut node_probs: Vec<f32> = Vec::with_capacity(target_cap);
-        for _ in 0..target_cap {
-            let min_thresh = if nodes.is_empty() { first_thresh } else { 0.04f32 };
-            let mut best_cand: Option<(f32, usize, usize, u32)> = None;
+        while nodes.len() < target_cap {
+            let min_thresh = if nodes.is_empty() { first_thresh } else { node_min };
+            let mut best_cand: Option<(f32, f32, usize, usize, u32)> = None;
             for &(pb, dep, cp, ref dist) in &expanded_tables {
                 if dep > max_d {
                     continue;
                 }
+                let cp_rank = if (depth_gamma - 1.0).abs() > 1e-6 { cp.powf(depth_gamma) } else { cp };
                 for &(cid, pr) in dist {
-                    let score = cp * pr;
-                    if score <= 0.0 || score < min_thresh {
+                    let raw_cp = cp * pr;
+                    if raw_cp <= 0.0 || raw_cp < min_thresh {
                         continue;
                     }
                     if nodes.iter().any(|n| n.parent == pb && n.tok == cid) {
                         continue;
                     }
+                    let score = cp_rank * pr;
                     if best_cand.map_or(true, |b| score > b.0) {
-                        best_cand = Some((score, pb, dep, cid));
+                        best_cand = Some((score, raw_cp, pb, dep, cid));
                     }
                 }
             }
-            let Some((best_score, pb, dep, cid)) = best_cand else { break };
+            let Some((_, raw_cp, pb, dep, cid)) = best_cand else { break };
             nodes.push(DraftTreeNode {
                 tok: cid,
                 parent: pb,
@@ -13982,7 +17535,7 @@ impl DFlash2CpuData {
                 is_primary_sample: false,
                 q_dist: Vec::new(),
             });
-            node_probs.push(best_score);
+            node_probs.push(raw_cp);
             let new_b = nodes.len();
             if dep < max_d && nodes.len() < target_cap {
                 let gate = &gates[dep * rank..(dep + 1) * rank];
@@ -13996,15 +17549,25 @@ impl DFlash2CpuData {
                     for k in 0..row_cands.len() {
                         dist.push((row_cands[k].0, probs[k]));
                     }
-                    expanded_tables.push((new_b, dep + 1, best_score, dist));
+                    expanded_tables.push((new_b, dep + 1, raw_cp, dist));
                 }
             }
         }
-        if nodes.len() > 3 {
+        let trunc3 = self.is_moe_target
+            || std::env::var("FERRUM_DFLASH_TRUNC3").ok().as_deref() == Some("1");
+        if trunc3 && nodes.len() > 3 {
             let e3: f32 = 1.0 + node_probs[..3].iter().sum::<f32>();
             let en: f32 = 1.0 + node_probs.iter().sum::<f32>();
             if nodes.len() < 6 || en / e3 < 1.22 {
                 nodes.truncate(3);
+            }
+        } else if nodes.len() > 7 {
+            // Crossing 7 -> 8..15 drafts switches B8_LDS -> B16_LDS; only pay for the wider tile
+            // when the extra nodes lift expected accepted tokens by at least `b16_gain` (default 1.10x).
+            let e7: f32 = 1.0 + node_probs[..7].iter().sum::<f32>();
+            let en: f32 = 1.0 + node_probs.iter().sum::<f32>();
+            if en / e7 < b16_gain {
+                nodes.truncate(7);
             }
         }
         nodes
@@ -14573,23 +18136,38 @@ impl DFlash2Rank {
         let q_dim_l = self.n_heads_local * cfg.head_dim;
         let kv_dim_l = self.n_kv_local * cfg.head_dim;
         let anw = self.weights.get(&format!("{}.attn_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        target.launch_grouped_norm(dev, self.inp_l, anw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
-
+        let has_conv = self.weights.contains_key(&format!("{}.attn_conv_proj.weight", p))
+            && self.weights.contains_key(&format!("{}.attn_conv_base", p));
         let mut act_f = self.norm_buf;
         let act_q = self.conv_in_q;
-        if let (Some(&wcp), Some(&wcb)) = (
-            self.weights.get(&format!("{}.attn_conv_proj.weight", p)),
-            self.weights.get(&format!("{}.attn_conv_base", p)),
-        ) {
-            // conv_proj is Q4_K: launch_gemm reads the Q8_1 input, so quantize
-            // norm_buf first. Passing null here made the kernel read xq from
-            // address 0 (hipStreamSynchronize 719 on ROCm).
-            target.launch_quant(dev, self.norm_buf, self.norm_buf_q, b_cnt * d);
+        if d % 32 == 0 {
+            let mut xp = self.inp_l;
+            let mut wp = anw;
+            let mut op = self.norm_buf;
+            let mut oq = if has_conv { self.norm_buf_q } else { self.conv_in_q };
+            let mut gs = d as i32;
+            let mut ng = 1i32;
+            let mut ep = cfg.rms_eps;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
+                &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
+                &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+        } else {
+            target.launch_grouped_norm(dev, self.inp_l, anw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
+            target.launch_quant(dev, self.norm_buf, if has_conv { self.norm_buf_q } else { self.conv_in_q }, b_cnt * d);
+        }
+        if has_conv {
+            let (Some(&wcp), Some(&wcb)) = (
+                self.weights.get(&format!("{}.attn_conv_proj.weight", p)),
+                self.weights.get(&format!("{}.attn_conv_base", p)),
+            ) else { return };
             target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
-        } else {
-            target.launch_quant(dev, self.norm_buf, self.conv_in_q, b_cnt * d);
         }
 
         let (Some(&wq), Some(&wk), Some(&wv), Some(&wo)) = (
@@ -14599,12 +18177,9 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.attn_output.weight", p)),
         ) else { return };
         debug_sync_checkpoint(dev, &format!("draft_attn{}_norm_conv b={}", l, b_cnt));
-        let fused_qkv = target.try_launch_multi4_q4k(
-            dev,
-            [(Some(wq), self.fa_q), (Some(wk), self.fa_k), (Some(wv), self.fa_v), (None, std::ptr::null_mut())],
-            act_q,
-            b_cnt,
-        );
+        let qkv_entries = [(Some(wq), self.fa_q), (Some(wk), self.fa_k), (Some(wv), self.fa_v), (None, std::ptr::null_mut())];
+        let fused_qkv = target.try_launch_multi_zm(dev, qkv_entries, act_q, b_cnt)
+            || target.try_launch_multi4_q4k(dev, qkv_entries, act_q, b_cnt);
         if !fused_qkv {
             target.launch_gemm(dev, wq, act_f, act_q, self.fa_q, b_cnt, q_dim_l);
             target.launch_gemm(dev, wk, act_f, act_q, self.fa_k, b_cnt, kv_dim_l);
@@ -14683,7 +18258,9 @@ impl DFlash2Rank {
             let mut nce = if cfg.causal { 0i32 } else { end_pos as i32 };
             let mut td0 = 0u64;
             let mut ta0 = 0u64;
-            let mut ps: [*mut core::ffi::c_void; 24] = [
+            let fuse_oq_direct_d = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
+            let mut oqd: *mut core::ffi::c_void = if fuse_oq_direct_d { self.fa_out_q } else { std::ptr::null_mut() };
+            let mut ps: [*mut core::ffi::c_void; 25] = [
                 &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
                 &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _,
                 &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _,
@@ -14694,6 +18271,7 @@ impl DFlash2Rank {
                 &mut sel_st as *mut _ as *mut _, &mut swa as *mut _ as *mut _,
                 &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _, &mut nce as *mut _ as *mut _,
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
+                &mut oqd as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(
                 target.k.gqa_paged_shared_decode,
@@ -14705,6 +18283,7 @@ impl DFlash2Rank {
             );
         }
         debug_sync_checkpoint(dev, &format!("draft_attn{}_gqa b={} pos0={} eff_attend={} split_k={} group={}", l, b_cnt, pos0, eff_attend, split_k, group));
+        let fuse_oq_direct = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
             let mut pm = self.fa_pm;
@@ -14725,7 +18304,7 @@ impl DFlash2Rank {
             ];
             let _ = dev.raw_launch(target.k.gqa_splitk_reduce, self.n_heads_local as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
-        if !fuse_oq {
+        if !fuse_oq && !fuse_oq_direct {
             target.launch_quant(dev, self.fa_out, self.fa_out_q, b_cnt * q_dim_l);
         }
         target.launch_gemm(dev, wo, self.fa_out, self.fa_out_q, self.block_out, b_cnt, d);
@@ -14771,23 +18350,38 @@ impl DFlash2Rank {
         let p = format!("blk.{}", l);
         let d = cfg.n_embd;
         let fnw = self.weights.get(&format!("{}.ffn_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        target.launch_grouped_norm(dev, self.inp_l, fnw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
-
+        let has_conv = self.weights.contains_key(&format!("{}.ffn_conv_proj.weight", p))
+            && self.weights.contains_key(&format!("{}.ffn_conv_base", p));
         let mut act_f = self.norm_buf;
         let act_q = self.conv_in_q;
-        if let (Some(&wcp), Some(&wcb)) = (
-            self.weights.get(&format!("{}.ffn_conv_proj.weight", p)),
-            self.weights.get(&format!("{}.ffn_conv_base", p)),
-        ) {
-            // conv_proj is Q4_K: launch_gemm reads the Q8_1 input, so quantize
-            // norm_buf first. Passing null here made the kernel read xq from
-            // address 0 (hipStreamSynchronize 719 on ROCm).
-            target.launch_quant(dev, self.norm_buf, self.norm_buf_q, b_cnt * d);
+        if d % 32 == 0 {
+            let mut xp = self.inp_l;
+            let mut wp = fnw;
+            let mut op = self.norm_buf;
+            let mut oq = if has_conv { self.norm_buf_q } else { self.conv_in_q };
+            let mut gs = d as i32;
+            let mut ng = 1i32;
+            let mut ep = cfg.rms_eps;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
+                &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
+                &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+        } else {
+            target.launch_grouped_norm(dev, self.inp_l, fnw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
+            target.launch_quant(dev, self.norm_buf, if has_conv { self.norm_buf_q } else { self.conv_in_q }, b_cnt * d);
+        }
+        if has_conv {
+            let (Some(&wcp), Some(&wcb)) = (
+                self.weights.get(&format!("{}.ffn_conv_proj.weight", p)),
+                self.weights.get(&format!("{}.ffn_conv_base", p)),
+            ) else { return };
             target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
-        } else {
-            target.launch_quant(dev, self.norm_buf, self.conv_in_q, b_cnt * d);
         }
 
         let (Some(&wg), Some(&wu), Some(&wdn)) = (
@@ -14796,6 +18390,140 @@ impl DFlash2Rank {
             self.weights.get(&format!("{}.ffn_down.weight", p)),
         ) else { return };
         let ff = self.n_ff_local;
+        let wmode = wmma_mode(
+            dev.backend_tag(),
+            dev.arch_tag(),
+            prefill_path_effective(dev.backend_tag(), dev.arch_tag()),
+            wmma_opt_out(),
+        );
+        let zm_b16_mode = zm_ffn_b16_mode();
+        let zm_min_b = if zm_wmma_b8() { 5 } else { 9 };
+        let zm_wmma_split = b_cnt >= zm_min_b && wmode == WmmaMode::Iu8;
+        if zm_b16_mode == ZmFfnB16Mode::Gu2
+            && (zm_min_b..=16).contains(&b_cnt)
+            && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+            && wu.qtype == wg.qtype
+            && wg.cols == wu.cols
+            && wg.cols % 256 == 0
+            && ff >= 256
+            && ff % 32 == 0
+        {
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let h_opt = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
+            if target.try_launch_gu2_q8_wmma(dev, wg, wu, act_q, h_opt, self.ff_hq, b_cnt) {
+                target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+                return;
+            }
+        }
+        if (9..=16).contains(&b_cnt)
+            && zm_b16_mode != ZmFfnB16Mode::Gu2
+            && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+            && wu.qtype == wg.qtype
+            && wg.cols == wu.cols
+            && wg.cols % 256 == 0
+            && ff >= 256
+            && ff % 32 == 0
+        {
+            let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let mut wgp = wg.ptr;
+            let mut wup = wu.ptr;
+            let mut xp = act_q;
+            let mut hp = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
+            let mut hqp = self.ff_hq;
+            let mut ci = wg.cols as i32;
+            let mut ffi = ff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                &mut hqp as *mut _ as *mut _, &mut ci as *mut _ as *mut _,
+                &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let (kfn, bx) = if zm_b16_mode == ZmFfnB16Mode::Wmma && wmode == WmmaMode::Iu8 {
+                (target.k.ffn_gu_q8_zm_wmma_n16[zi], 128u32)
+            } else {
+                (target.k.ffn_gu_q8_zm_b16_soa[zi], 512u32)
+            };
+            let _ = dev.raw_launch(kfn, (ff / 32) as u32, 1, 1, bx, 1, 1, 0, &mut ps);
+            target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            return;
+        }
+        if (2..=8).contains(&b_cnt)
+            && !zm_wmma_split
+            && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+            && wu.qtype == wg.qtype
+            && wg.cols == wu.cols
+            && wg.cols % 256 == 0
+            && ff >= 256
+            && ff % 32 == 0
+        {
+            let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let mut wgp = wg.ptr;
+            let mut wup = wu.ptr;
+            let mut xp = act_q;
+            let mut hp = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
+            let mut hqp = self.ff_hq;
+            let mut ci = wg.cols as i32;
+            let mut ffi = ff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 8] = [
+                &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                &mut hqp as *mut _ as *mut _, &mut ci as *mut _ as *mut _,
+                &mut ffi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(target.k.ffn_gu_q8_zm_b8_soa[zi], (ff / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps);
+            target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            return;
+        }
+        if b_cnt <= 16
+            && !zm_wmma_split
+            && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
+            && wu.qtype == wg.qtype
+            && wg.cols == wu.cols
+            && wg.cols % 256 == 0
+            && ff >= 256
+        {
+            let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
+            let mut wgp = wg.ptr;
+            let mut wup = wu.ptr;
+            let mut xp = act_q;
+            let mut hp = self.ff_h;
+            let mut ci = wg.cols as i32;
+            let mut ffi = ff as i32;
+            if b_cnt == 1 && wg.cols <= 20480 {
+                let kfn = match zi {
+                    0 => target.k.ffn_gu_swiglu_iq3_s_b1_lds,
+                    1 => target.k.ffn_gu_swiglu_q3_k_b1_lds,
+                    _ => target.k.ffn_gu_swiglu_iq2_xxs_b1_lds,
+                };
+                let mut ps: [*mut core::ffi::c_void; 6] = [
+                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                    &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(kfn, ((ff + 7) / 8) as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+            } else {
+                let (kfn, gx, bx) = if b_cnt <= 8 {
+                    (target.k.ffn_gu_zm_b8_lds[zi], ((ff + 15) / 16) as u32, 256u32)
+                } else {
+                    (target.k.ffn_gu_zm_b16_lds[zi], ((ff + 15) / 16) as u32, 256u32)
+                };
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 7] = [
+                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                    &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(kfn, gx, 1, 1, bx, 1, 1, 0, &mut ps);
+            }
+            target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
+            target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            return;
+        }
         if b_cnt == 1
             && wg.qtype == GgmlType::Q4K
             && wu.qtype == GgmlType::Q4K
@@ -14850,12 +18578,15 @@ impl DFlash2Rank {
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
             return;
         }
-        target.launch_gemm(dev, wg, act_f, act_q, self.ff_g, b_cnt, ff);
-        target.launch_gemm(dev, wu, act_f, act_q, self.ff_u, b_cnt, ff);
+        if !target.try_launch_gu2_wmma(dev, wg, wu, act_q, self.ff_g, self.ff_u, b_cnt) {
+            target.launch_gemm(dev, wg, act_f, act_q, self.ff_g, b_cnt, ff);
+            target.launch_gemm(dev, wu, act_f, act_q, self.ff_u, b_cnt, ff);
+        }
         if ff % 32 == 0 {
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
             let mut gp = self.ff_g;
             let mut up = self.ff_u;
-            let mut hp = self.ff_h;
+            let mut hp = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
             let mut hqp = self.ff_hq;
             let mut ffi = ff as i32;
             let mut bc = b_cnt as i32;
@@ -14918,21 +18649,9 @@ impl DFlash2Rank {
         if let Some(&wout) = target.weights.get("output.weight").or_else(|| target.weights.get("token_embd.weight")) {
             target.launch_gemm(dev, wout, self.norm_buf, self.norm_buf_q, target.sc.logits, n_out, v_local);
         }
-        let apply_scale = cfg.logit_scale != 0.0;
-        let apply_cap = !cfg.softcap_post && cfg.final_logit_softcap > 0.0;
-        if apply_scale || apply_cap {
-            let n = n_out * v_local;
-            let mut lp = target.sc.logits;
-            let mut ni = n as i32;
-            let mut sc = if apply_scale { cfg.logit_scale } else { 1.0 };
-            let mut cap = if apply_cap { cfg.final_logit_softcap } else { 0.0 };
-            let mut ps: [*mut core::ffi::c_void; 4] = [
-                &mut lp as *mut _ as *mut _, &mut ni as *mut _ as *mut _,
-                &mut sc as *mut _ as *mut _, &mut cap as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(target.k.logit_scale_softcap, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
-        }
-        target.launch_topk(dev, v_local, n_out, cfg.selector_top_k, target.sc.topk_out_dev)
+        let eff_scale = if cfg.logit_scale != 0.0 { cfg.logit_scale } else { 1.0 };
+        let eff_cap = if !cfg.softcap_post && cfg.final_logit_softcap > 0.0 { cfg.final_logit_softcap } else { 0.0 };
+        target.launch_topk_scaled(dev, v_local, n_out, cfg.selector_top_k, eff_scale, eff_cap, target.sc.topk_out_dev)
     }
 
     fn stage_block_input(
@@ -15027,18 +18746,18 @@ impl DFlash2Engine {
     ) -> Result<Self, String> {
         let is_qwen4 = target_cfg.arch.is_qwen4();
         let cfg = DFlash2Config::from_gguf(&draft_gguf, target_cfg)?;
-        let prev_ti = draft_gguf
-            .tensors
-            .get("selector_predecessor.weight")
-            .cloned()
-            .ok_or("missing selector_predecessor.weight in dflash GGUF")?;
-        let next_ti = draft_gguf
-            .tensors
-            .get("selector_successor.weight")
-            .cloned()
-            .ok_or("missing selector_successor.weight in dflash GGUF")?;
-        let kv_is_q8 = ctk == KvQuant::Q8_0 && ctv == KvQuant::Q8_0 && cfg.head_dim % 32 == 0;
-        let cpu = DFlash2CpuData { gguf: draft_gguf.clone(), prev_ti, next_ti, mask_emb, cfg: cfg.clone() };
+        let prev_tab = SelectorTable::from_gguf(&draft_gguf, "selector_predecessor.weight")?;
+        let next_tab = SelectorTable::from_gguf(&draft_gguf, "selector_successor.weight")?;
+        let q8_like = |k: KvQuant| matches!(k, KvQuant::Q8_0 | KvQuant::Q5Rot | KvQuant::Q4Rot);
+        // The drafter keeps its own (compact Q8_0) KV ring even when the target KV is Hadamard-rotated q5/q4.
+        let kv_is_q8 = q8_like(ctk) && q8_like(ctv) && cfg.head_dim % 32 == 0;
+        let cpu = DFlash2CpuData {
+            prev_tab,
+            next_tab,
+            mask_emb,
+            cfg: cfg.clone(),
+            is_moe_target: target_cfg.n_experts > 0,
+        };
         let need_snaps = if is_qwen4 { cfg.block_size.saturating_sub(1) } else { 0 };
 
         if let Some((dual, dev0, dev1)) = target_dual {
@@ -15113,6 +18832,14 @@ impl DFlash2Engine {
             DFlash2Inner::DualTp2 { ranks, .. } => ranks[0].vram_used_bytes + ranks[1].vram_used_bytes,
         };
         base + self.extra_vram_bytes
+    }
+
+    pub fn warm_cpu_tables(&self) {
+        let cpu = match &self.inner {
+            DFlash2Inner::Single { cpu, .. } | DFlash2Inner::DualTp2 { cpu, .. } => cpu,
+        };
+        crate::os::warm_and_try_lock_slice(&cpu.prev_tab.bytes);
+        crate::os::warm_and_try_lock_slice(&cpu.next_tab.bytes);
     }
 
     pub fn reset_slot_state(&self, dev0: &dyn StreamGpuDevice, dev1: Option<&dyn StreamGpuDevice>, slot_id: usize) {
@@ -15215,13 +18942,31 @@ impl DFlash2Engine {
         if eff_d == 0 {
             return Ok(Vec::new());
         }
-        let b_cnt = 1 + eff_d;
+        let is_moe_target = match &self.inner {
+            DFlash2Inner::Single { cpu, .. } | DFlash2Inner::DualTp2 { cpu, .. } => cpu.is_moe_target,
+        };
+        let draft_d_cap = {
+            static DC: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            *DC.get_or_init(|| {
+                std::env::var("FERRUM_DFLASH_DRAFT_D")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&v| v >= 1)
+            })
+        };
+        let default_d_cap = if !is_moe_target && !self.linear_only {
+            Some(if eff_d <= 7 { 6usize } else { 7usize })
+        } else {
+            None
+        };
+        let eff_d_gpu = draft_d_cap.or(default_d_cap).map_or(eff_d, |c| eff_d.min(c.max(1)));
+        let b_cnt = 1 + eff_d_gpu;
 
         match &self.inner {
             DFlash2Inner::Single { cpu, rank0 } => {
                 let (plan, dev) = target_single.ok_or("missing single target for DFlash2 draft")?;
                 dev.set_device_active();
-                rank0.stage_block_input(dev, plan, &cpu.cfg, cur_tok_emb, eff_d);
+                rank0.stage_block_input(dev, plan, &cpu.cfg, cur_tok_emb, eff_d_gpu);
                 debug_sync_checkpoint(dev, &format!("draft_stage b={} pos={}", b_cnt, cur_pos));
                 unsafe {
                     for l in 0..cpu.cfg.n_layers {
@@ -15233,17 +18978,17 @@ impl DFlash2Engine {
                         debug_sync_checkpoint(dev, &format!("draft_layer{}_ffn_post b={}", l, b_cnt));
                     }
                     let ke = rank0
-                        .launch_head_and_topk(dev, plan, &cpu.cfg, eff_d, true)
+                        .launch_head_and_topk(dev, plan, &cpu.cfg, eff_d_gpu, true)
                         .ok_or("DFlash2 launch_topk unsupported for vocab/k")?;
-                    debug_sync_checkpoint(dev, &format!("draft_head_topk eff_d={}", eff_d));
+                    debug_sync_checkpoint(dev, &format!("draft_head_topk eff_d={}", eff_d_gpu));
                     dev.raw_stream_sync()?;
-                    let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, eff_d * ke);
-                    let mut cands = Vec::with_capacity(eff_d);
-                    for p in 0..eff_d {
+                    let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, eff_d_gpu * ke);
+                    let mut cands = Vec::with_capacity(eff_d_gpu);
+                    for p in 0..eff_d_gpu {
                         cands.push(pairs[p * ke..(p + 1) * ke].iter().map(|it| (it.id, it.val)).collect());
                     }
-                    let gates = std::slice::from_raw_parts(rank0.gate_host as *const f32, eff_d * cpu.cfg.selector_rank);
-                    Ok(cpu.build_draft_tree(cur_tok, &cands, gates, p_min, temp, rng_seed, self.linear_only))
+                    let gates = std::slice::from_raw_parts(rank0.gate_host as *const f32, eff_d_gpu * cpu.cfg.selector_rank);
+                    Ok(cpu.build_draft_tree(cur_tok, &cands, gates, p_min, temp, rng_seed, self.linear_only, eff_d))
                 }
             }
             DFlash2Inner::DualTp2 { cpu, ranks } => {
@@ -15252,9 +18997,9 @@ impl DFlash2Engine {
                     return Err("DFlash2 DualTp2 requires Tp2 target".to_string());
                 };
                 dev0.set_device_active();
-                ranks[0].stage_block_input(dev0, &tp.ranks[0], &cpu.cfg, cur_tok_emb, eff_d);
+                ranks[0].stage_block_input(dev0, &tp.ranks[0], &cpu.cfg, cur_tok_emb, eff_d_gpu);
                 dev1.set_device_active();
-                ranks[1].stage_block_input(dev1, &tp.ranks[1], &cpu.cfg, cur_tok_emb, eff_d);
+                ranks[1].stage_block_input(dev1, &tp.ranks[1], &cpu.cfg, cur_tok_emb, eff_d_gpu);
                 unsafe {
                     for l in 0..cpu.cfg.n_layers {
                         dev0.set_device_active();
@@ -15276,19 +19021,19 @@ impl DFlash2Engine {
                     }
                     dev0.set_device_active();
                     let ke0 = ranks[0]
-                        .launch_head_and_topk(dev0, &tp.ranks[0], &cpu.cfg, eff_d, true)
+                        .launch_head_and_topk(dev0, &tp.ranks[0], &cpu.cfg, eff_d_gpu, true)
                         .ok_or("DFlash2 rank0 launch_topk unsupported")?;
                     dev1.set_device_active();
                     let ke1 = ranks[1]
-                        .launch_head_and_topk(dev1, &tp.ranks[1], &cpu.cfg, eff_d, false)
+                        .launch_head_and_topk(dev1, &tp.ranks[1], &cpu.cfg, eff_d_gpu, false)
                         .ok_or("DFlash2 rank1 launch_topk unsupported")?;
                     dev0.raw_stream_sync()?;
                     dev1.raw_stream_sync()?;
 
-                    let s0 = std::slice::from_raw_parts(tp.ranks[0].sc.topk_out_host as *const TopKPair, eff_d * ke0);
-                    let s1 = std::slice::from_raw_parts(tp.ranks[1].sc.topk_out_host as *const TopKPair, eff_d * ke1);
-                    let mut cands = Vec::with_capacity(eff_d);
-                    for p in 0..eff_d {
+                    let s0 = std::slice::from_raw_parts(tp.ranks[0].sc.topk_out_host as *const TopKPair, eff_d_gpu * ke0);
+                    let s1 = std::slice::from_raw_parts(tp.ranks[1].sc.topk_out_host as *const TopKPair, eff_d_gpu * ke1);
+                    let mut cands = Vec::with_capacity(eff_d_gpu);
+                    for p in 0..eff_d_gpu {
                         let mut merged = Vec::with_capacity(ke0 + ke1);
                         for it in &s0[p * ke0..(p + 1) * ke0] {
                             merged.push((it.id, it.val));
@@ -15304,8 +19049,8 @@ impl DFlash2Engine {
                         merged.truncate(cpu.cfg.selector_top_k);
                         cands.push(merged);
                     }
-                    let gates = std::slice::from_raw_parts(ranks[0].gate_host as *const f32, eff_d * cpu.cfg.selector_rank);
-                    Ok(cpu.build_draft_tree(cur_tok, &cands, gates, p_min, temp, rng_seed, self.linear_only))
+                    let gates = std::slice::from_raw_parts(ranks[0].gate_host as *const f32, eff_d_gpu * cpu.cfg.selector_rank);
+                    Ok(cpu.build_draft_tree(cur_tok, &cands, gates, p_min, temp, rng_seed, self.linear_only, eff_d))
                 }
             }
         }
@@ -15896,7 +19641,7 @@ mod tests {
 
         for kname in [
             "quantize_q8_1", "embed_tok_q5_k", "embed_tok_f32",
-            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_iq4_xs_wmma_iu8", "q4_gemm_iq4_xs_wmma_fp8", "q4_gemm_q4_k_wmma_iu8", "q4_gemm_q4_k_wmma_fp8", "wmma_splitk_reduce", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b32", "q4_gemm_q4_k_b32_m16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
+            "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_iq4_xs_wmma_iu8", "q4_gemm_iq4_xs_wmma_fp8", "q4_gemm_q4_k_wmma_iu8", "q4_gemm_q4_k_wmma_fp8", "q4_gemm_iq3_s_wmma_iu8", "q4_gemm_q3_k_wmma_iu8", "q4_gemm_iq2_xxs_wmma_iu8", "q4_gemm_q6_k_wmma_iu8", "q4_gemm_iq4_xs_wmma_n16_iu8", "q4_gemm_q4_k_wmma_n16_iu8", "q4_gemm_iq3_s_wmma_n16_iu8", "q4_gemm_q3_k_wmma_n16_iu8", "q4_gemm_iq2_xxs_wmma_n16_iu8", "q4_gemm_q6_k_wmma_n16_iu8", "q4_gu2_iq3_s_wmma_n16_iu8", "q4_gu2_q3_k_wmma_n16_iu8", "q4_gu2_iq2_xxs_wmma_n16_iu8", "q4_ffn_gate_up_swiglu_iq3_s_wmma_n16_iu8", "q4_ffn_gate_up_swiglu_q3_k_wmma_n16_iu8", "q4_ffn_gate_up_swiglu_iq2_xxs_wmma_n16_iu8", "q4_multi4_iq3_s_wmma_n16_iu8", "q4_multi4_q3_k_wmma_n16_iu8", "multi4_splitk_reduce", "wmma_splitk_reduce", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_iq3_s_b1_lds", "q4_gemm_q3_k_b1_lds", "q4_gemm_iq2_xxs_b1_lds", "q4_gemm_q6_k_b1_lds", "q4_gemm_iq3_s_b8_lds", "q4_gemm_q3_k_b8_lds", "q4_gemm_iq2_xxs_b8_lds", "q4_gemm_q6_k_b8_lds", "q4_gemm_iq3_s_b16_lds", "q4_gemm_q3_k_b16_lds", "q4_gemm_iq2_xxs_b16_lds", "q4_gemm_q6_k_b16_lds", "q4_multi4_iq3_s_b1_lds", "q4_multi4_q3_k_b1_lds", "q4_multi4_iq3_s_b8_lds", "q4_multi4_q3_k_b8_lds", "q4_multi4_iq3_s_b16_lds", "q4_multi4_q3_k_b16_lds", "q4_ffn_gate_up_swiglu_iq3_s_b1_lds", "q4_ffn_gate_up_swiglu_q3_k_b1_lds", "q4_ffn_gate_up_swiglu_iq2_xxs_b1_lds", "q4_ffn_gate_up_swiglu_iq3_s_b8_lds", "q4_ffn_gate_up_swiglu_q3_k_b8_lds", "q4_ffn_gate_up_swiglu_iq2_xxs_b8_lds", "q4_ffn_gate_up_swiglu_iq3_s_b16_lds", "q4_ffn_gate_up_swiglu_q3_k_b16_lds", "q4_ffn_gate_up_swiglu_iq2_xxs_b16_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b32", "q4_gemm_q4_k_b32_m16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
             "q4_qkvg_q4_k_b1_lds", "q4_qkvg_q4_k_b4", "q4_qkvg_q4_k_b8", "q4_qkvg_q4_k_b16", "q4_qkvg_q4_k_b32",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "q4_ffn_gate_up_swiglu_q4_k_b8", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
@@ -15919,6 +19664,7 @@ mod tests {
             "qkv_prep_imrope_kv_k",
             "qkv_prep_std_kv_k",
             "rms_norm_residual_add_k",
+            "rms_norm_res_add_prenorm_q8_1_k",
             "swiglu_dense_f32_k",
             "swiglu_dense_q8_1_k",
             "qsa_write_raw_k", "qsa_pool_blocks_k", "qsa_q_norm_rope_k",
@@ -16267,10 +20013,22 @@ mod tests {
             let y16 = run("q4_gemm_q4_k_b16", 64, 16);
             let y32 = run("q4_gemm_q4_k_b32", 32, 32);
             let y32m = run("q4_gemm_q4_k_b32_m16", 16, 32);
-            for i in 0..y16.len() {
-                assert!((y16[i] - y32[i]).abs() < 1e-4, "b32 idx {} {} vs {}", i, y16[i], y32[i]);
-                assert!((y16[i] - y32m[i]).abs() < 1e-4, "b32_m16 idx {} {} vs {}", i, y16[i], y32m[i]);
-            }
+            let rel_rms = |a: &[f32], b: &[f32]| -> f64 {
+                let (mut num, mut den) = (0f64, 0f64);
+                for i in 0..a.len() {
+                    let d = (a[i] - b[i]) as f64;
+                    num += d * d;
+                    den += (b[i] as f64) * (b[i] as f64);
+                }
+                (num / den.max(1e-30)).sqrt()
+            };
+            let rr32 = rel_rms(&y32, &y16);
+            let rr32m = rel_rms(&y32m, &y16);
+            let ma32 = y16.iter().zip(&y32).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let ma32m = y16.iter().zip(&y32m).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("prefill_q4k_b32 relRMS={:.3e}/{:.3e} maxAbs={:.3e}/{:.3e}", rr32, rr32m, ma32, ma32m);
+            assert!(rr32 < 1e-6 && ma32 < 1e-3, "b32 relRMS={} maxAbs={}", rr32, ma32);
+            assert!(rr32m < 1e-6 && ma32m < 1e-3, "b32_m16 relRMS={} maxAbs={}", rr32m, ma32m);
             dev.raw_free_dev(xq_dev);
             dev.free_weight_buf(w_buf);
         }
@@ -16472,6 +20230,1159 @@ mod tests {
             dev.raw_free_dev(xq_dev);
         }
         dev.module_unload(module);
+    }
+
+    /// IQ3_S / Q3_K / Q6_K LDS b=1 decode kernels (all GPUs) and the N16/N32 iu8 WMMA tiles for
+    /// IQ3_S / Q3_K / IQ2_XXS / Q6_K / IQ4_XS / Q4_K (gfx120x only) against the generic dp4a kernels.
+    /// rows=1027 (not a multiple of 64) exercises the row tail; split-K 1/2/4 the K slicing.
+    #[test]
+    fn zero_min_b1_lds_and_wmma_tiles_match_dp4a() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let on_wmma = dev.backend_tag() == "rocm" && is_gfx120x(dev.arch_tag());
+        let (cols, rows) = (1024usize, 1027usize);
+        let nb256 = cols / 256;
+        let nb32 = cols / 32;
+        let mut rng = 0x7e57_c0deu32;
+        let mut next = move || {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        let f16b = |v: f32| crate::quant::f32_to_f16(v).to_le_bytes();
+        // (name, block bytes, b1 LDS kernel, dp4a b1 ref, dp4a mid ref (kernel, m_tile, n_tile), has N32 tile)
+        struct Fmt {
+            name: &'static str,
+            blk: usize,
+            b1: Option<&'static str>,
+            ref1: &'static str,
+            ref_mid: (&'static str, usize, usize),
+            has_n32: bool,
+        }
+        let fmts = [
+            Fmt { name: "iq3_s", blk: 110, b1: Some("q4_gemm_iq3_s_b1_lds"), ref1: "q4_gemm_gen_iq3_s", ref_mid: ("q4_gemm_gen_iq3_s_b16", 4, 16), has_n32: true },
+            Fmt { name: "q3_k", blk: 110, b1: Some("q4_gemm_q3_k_b1_lds"), ref1: "q4_gemm_gen_q3_k", ref_mid: ("q4_gemm_gen_q3_k_b16", 4, 16), has_n32: true },
+            Fmt { name: "iq2_xxs", blk: 66, b1: Some("q4_gemm_iq2_xxs_b1_lds"), ref1: "q4_gemm_gen_iq2_xxs", ref_mid: ("q4_gemm_gen_iq2_xxs_b16", 4, 16), has_n32: true },
+            Fmt { name: "q6_k", blk: 210, b1: Some("q4_gemm_q6_k_b1_lds"), ref1: "q4_gemm_q6_k", ref_mid: ("q4_gemm_q6_k_b8", 4, 8), has_n32: true },
+            Fmt { name: "iq4_xs", blk: 136, b1: None, ref1: "q4_gemm_iq4_xs", ref_mid: ("q4_gemm_iq4_xs_b8", 4, 8), has_n32: false },
+            Fmt { name: "q4_k", blk: 144, b1: None, ref1: "q4_gemm_q4_k", ref_mid: ("q4_gemm_q4_k_b16", 64, 16), has_n32: false },
+        ];
+        unsafe {
+            let max_b = 37usize;
+            let mut xq_raw = vec![0u8; max_b * nb32 * 40];
+            for blk in xq_raw.chunks_mut(40) {
+                let d = 0.05f32;
+                let mut qsum = 0i32;
+                for b in blk[8..].iter_mut() {
+                    *b = ((next() % 61) as i32 - 30) as i8 as u8;
+                    qsum += *b as i8 as i32;
+                }
+                blk[0..4].copy_from_slice(&d.to_le_bytes());
+                blk[4..8].copy_from_slice(&(d * qsum as f32).to_le_bytes());
+            }
+            let xq_dev = dev.raw_alloc_dev(xq_raw.len()).unwrap();
+            assert_eq!(dev.raw_h2d_async(xq_dev, xq_raw.as_ptr() as *const _, xq_raw.len()), 0);
+            let part_dev = dev.raw_alloc_dev(4 * max_b * rows * 4).unwrap();
+            let rel_rms = |y: &[f32], r: &[f32]| -> f64 {
+                let (mut num, mut den) = (0f64, 0f64);
+                for i in 0..y.len() {
+                    let d = (y[i] - r[i]) as f64;
+                    num += d * d;
+                    den += (r[i] as f64) * (r[i] as f64);
+                }
+                (num / den.max(1e-30)).sqrt()
+            };
+            for f in &fmts {
+                let mut w_raw = vec![0u8; rows * nb256 * f.blk];
+                for blk in w_raw.chunks_mut(f.blk) {
+                    for b in blk.iter_mut() {
+                        *b = next();
+                    }
+                    match f.name {
+                        "iq3_s" | "iq2_xxs" => blk[0..2].copy_from_slice(&f16b(0.02)),
+                        "q3_k" => blk[108..110].copy_from_slice(&f16b(0.002)),
+                        "q6_k" => blk[208..210].copy_from_slice(&f16b(0.002)),
+                        _ => {
+                            blk[0..2].copy_from_slice(&f16b(0.02));
+                            if f.name == "q4_k" {
+                                blk[2..4].copy_from_slice(&f16b(0.01));
+                            }
+                        }
+                    }
+                }
+                let mut vram_rem = u64::MAX;
+                let w_buf = dev.upload_weight_auto(&w_raw, true, &mut vram_rem).unwrap();
+                let run_std = |kname: &str, gx: u32, gy: u32, bx: u32, b_cnt: usize| -> Vec<f32> {
+                    let kf = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing {}: {}", kname, e));
+                    let (y_host, y_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                    std::ptr::write_bytes(y_host as *mut u8, 0, b_cnt * rows * 4);
+                    let mut p_w = w_buf.ptr;
+                    let mut p_xq = xq_dev;
+                    let mut p_y = y_dev;
+                    let mut p_c = cols as i32;
+                    let mut p_r = rows as i32;
+                    let mut p_b = b_cnt as i32;
+                    let mut p_os = rows as i32;
+                    let mut ps = [
+                        &mut p_w as *mut _ as *mut core::ffi::c_void,
+                        &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                        &mut p_y as *mut _ as *mut core::ffi::c_void,
+                        &mut p_c as *mut _ as *mut core::ffi::c_void,
+                        &mut p_r as *mut _ as *mut core::ffi::c_void,
+                        &mut p_b as *mut _ as *mut core::ffi::c_void,
+                        &mut p_os as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(kf, gx, gy, 1, bx, 1, 1, 0, &mut ps), 0, "launch {}", kname);
+                    dev.raw_stream_sync().unwrap();
+                    let out = std::slice::from_raw_parts(y_host as *const f32, b_cnt * rows).to_vec();
+                    dev.raw_free_host(y_host);
+                    out
+                };
+                // --- b = 1 LDS decode kernels (every GPU) ---
+                if let Some(k1) = f.b1 {
+                    let y_ref = run_std(f.ref1, ((rows + 3) / 4) as u32, 1, 128, 1);
+                    let y = run_std(k1, ((rows + 7) / 8) as u32, 1, 256, 1);
+                    let rr = rel_rms(&y, &y_ref);
+                    eprintln!("b1_lds {} relRMS={:.3e}", f.name, rr);
+                    assert!(rr < 1e-5, "{} b1_lds relRMS={}", f.name, rr);
+                }
+                // --- chunked b8_lds / b16_lds + fused FFN gate+up+SwiGLU + multi4 (every GPU) ---
+                if f.has_n32 {
+                    let (rk, rm, rn) = f.ref_mid;
+                    for &(b_cnt, suf, bn) in &[(7usize, "b8_lds", 8usize), (16usize, "b16_lds", 16usize)] {
+                        let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                        let kn = format!("q4_gemm_{}_{}", f.name, suf);
+                        let y = run_std(&kn, ((rows + 15) / 16) as u32, ((b_cnt + bn - 1) / bn) as u32, 256, b_cnt);
+                        let rr = rel_rms(&y, &y_ref);
+                        eprintln!("{} {} b={} relRMS={:.3e}", suf, f.name, b_cnt, rr);
+                        assert!(rr < 1e-5, "{} {} b={} relRMS={}", suf, f.name, b_cnt, rr);
+                    }
+                    // Test split-K b8_sk_lds (split_k = 1, 2, 3) on b = 7.
+                    {
+                        let b_cnt = 7usize;
+                        let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                        let kn = format!("q4_gemm_{}_b8_sk_lds", f.name);
+                        let kf = dev.module_get_fn(module, &kn).unwrap_or_else(|e| panic!("missing {}: {}", kn, e));
+                        let fr = dev.module_get_fn(module, "wmma_splitk_reduce").unwrap();
+                        for split in [1i32, 2, 3] {
+                            let (yh, yd) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            std::ptr::write_bytes(yh as *mut u8, 0, b_cnt * rows * 4);
+                            let mut p_w = w_buf.ptr; let mut p_xq = xq_dev; let mut p_y = yd; let mut p_p = part_dev;
+                            let mut p_c = cols as i32; let mut p_r = rows as i32; let mut p_b = b_cnt as i32;
+                            let mut p_os = rows as i32; let mut p_sk = split;
+                            let mut ps = [
+                                &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y as *mut _ as *mut core::ffi::c_void, &mut p_p as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, ((rows + 15) / 16) as u32, 1, split as u32, 256, 1, 1, 0, &mut ps), 0, "launch {}", kn);
+                            if split > 1 {
+                                let total = (rows * b_cnt) as u32;
+                                let mut rps = [
+                                    &mut p_p as *mut _ as *mut core::ffi::c_void, &mut p_y as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_r as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_os as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps), 0);
+                            }
+                            dev.raw_stream_sync().unwrap();
+                            let got = std::slice::from_raw_parts(yh as *const f32, b_cnt * rows).to_vec();
+                            dev.raw_free_host(yh);
+                            let rr = rel_rms(&got, &y_ref);
+                            eprintln!("b8_sk_lds {} sk={} relRMS={:.3e}", f.name, split, rr);
+                            assert!(rr < 1e-5, "b8_sk_lds {} sk={} relRMS={}", f.name, split, rr);
+                        }
+                    }
+                    if f.name != "q6_k" {
+                        for &(b_cnt, suf) in &[(1usize, "b1_lds"), (7usize, "b8_lds"), (16usize, "b16_lds")] {
+                            let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                            let mut h_exp = vec![0.0f32; b_cnt * rows];
+                            for i in 0..h_exp.len() {
+                                let g = y_ref[i];
+                                h_exp[i] = (g / (1.0 + (-g).exp())) * g;
+                            }
+                            let kn = format!("q4_ffn_gate_up_swiglu_{}_{}", f.name, suf);
+                            let kf = dev.module_get_fn(module, &kn).unwrap_or_else(|e| panic!("missing {}: {}", kn, e));
+                            let (h_host, h_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            std::ptr::write_bytes(h_host as *mut u8, 0, b_cnt * rows * 4);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr;
+                            let mut p_xq = xq_dev; let mut p_h = h_dev;
+                            let mut p_c = cols as i32; let mut p_ff = rows as i32; let mut p_b = b_cnt as i32;
+                            if b_cnt == 1 {
+                                let mut ps = [
+                                    &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_ff as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                assert_eq!(dev.raw_launch(kf, ((rows + 7) / 8) as u32, 1, 1, 256, 1, 1, 0, &mut ps), 0);
+                            } else {
+                                let mut ps = [
+                                    &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_ff as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                assert_eq!(dev.raw_launch(kf, ((rows + 7) / 8) as u32, 1, 1, 256, 1, 1, 0, &mut ps), 0);
+                            }
+                            dev.raw_stream_sync().unwrap();
+                            let got = std::slice::from_raw_parts(h_host as *const f32, b_cnt * rows).to_vec();
+                            dev.raw_free_host(h_host);
+                            let rr = rel_rms(&got, &h_exp);
+                            eprintln!("ffn_gu_{} {} b={} relRMS={:.3e}", suf, f.name, b_cnt, rr);
+                            assert!(rr < 1e-5, "ffn_gu_{} {} b={} relRMS={}", suf, f.name, b_cnt, rr);
+                        }
+                        // Test single-launch fused ffn_gu_q8_b16_soa (both CUDA and ROCm) on ff=1024 (multiple of 32).
+                        {
+                            let ff_q8 = 1024usize;
+                            let b_cnt = 16usize;
+                            let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                            let mut h_exp = vec![0.0f32; b_cnt * ff_q8];
+                            for t in 0..b_cnt {
+                                for r in 0..ff_q8 {
+                                    let g = y_ref[t * rows + r];
+                                    h_exp[t * ff_q8 + r] = (g / (1.0 + (-g).exp())) * g;
+                                }
+                            }
+                            let kn = format!("q4_ffn_gu_q8_{}_b16_soa", f.name);
+                            let kf = dev.module_get_fn(module, &kn).unwrap_or_else(|e| panic!("missing {}: {}", kn, e));
+                            let (h_host, h_dev) = dev.raw_alloc_mapped(b_cnt * ff_q8 * 4).unwrap();
+                            let (hq_host, hq_dev) = dev.raw_alloc_mapped(b_cnt * (ff_q8 / 32) * 40).unwrap();
+                            std::ptr::write_bytes(h_host as *mut u8, 0, b_cnt * ff_q8 * 4);
+                            std::ptr::write_bytes(hq_host as *mut u8, 0, b_cnt * (ff_q8 / 32) * 40);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr;
+                            let mut p_xq = xq_dev; let mut p_h = h_dev; let mut p_hq = hq_dev;
+                            let mut p_c = cols as i32; let mut p_ff = ff_q8 as i32; let mut p_b = b_cnt as i32;
+                            let mut ps = [
+                                &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                &mut p_hq as *mut _ as *mut core::ffi::c_void, &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_ff as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, (ff_q8 / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps), 0, "launch {}", kn);
+                            dev.raw_stream_sync().unwrap();
+                            let got_h = std::slice::from_raw_parts(h_host as *const f32, b_cnt * ff_q8).to_vec();
+                            let got_hq = std::slice::from_raw_parts(hq_host as *const u8, b_cnt * (ff_q8 / 32) * 40).to_vec();
+                            let mut deq = vec![0.0f32; b_cnt * ff_q8];
+                            for bi in 0..(b_cnt * (ff_q8 / 32)) {
+                                let blk = &got_hq[bi * 40..(bi + 1) * 40];
+                                let d = f32::from_le_bytes(blk[0..4].try_into().unwrap());
+                                for k in 0..32 {
+                                    deq[bi * 32 + k] = d * (blk[8 + k] as i8 as f32);
+                                }
+                            }
+                            dev.raw_free_host(h_host); dev.raw_free_host(hq_host);
+                            let rr_h = rel_rms(&got_h, &h_exp);
+                            let rr_q = rel_rms(&deq, &h_exp);
+                            eprintln!("ffn_gu_q8_soa {} b=16 relRMS_h={:.3e} relRMS_q={:.3e}", f.name, rr_h, rr_q);
+                            assert!(rr_h < 1e-5 && rr_q < 2e-2, "ffn_gu_q8_soa {} h={} q={}", f.name, rr_h, rr_q);
+                        }
+                        // Test single-launch fused ffn_gu_q8_b8_soa (both CUDA and ROCm) on b=7, ff=1024.
+                        {
+                            let ff_q8 = 1024usize;
+                            let b_cnt = 7usize;
+                            let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                            let mut h_exp = vec![0.0f32; b_cnt * ff_q8];
+                            for t in 0..b_cnt {
+                                for r in 0..ff_q8 {
+                                    let g = y_ref[t * rows + r];
+                                    h_exp[t * ff_q8 + r] = (g / (1.0 + (-g).exp())) * g;
+                                }
+                            }
+                            let kn = format!("q4_ffn_gu_q8_{}_b8_soa", f.name);
+                            let kf = dev.module_get_fn(module, &kn).unwrap_or_else(|e| panic!("missing {}: {}", kn, e));
+                            let (h_host, h_dev) = dev.raw_alloc_mapped(b_cnt * ff_q8 * 4).unwrap();
+                            let (hq_host, hq_dev) = dev.raw_alloc_mapped(b_cnt * (ff_q8 / 32) * 40).unwrap();
+                            std::ptr::write_bytes(h_host as *mut u8, 0, b_cnt * ff_q8 * 4);
+                            std::ptr::write_bytes(hq_host as *mut u8, 0, b_cnt * (ff_q8 / 32) * 40);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr;
+                            let mut p_xq = xq_dev; let mut p_h = h_dev; let mut p_hq = hq_dev;
+                            let mut p_c = cols as i32; let mut p_ff = ff_q8 as i32; let mut p_b = b_cnt as i32;
+                            let mut ps = [
+                                &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                &mut p_hq as *mut _ as *mut core::ffi::c_void, &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_ff as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, (ff_q8 / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps), 0, "launch {}", kn);
+                            dev.raw_stream_sync().unwrap();
+                            let got_h = std::slice::from_raw_parts(h_host as *const f32, b_cnt * ff_q8).to_vec();
+                            let got_hq = std::slice::from_raw_parts(hq_host as *const u8, b_cnt * (ff_q8 / 32) * 40).to_vec();
+                            let mut deq = vec![0.0f32; b_cnt * ff_q8];
+                            for bi in 0..(b_cnt * (ff_q8 / 32)) {
+                                let blk = &got_hq[bi * 40..(bi + 1) * 40];
+                                let d = f32::from_le_bytes(blk[0..4].try_into().unwrap());
+                                for k in 0..32 {
+                                    deq[bi * 32 + k] = d * (blk[8 + k] as i8 as f32);
+                                }
+                            }
+                            dev.raw_free_host(h_host); dev.raw_free_host(hq_host);
+                            let rr_h = rel_rms(&got_h, &h_exp);
+                            let rr_q = rel_rms(&deq, &h_exp);
+                            eprintln!("ffn_gu_q8_b8_soa {} b=7 relRMS_h={:.3e} relRMS_q={:.3e}", f.name, rr_h, rr_q);
+                            assert!(rr_h < 1e-5 && rr_q < 2e-2, "ffn_gu_q8_b8_soa {} h={} q={}", f.name, rr_h, rr_q);
+                        }
+                    }
+                    if f.name == "iq3_s" || f.name == "q3_k" {
+                        for &(b_cnt, suf) in &[(1usize, "b1_lds"), (7usize, "b8_lds"), (16usize, "b16_lds")] {
+                            let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                            let kn = format!("q4_multi4_{}_{}", f.name, suf);
+                            let kf = dev.module_get_fn(module, &kn).unwrap_or_else(|e| panic!("missing {}: {}", kn, e));
+                            let (y0h, y0d) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            let (y1h, y1d) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            let mut p_w0 = w_buf.ptr; let mut p_w1 = w_buf.ptr;
+                            let mut p_n0: *mut core::ffi::c_void = std::ptr::null_mut(); let mut p_n1: *mut core::ffi::c_void = std::ptr::null_mut();
+                            let mut p_xq = xq_dev;
+                            let mut p_y0 = y0d; let mut p_y1 = y1d;
+                            let mut p_ny0: *mut core::ffi::c_void = std::ptr::null_mut(); let mut p_ny1: *mut core::ffi::c_void = std::ptr::null_mut();
+                            let mut p_c = cols as i32;
+                            let mut p_r0 = rows as i32; let mut p_r1 = rows as i32; let mut p_r2 = 0i32; let mut p_r3 = 0i32;
+                            let mut p_b = b_cnt as i32;
+                            let mut ps = [
+                                &mut p_w0 as *mut _ as *mut core::ffi::c_void, &mut p_w1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_n0 as *mut _ as *mut core::ffi::c_void, &mut p_n1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y0 as *mut _ as *mut core::ffi::c_void, &mut p_y1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_ny0 as *mut _ as *mut core::ffi::c_void, &mut p_ny1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r0 as *mut _ as *mut core::ffi::c_void, &mut p_r1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r2 as *mut _ as *mut core::ffi::c_void, &mut p_r3 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            let gx = (2 * ((rows + 15) / 16)) as u32;
+                            assert_eq!(dev.raw_launch(kf, gx, 1, 1, 256, 1, 1, 0, &mut ps), 0);
+                            dev.raw_stream_sync().unwrap();
+                            let g0 = std::slice::from_raw_parts(y0h as *const f32, b_cnt * rows).to_vec();
+                            let g1 = std::slice::from_raw_parts(y1h as *const f32, b_cnt * rows).to_vec();
+                            dev.raw_free_host(y0h); dev.raw_free_host(y1h);
+                            assert!(rel_rms(&g0, &y_ref) < 1e-5 && rel_rms(&g1, &y_ref) < 1e-5);
+                        }
+                    }
+                }
+                if on_wmma {
+                    let run_wmma = |kname: &str, split: i32, tile: usize, b_cnt: usize| -> Vec<f32> {
+                        let kf = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing {}: {}", kname, e));
+                        let (y_host, y_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                        std::ptr::write_bytes(y_host as *mut u8, 0, b_cnt * rows * 4);
+                        let mut p_w = w_buf.ptr;
+                        let mut p_xq = xq_dev;
+                        let mut p_y = y_dev;
+                        let mut p_part = part_dev;
+                        let mut p_c = cols as i32;
+                        let mut p_r = rows as i32;
+                        let mut p_b = b_cnt as i32;
+                        let mut p_os = rows as i32;
+                        let mut p_sk = split;
+                        let mut ps = [
+                            &mut p_w as *mut _ as *mut core::ffi::c_void,
+                            &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                            &mut p_y as *mut _ as *mut core::ffi::c_void,
+                            &mut p_part as *mut _ as *mut core::ffi::c_void,
+                            &mut p_c as *mut _ as *mut core::ffi::c_void,
+                            &mut p_r as *mut _ as *mut core::ffi::c_void,
+                            &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            &mut p_os as *mut _ as *mut core::ffi::c_void,
+                            &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                        ];
+                        let m_tile = if matches!(f.name, "iq3_s" | "q3_k" | "iq2_xxs" | "q6_k") && tile == 16 { 32 } else { 64 };
+                        let gx = ((rows + m_tile - 1) / m_tile) as u32;
+                        let gy = ((b_cnt + tile - 1) / tile) as u32;
+                        assert_eq!(dev.raw_launch(kf, gx, gy, split as u32, 128, 1, 1, 0, &mut ps), 0, "launch {}", kname);
+                        if split > 1 {
+                            let fr = dev.module_get_fn(module, "wmma_splitk_reduce").unwrap();
+                            let mut rps = [
+                                &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            let total = (rows * b_cnt) as u32;
+                            assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps), 0);
+                        }
+                        dev.raw_stream_sync().unwrap();
+                        let out = std::slice::from_raw_parts(y_host as *const f32, b_cnt * rows).to_vec();
+                        dev.raw_free_host(y_host);
+                        out
+                    };
+                    let (rk, rm, rn) = f.ref_mid;
+                    for &b_cnt in &[2usize, 5, 7, 16, 37] {
+                        let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                        for split in [1i32, 2, 4] {
+                            if b_cnt <= 16 {
+                                let y = run_wmma(&format!("q4_gemm_{}_wmma_n16_iu8", f.name), split, 16, b_cnt);
+                                let rr = rel_rms(&y, &y_ref);
+                                eprintln!("wmma n16 {} b={} split={} relRMS={:.3e}", f.name, b_cnt, split, rr);
+                                assert!(rr < 1e-5, "{} n16 b={} split={} relRMS={}", f.name, b_cnt, split, rr);
+                            }
+                            if b_cnt >= 17 {
+                                if f.has_n32 {
+                                    let y = run_wmma(&format!("q4_gemm_{}_wmma_iu8", f.name), split, 32, b_cnt);
+                                    let rr = rel_rms(&y, &y_ref);
+                                    eprintln!("wmma n32 {} b={} split={} relRMS={:.3e}", f.name, b_cnt, split, rr);
+                                    assert!(rr < 1e-5, "{} n32 b={} split={} relRMS={}", f.name, b_cnt, split, rr);
+                                }
+                            }
+                        }
+                    }
+                    if matches!(f.name, "iq3_s" | "q3_k" | "iq2_xxs") {
+                        for &b_cnt in &[2usize, 7, 16] {
+                            let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                            let mut h_exp = vec![0.0f32; b_cnt * rows];
+                            for i in 0..h_exp.len() {
+                                let g = y_ref[i];
+                                h_exp[i] = (g / (1.0 + (-g).exp())) * g;
+                            }
+                            let kn = format!("q4_ffn_gate_up_swiglu_{}_wmma_n16_iu8", f.name);
+                            let kf = dev.module_get_fn(module, &kn).unwrap();
+                            let (h_host, h_dev) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            std::ptr::write_bytes(h_host as *mut u8, 0, b_cnt * rows * 4);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr;
+                            let mut p_xq = xq_dev; let mut p_h = h_dev;
+                            let mut p_c = cols as i32; let mut p_ff = rows as i32; let mut p_b = b_cnt as i32;
+                            let mut ps = [
+                                &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_ff as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, ((rows + 63) / 64) as u32, 1, 1, 128, 1, 1, 0, &mut ps), 0);
+                            dev.raw_stream_sync().unwrap();
+                            let got = std::slice::from_raw_parts(h_host as *const f32, b_cnt * rows).to_vec();
+                            dev.raw_free_host(h_host);
+                            let rr = rel_rms(&got, &h_exp);
+                            eprintln!("wmma_ffn_n16 {} b={} relRMS={:.3e}", f.name, b_cnt, rr);
+                            assert!(rr < 1e-5, "wmma_ffn_n16 {} b={} relRMS={}", f.name, b_cnt, rr);
+                        }
+                    }
+                    if matches!(f.name, "iq3_s" | "q3_k" | "iq2_xxs") {
+                        let b_cnt = 16usize;
+                        let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                        let kn = format!("q4_gu2_{}_wmma_n16_iu8", f.name);
+                        let kf = dev.module_get_fn(module, &kn).unwrap();
+                        let fr = dev.module_get_fn(module, "wmma_splitk_reduce").unwrap();
+                        for split in [1i32, 2] {
+                            let (yg_h, yg_d) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            let (yu_h, yu_d) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            std::ptr::write_bytes(yg_h as *mut u8, 0, b_cnt * rows * 4);
+                            std::ptr::write_bytes(yu_h as *mut u8, 0, b_cnt * rows * 4);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr;
+                            let mut p_xq = xq_dev; let mut p_yg = yg_d; let mut p_yu = yu_d;
+                            let mut p_part = part_dev;
+                            let mut p_c = cols as i32; let mut p_ff = rows as i32;
+                            let mut p_b = b_cnt as i32; let mut p_sk = split;
+                            let mut ps = [
+                                &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_yg as *mut _ as *mut core::ffi::c_void,
+                                &mut p_yu as *mut _ as *mut core::ffi::c_void, &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_ff as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, (2 * ((rows + 31) / 32)) as u32, 1, split as u32, 128, 1, 1, 0, &mut ps), 0);
+                            if split > 1 {
+                                let total = (rows * b_cnt) as u32;
+                                let mut p_os = rows as i32;
+                                let mut rps_g = [
+                                    &mut p_part as *mut _ as *mut core::ffi::c_void, &mut p_yg as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_ff as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_os as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps_g), 0);
+                                let mut p_part_u = (part_dev as *mut f32).add((split as usize) * b_cnt * rows) as *mut core::ffi::c_void;
+                                let mut rps_u = [
+                                    &mut p_part_u as *mut _ as *mut core::ffi::c_void, &mut p_yu as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_ff as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_os as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps_u), 0);
+                            }
+                            dev.raw_stream_sync().unwrap();
+                            let gg = std::slice::from_raw_parts(yg_h as *const f32, b_cnt * rows).to_vec();
+                            let gu = std::slice::from_raw_parts(yu_h as *const f32, b_cnt * rows).to_vec();
+                            dev.raw_free_host(yg_h); dev.raw_free_host(yu_h);
+                            let rrg = rel_rms(&gg, &y_ref);
+                            let rru = rel_rms(&gu, &y_ref);
+                            eprintln!("wmma_gu2_n16 {} b=16 sk={} relRMS={:.3e}/{:.3e}", f.name, split, rrg, rru);
+                            assert!(rrg < 1e-5 && rru < 1e-5, "wmma_gu2_n16 {} sk={} relRMS={}/{}", f.name, split, rrg, rru);
+                        }
+                        // Test single-launch fused q4_ffn_gu_q8_*_wmma_n16_iu8 on ff=1024 (multiple of 32).
+                        {
+                            let ff_q8 = 1024usize;
+                            let mut h_exp = vec![0.0f32; b_cnt * ff_q8];
+                            for t in 0..b_cnt {
+                                for r in 0..ff_q8 {
+                                    let g = y_ref[t * rows + r];
+                                    h_exp[t * ff_q8 + r] = (g / (1.0 + (-g).exp())) * g;
+                                }
+                            }
+                            let kn = format!("q4_ffn_gu_q8_{}_wmma_n16_iu8", f.name);
+                            let kf = dev.module_get_fn(module, &kn).unwrap();
+                            let (h_host, h_dev) = dev.raw_alloc_mapped(b_cnt * ff_q8 * 4).unwrap();
+                            let (hq_host, hq_dev) = dev.raw_alloc_mapped(b_cnt * (ff_q8 / 32) * 40).unwrap();
+                            std::ptr::write_bytes(h_host as *mut u8, 0, b_cnt * ff_q8 * 4);
+                            std::ptr::write_bytes(hq_host as *mut u8, 0, b_cnt * (ff_q8 / 32) * 40);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr;
+                            let mut p_xq = xq_dev; let mut p_h = h_dev; let mut p_hq = hq_dev;
+                            let mut p_c = cols as i32; let mut p_ff = ff_q8 as i32; let mut p_b = b_cnt as i32;
+                            let mut ps = [
+                                &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                &mut p_hq as *mut _ as *mut core::ffi::c_void, &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_ff as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, (ff_q8 / 32) as u32, 1, 1, 128, 1, 1, 0, &mut ps), 0);
+                            dev.raw_stream_sync().unwrap();
+                            let got_h = std::slice::from_raw_parts(h_host as *const f32, b_cnt * ff_q8).to_vec();
+                            let got_hq = std::slice::from_raw_parts(hq_host as *const u8, b_cnt * (ff_q8 / 32) * 40).to_vec();
+                            let mut deq = vec![0.0f32; b_cnt * ff_q8];
+                            for bi in 0..(b_cnt * (ff_q8 / 32)) {
+                                let blk = &got_hq[bi * 40..(bi + 1) * 40];
+                                let d = f32::from_le_bytes(blk[0..4].try_into().unwrap());
+                                for k in 0..32 {
+                                    deq[bi * 32 + k] = d * (blk[8 + k] as i8 as f32);
+                                }
+                            }
+                            dev.raw_free_host(h_host); dev.raw_free_host(hq_host);
+                            let rr_h = rel_rms(&got_h, &h_exp);
+                            let rr_q = rel_rms(&deq, &h_exp);
+                            eprintln!("wmma_ffn_gu_q8_n16 {} b=16 relRMS_h={:.3e} relRMS_q={:.3e}", f.name, rr_h, rr_q);
+                            assert!(rr_h < 1e-5 && rr_q < 2e-2, "wmma_ffn_gu_q8_n16 {} h={} q={}", f.name, rr_h, rr_q);
+                        }
+                        // Test gu2 (null yg/yu, split=2) + fused gu2_splitk_swiglu_q8_1_k on b=16, ff=1024.
+                        {
+                            let ff_q8 = 1024usize;
+                            let mut h_exp = vec![0.0f32; b_cnt * ff_q8];
+                            for t in 0..b_cnt {
+                                for r in 0..ff_q8 {
+                                    let g = y_ref[t * rows + r];
+                                    h_exp[t * ff_q8 + r] = (g / (1.0 + (-g).exp())) * g;
+                                }
+                            }
+                            let k_gu2 = dev.module_get_fn(module, &format!("q4_gu2_{}_wmma_n16_iu8", f.name)).unwrap();
+                            let k_red = dev.module_get_fn(module, "gu2_splitk_swiglu_q8_1_k").unwrap();
+                            let (h_host, h_dev) = dev.raw_alloc_mapped(b_cnt * ff_q8 * 4).unwrap();
+                            let (hq_host, hq_dev) = dev.raw_alloc_mapped(b_cnt * (ff_q8 / 32) * 40).unwrap();
+                            std::ptr::write_bytes(h_host as *mut u8, 0, b_cnt * ff_q8 * 4);
+                            std::ptr::write_bytes(hq_host as *mut u8, 0, b_cnt * (ff_q8 / 32) * 40);
+                            let mut p_wg = w_buf.ptr; let mut p_wu = w_buf.ptr; let mut p_xq = xq_dev;
+                            let mut p_ny: *mut core::ffi::c_void = std::ptr::null_mut();
+                            let mut p_part = part_dev; let mut p_c = cols as i32; let mut p_ff = ff_q8 as i32;
+                            let mut p_b = b_cnt as i32; let mut p_sk = 2i32;
+                            let mut ps = [
+                                &mut p_wg as *mut _ as *mut core::ffi::c_void, &mut p_wu as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void, &mut p_ny as *mut _ as *mut core::ffi::c_void,
+                                &mut p_ny as *mut _ as *mut core::ffi::c_void, &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_ff as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(k_gu2, (2 * (ff_q8 / 32)) as u32, 1, 2, 128, 1, 1, 0, &mut ps), 0);
+                            let mut p_h = h_dev; let mut p_hq = hq_dev;
+                            let mut rps = [
+                                &mut p_part as *mut _ as *mut core::ffi::c_void, &mut p_h as *mut _ as *mut core::ffi::c_void,
+                                &mut p_hq as *mut _ as *mut core::ffi::c_void, &mut p_ff as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(k_red, (ff_q8 / 32) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut rps), 0);
+                            dev.raw_stream_sync().unwrap();
+                            let got_h = std::slice::from_raw_parts(h_host as *const f32, b_cnt * ff_q8).to_vec();
+                            let got_hq = std::slice::from_raw_parts(hq_host as *const u8, b_cnt * (ff_q8 / 32) * 40).to_vec();
+                            let mut deq = vec![0.0f32; b_cnt * ff_q8];
+                            for bi in 0..(b_cnt * (ff_q8 / 32)) {
+                                let blk = &got_hq[bi * 40..(bi + 1) * 40];
+                                let d = f32::from_le_bytes(blk[0..4].try_into().unwrap());
+                                for k in 0..32 {
+                                    deq[bi * 32 + k] = d * (blk[8 + k] as i8 as f32);
+                                }
+                            }
+                            dev.raw_free_host(h_host); dev.raw_free_host(hq_host);
+                            let rr_h = rel_rms(&got_h, &h_exp);
+                            let rr_q = rel_rms(&deq, &h_exp);
+                            eprintln!("gu2_splitk_swiglu_q8 {} b=16 sk=2 relRMS_h={:.3e} relRMS_q={:.3e}", f.name, rr_h, rr_q);
+                            assert!(rr_h < 1e-5 && rr_q < 2e-2, "gu2_splitk_swiglu_q8 {} h={} q={}", f.name, rr_h, rr_q);
+                        }
+                    }
+                    if matches!(f.name, "iq3_s" | "q3_k") {
+                        let b_cnt = 16usize;
+                        let y_ref = run_std(rk, ((rows + rm - 1) / rm) as u32, ((b_cnt + rn - 1) / rn) as u32, 128, b_cnt);
+                        let kn = format!("q4_multi4_{}_wmma_n16_iu8", f.name);
+                        let kf = dev.module_get_fn(module, &kn).unwrap();
+                        let fr = dev.module_get_fn(module, "multi4_splitk_reduce").unwrap();
+                        for split in [1i32, 2] {
+                            let (y0h, y0d) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            let (y1h, y1d) = dev.raw_alloc_mapped(b_cnt * rows * 4).unwrap();
+                            std::ptr::write_bytes(y0h as *mut u8, 0, b_cnt * rows * 4);
+                            std::ptr::write_bytes(y1h as *mut u8, 0, b_cnt * rows * 4);
+                            let mut p_w0 = w_buf.ptr; let mut p_w1 = w_buf.ptr;
+                            let mut p_n0: *mut core::ffi::c_void = std::ptr::null_mut(); let mut p_n1: *mut core::ffi::c_void = std::ptr::null_mut();
+                            let mut p_xq = xq_dev;
+                            let mut p_y0 = y0d; let mut p_y1 = y1d;
+                            let mut p_ny0: *mut core::ffi::c_void = std::ptr::null_mut(); let mut p_ny1: *mut core::ffi::c_void = std::ptr::null_mut();
+                            let mut p_part = part_dev;
+                            let mut p_c = cols as i32;
+                            let mut p_r0 = rows as i32; let mut p_r1 = rows as i32; let mut p_r2 = 0i32; let mut p_r3 = 0i32;
+                            let mut p_b = b_cnt as i32; let mut p_sk = split;
+                            let mut ps = [
+                                &mut p_w0 as *mut _ as *mut core::ffi::c_void, &mut p_w1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_n0 as *mut _ as *mut core::ffi::c_void, &mut p_n1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_xq as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y0 as *mut _ as *mut core::ffi::c_void, &mut p_y1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_ny0 as *mut _ as *mut core::ffi::c_void, &mut p_ny1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r0 as *mut _ as *mut core::ffi::c_void, &mut p_r1 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r2 as *mut _ as *mut core::ffi::c_void, &mut p_r3 as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, (2 * ((rows + 31) / 32)) as u32, 1, split as u32, 128, 1, 1, 0, &mut ps), 0);
+                            if split > 1 {
+                                let total = ((2 * rows) * b_cnt) as u32;
+                                let mut rps = [
+                                    &mut p_part as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_y0 as *mut _ as *mut core::ffi::c_void, &mut p_y1 as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_ny0 as *mut _ as *mut core::ffi::c_void, &mut p_ny1 as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_r0 as *mut _ as *mut core::ffi::c_void, &mut p_r1 as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_r2 as *mut _ as *mut core::ffi::c_void, &mut p_r3 as *mut _ as *mut core::ffi::c_void,
+                                    &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                                ];
+                                assert_eq!(dev.raw_launch(fr, (total + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps), 0);
+                            }
+                            dev.raw_stream_sync().unwrap();
+                            let g0 = std::slice::from_raw_parts(y0h as *const f32, b_cnt * rows).to_vec();
+                            let g1 = std::slice::from_raw_parts(y1h as *const f32, b_cnt * rows).to_vec();
+                            dev.raw_free_host(y0h); dev.raw_free_host(y1h);
+                            let rr0 = rel_rms(&g0, &y_ref);
+                            let rr1 = rel_rms(&g1, &y_ref);
+                            eprintln!("wmma_multi4_n16 {} b=16 sk={} relRMS={:.3e}/{:.3e}", f.name, split, rr0, rr1);
+                            assert!(rr0 < 1e-5 && rr1 < 1e-5);
+                        }
+                    }
+                }
+                dev.free_weight_buf(w_buf);
+            }
+            dev.raw_free_dev(part_dev);
+            dev.raw_free_dev(xq_dev);
+            // --- Bit-exact parity: fused rms_norm_res_add_prenorm_q8_1_k == unfused pair ---
+            {
+                let d_n = 2048usize;
+                let b_n = 8usize;
+                let mut res0 = vec![0.0f32; b_n * d_n];
+                let mut proj0 = vec![0.0f32; b_n * d_n];
+                let mut pnw0 = vec![0.0f32; d_n];
+                let mut nw0 = vec![0.0f32; d_n];
+                for i in 0..res0.len() { res0[i] = ((next() as f32) - 128.0) * 0.01; proj0[i] = ((next() as f32) - 128.0) * 0.02; }
+                for i in 0..d_n { pnw0[i] = 0.5 + (next() as f32) * 0.004; nw0[i] = 0.6 + (next() as f32) * 0.003; }
+                let (ra_h, ra_d) = dev.raw_alloc_mapped(res0.len() * 4).unwrap();
+                let (rb_h, rb_d) = dev.raw_alloc_mapped(res0.len() * 4).unwrap();
+                let (pr_h, pr_d) = dev.raw_alloc_mapped(proj0.len() * 4).unwrap();
+                let (pw_h, pw_d) = dev.raw_alloc_mapped(d_n * 4).unwrap();
+                let (nw_h, nw_d) = dev.raw_alloc_mapped(d_n * 4).unwrap();
+                let (oa_h, oa_d) = dev.raw_alloc_mapped(res0.len() * 4).unwrap();
+                let (ob_h, ob_d) = dev.raw_alloc_mapped(res0.len() * 4).unwrap();
+                let (qa_h, qa_d) = dev.raw_alloc_mapped(b_n * (d_n / 32) * 40).unwrap();
+                let (qb_h, qb_d) = dev.raw_alloc_mapped(b_n * (d_n / 32) * 40).unwrap();
+                std::ptr::copy_nonoverlapping(res0.as_ptr(), ra_h as *mut f32, res0.len());
+                std::ptr::copy_nonoverlapping(res0.as_ptr(), rb_h as *mut f32, res0.len());
+                std::ptr::copy_nonoverlapping(proj0.as_ptr(), pr_h as *mut f32, proj0.len());
+                std::ptr::copy_nonoverlapping(pnw0.as_ptr(), pw_h as *mut f32, d_n);
+                std::ptr::copy_nonoverlapping(nw0.as_ptr(), nw_h as *mut f32, d_n);
+                let k_add = dev.module_get_fn(module, "rms_norm_residual_add_k").unwrap();
+                let k_gnq = dev.module_get_fn(module, "grouped_rms_norm_q8_1_k").unwrap();
+                let k_fus = dev.module_get_fn(module, "rms_norm_res_add_prenorm_q8_1_k").unwrap();
+                let mut p_di = d_n as i32; let mut p_ng = 1i32; let mut p_ep = 1e-5f32; let mut p_bc = b_n as i32;
+                let mut p_ra = ra_d; let mut p_rb = rb_d; let mut p_pr = pr_d; let mut p_pw = pw_d; let mut p_nw = nw_d;
+                let mut p_oa = oa_d; let mut p_ob = ob_d; let mut p_qa = qa_d; let mut p_qb = qb_d;
+                let mut ps_add = [
+                    &mut p_ra as *mut _ as *mut core::ffi::c_void, &mut p_pr as *mut _ as *mut core::ffi::c_void,
+                    &mut p_pw as *mut _ as *mut core::ffi::c_void, &mut p_di as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ep as *mut _ as *mut core::ffi::c_void, &mut p_bc as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_add, b_n as u32, 1, 1, 256, 1, 1, 0, &mut ps_add), 0);
+                let mut ps_gnq = [
+                    &mut p_ra as *mut _ as *mut core::ffi::c_void, &mut p_nw as *mut _ as *mut core::ffi::c_void,
+                    &mut p_oa as *mut _ as *mut core::ffi::c_void, &mut p_qa as *mut _ as *mut core::ffi::c_void,
+                    &mut p_di as *mut _ as *mut core::ffi::c_void, &mut p_ng as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ep as *mut _ as *mut core::ffi::c_void, &mut p_bc as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_gnq, 1, b_n as u32, 1, 256, 1, 1, 0, &mut ps_gnq), 0);
+                let mut ps_fus = [
+                    &mut p_rb as *mut _ as *mut core::ffi::c_void, &mut p_pr as *mut _ as *mut core::ffi::c_void,
+                    &mut p_pw as *mut _ as *mut core::ffi::c_void, &mut p_di as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ep as *mut _ as *mut core::ffi::c_void, &mut p_nw as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ep as *mut _ as *mut core::ffi::c_void, &mut p_ob as *mut _ as *mut core::ffi::c_void,
+                    &mut p_qb as *mut _ as *mut core::ffi::c_void, &mut p_bc as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_fus, b_n as u32, 1, 1, 256, 1, 1, (d_n * 4) as u32, &mut ps_fus), 0);
+                dev.raw_stream_sync().unwrap();
+                let ra_s = std::slice::from_raw_parts(ra_h as *const f32, res0.len());
+                let rb_s = std::slice::from_raw_parts(rb_h as *const f32, res0.len());
+                let oa_s = std::slice::from_raw_parts(oa_h as *const f32, res0.len());
+                let ob_s = std::slice::from_raw_parts(ob_h as *const f32, res0.len());
+                let qa_s = std::slice::from_raw_parts(qa_h as *const u8, b_n * (d_n / 32) * 40);
+                let qb_s = std::slice::from_raw_parts(qb_h as *const u8, b_n * (d_n / 32) * 40);
+                let deq_q8 = |raw: &[u8]| -> Vec<f32> {
+                    let nb = b_n * (d_n / 32);
+                    let mut out = vec![0.0f32; b_n * d_n];
+                    for bi in 0..nb {
+                        let blk = &raw[bi * 40..(bi + 1) * 40];
+                        let d = f32::from_le_bytes(blk[0..4].try_into().unwrap());
+                        for k in 0..32 {
+                            out[bi * 32 + k] = d * (blk[8 + k] as i8 as f32);
+                        }
+                    }
+                    out
+                };
+                let rr_r = rel_rms(rb_s, ra_s);
+                let rr_o = rel_rms(ob_s, oa_s);
+                let rr_q = rel_rms(&deq_q8(qb_s), &deq_q8(qa_s));
+                assert!(rr_r < 1e-6, "fused norm residual relRMS={}", rr_r);
+                assert!(rr_o < 1e-6, "fused norm out_f32 relRMS={}", rr_o);
+                assert!(rr_q < 2e-2, "fused norm out_q8_1 relRMS={}", rr_q);
+                eprintln!("fused_norm_parity d={} b={} rr_r={:.3e} rr_o={:.3e} rr_q={:.3e}", d_n, b_n, rr_r, rr_o, rr_q);
+                for p in [ra_h, rb_h, pr_h, pw_h, nw_h, oa_h, ob_h, qa_h, qb_h] { dev.raw_free_host(p); }
+            }
+            // --- v9 parity: b8_sk_lds (cols=4096, sk=2), ffn_gu_q8_iq3_s_b8_soa (cols=2560, KP=4 + tail), and fused register topk ---
+            {
+                // 1. b8_sk_lds IQ3_S at cols=4096, rows=64, b=7, sk=2 (wo shape)
+                let (sk_cols, sk_rows, sk_b) = (4096usize, 64usize, 7usize);
+                let sk_nb256 = sk_cols / 256;
+                let sk_nb32 = sk_cols / 32;
+                let mut w_sk = vec![0u8; sk_rows * sk_nb256 * 110];
+                for blk in w_sk.chunks_mut(110) {
+                    blk[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.02).to_le_bytes());
+                    for byte in blk[2..].iter_mut() { *byte = next(); }
+                }
+                let mut x_sk = vec![0u8; sk_b * sk_nb32 * 40];
+                for blk in x_sk.chunks_mut(40) {
+                    blk[0..4].copy_from_slice(&0.05f32.to_le_bytes());
+                    for byte in blk[8..].iter_mut() { *byte = next(); }
+                }
+                let mut vram_rem = u64::MAX;
+                let w_dev = dev.upload_weight_auto(&w_sk, true, &mut vram_rem).unwrap();
+                let x_dev = dev.raw_alloc_dev(x_sk.len()).unwrap();
+                assert_eq!(dev.raw_h2d_async(x_dev, x_sk.as_ptr() as *const _, x_sk.len()), 0);
+                let (yr_h, yr_d) = dev.raw_alloc_mapped(sk_b * sk_rows * 4).unwrap();
+                let (ys_h, ys_d) = dev.raw_alloc_mapped(sk_b * sk_rows * 4).unwrap();
+                let p_dev = dev.raw_alloc_dev(2 * sk_b * sk_rows * 4).unwrap();
+                let k_b8 = dev.module_get_fn(module, "q4_gemm_iq3_s_b8_lds").unwrap();
+                let k_sk = dev.module_get_fn(module, "q4_gemm_iq3_s_b8_sk_lds").unwrap();
+                let k_rd = dev.module_get_fn(module, "wmma_splitk_reduce").unwrap();
+                let mut p_w = w_dev.ptr; let mut p_x = x_dev; let mut p_yr = yr_d; let mut p_ys = ys_d; let mut p_p = p_dev;
+                let mut p_c = sk_cols as i32; let mut p_r = sk_rows as i32; let mut p_b = sk_b as i32; let mut p_os = sk_rows as i32; let mut p_sk = 2i32;
+                let mut ps_ref = [
+                    &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_x as *mut _ as *mut core::ffi::c_void,
+                    &mut p_yr as *mut _ as *mut core::ffi::c_void, &mut p_c as *mut _ as *mut core::ffi::c_void,
+                    &mut p_r as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                    &mut p_os as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_b8, ((sk_rows + 15) / 16) as u32, 1, 1, 256, 1, 1, 0, &mut ps_ref), 0);
+                let mut ps_sk = [
+                    &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_x as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ys as *mut _ as *mut core::ffi::c_void, &mut p_p as *mut _ as *mut core::ffi::c_void,
+                    &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_r as *mut _ as *mut core::ffi::c_void,
+                    &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_os as *mut _ as *mut core::ffi::c_void,
+                    &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_sk, ((sk_rows + 15) / 16) as u32, 1, 2, 256, 1, 1, 0, &mut ps_sk), 0);
+                let tot = (sk_rows * sk_b) as u32;
+                let mut rps = [
+                    &mut p_p as *mut _ as *mut core::ffi::c_void, &mut p_ys as *mut _ as *mut core::ffi::c_void,
+                    &mut p_r as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                    &mut p_os as *mut _ as *mut core::ffi::c_void, &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_rd, (tot + 127) / 128, 1, 1, 128, 1, 1, 0, &mut rps), 0);
+                dev.raw_stream_sync().unwrap();
+                let ref_s = std::slice::from_raw_parts(yr_h as *const f32, sk_b * sk_rows).to_vec();
+                let got_s = std::slice::from_raw_parts(ys_h as *const f32, sk_b * sk_rows).to_vec();
+                let rr_sk = rel_rms(&got_s, &ref_s);
+                eprintln!("b8_sk_lds iq3_s cols=4096 sk=2 relRMS={:.3e}", rr_sk);
+                assert!(rr_sk < 1e-5, "b8_sk_lds cols=4096 sk=2 relRMS={}", rr_sk);
+                dev.raw_free_dev(p_dev); dev.raw_free_host(yr_h); dev.raw_free_host(ys_h);
+                dev.raw_free_dev(x_dev); dev.free_weight_buf(w_dev);
+
+                // 2. ffn_gu_q8_iq3_s_b8_soa at cols=2560 (nb256=10: KP=4 full iter + 2 tail superblocks)
+                let (fc, ff_t, fb) = (2560usize, 128usize, 7usize);
+                let f_nb256 = fc / 256;
+                let f_nb32 = fc / 32;
+                let mut w_f = vec![0u8; ff_t * f_nb256 * 110];
+                for blk in w_f.chunks_mut(110) {
+                    blk[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.02).to_le_bytes());
+                    for byte in blk[2..].iter_mut() { *byte = next(); }
+                }
+                let mut x_f = vec![0u8; fb * f_nb32 * 40];
+                for blk in x_f.chunks_mut(40) {
+                    blk[0..4].copy_from_slice(&0.04f32.to_le_bytes());
+                    for byte in blk[8..].iter_mut() { *byte = next(); }
+                }
+                let mut vram_rem2 = u64::MAX;
+                let wf_dev = dev.upload_weight_auto(&w_f, true, &mut vram_rem2).unwrap();
+                let xf_dev = dev.raw_alloc_dev(x_f.len()).unwrap();
+                assert_eq!(dev.raw_h2d_async(xf_dev, x_f.as_ptr() as *const _, x_f.len()), 0);
+                let (hf_ref_h, hf_ref_d) = dev.raw_alloc_mapped(fb * ff_t * 4).unwrap();
+                let (hf_h, hf_d) = dev.raw_alloc_mapped(fb * ff_t * 4).unwrap();
+                let (hqf_h, hqf_d) = dev.raw_alloc_mapped(fb * (ff_t / 32) * 40).unwrap();
+                let k_fref = dev.module_get_fn(module, "q4_ffn_gate_up_swiglu_iq3_s_b8_lds").unwrap();
+                let k_fsoa = dev.module_get_fn(module, "q4_ffn_gu_q8_iq3_s_b8_soa").unwrap();
+                let mut pw = wf_dev.ptr; let mut px = xf_dev; let mut ph_r = hf_ref_d;
+                let mut ph = hf_d; let mut phq = hqf_d;
+                let mut pc = fc as i32; let mut pff = ff_t as i32; let mut pb = fb as i32;
+                let mut ps_fr = [
+                    &mut pw as *mut _ as *mut core::ffi::c_void, &mut pw as *mut _ as *mut core::ffi::c_void,
+                    &mut px as *mut _ as *mut core::ffi::c_void, &mut ph_r as *mut _ as *mut core::ffi::c_void,
+                    &mut pc as *mut _ as *mut core::ffi::c_void, &mut pff as *mut _ as *mut core::ffi::c_void,
+                    &mut pb as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_fref, ((ff_t + 15) / 16) as u32, 1, 1, 256, 1, 1, 0, &mut ps_fr), 0);
+                let mut ps_fs = [
+                    &mut pw as *mut _ as *mut core::ffi::c_void, &mut pw as *mut _ as *mut core::ffi::c_void,
+                    &mut px as *mut _ as *mut core::ffi::c_void, &mut ph as *mut _ as *mut core::ffi::c_void,
+                    &mut phq as *mut _ as *mut core::ffi::c_void, &mut pc as *mut _ as *mut core::ffi::c_void,
+                    &mut pff as *mut _ as *mut core::ffi::c_void, &mut pb as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_fsoa, (ff_t / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps_fs), 0);
+                dev.raw_stream_sync().unwrap();
+                let h_ref_s = std::slice::from_raw_parts(hf_ref_h as *const f32, fb * ff_t).to_vec();
+                let h_got_s = std::slice::from_raw_parts(hf_h as *const f32, fb * ff_t).to_vec();
+                let hq_got_s = std::slice::from_raw_parts(hqf_h as *const u8, fb * (ff_t / 32) * 40).to_vec();
+                let mut deq_h = vec![0.0f32; fb * ff_t];
+                for bi in 0..(fb * (ff_t / 32)) {
+                    let blk = &hq_got_s[bi * 40..(bi + 1) * 40];
+                    let d = f32::from_le_bytes(blk[0..4].try_into().unwrap());
+                    for k in 0..32 { deq_h[bi * 32 + k] = d * (blk[8 + k] as i8 as f32); }
+                }
+                let rr_fh = rel_rms(&h_got_s, &h_ref_s);
+                let rr_fq = rel_rms(&deq_h, &h_ref_s);
+                eprintln!("ffn_gu_q8_b8_soa iq3_s cols=2560 b=7 relRMS_h={:.3e} relRMS_q={:.3e}", rr_fh, rr_fq);
+                assert!(rr_fh < 1e-5 && rr_fq < 2e-2, "ffn_gu_q8_b8_soa cols=2560 h={} q={}", rr_fh, rr_fq);
+                dev.raw_free_host(hf_ref_h); dev.raw_free_host(hf_h); dev.raw_free_host(hqf_h);
+                dev.raw_free_dev(xf_dev); dev.free_weight_buf(wf_dev);
+
+                // 3. Register-resident topk_stage1_k (with logit_scale + softcap) + topk_stage2_k vs CPU exact top-16
+                let (tk_v, tk_b, tk_k, tk_csz) = (9000usize, 7usize, 16usize, TOPK_CHUNK_SZ);
+                let tk_nblk = (tk_v + tk_csz - 1) / tk_csz;
+                let tk_tc = tk_nblk * tk_k;
+                let (tk_scale, tk_cap) = (0.25f32, 30.0f32);
+                let mut logits_cpu = vec![0.0f32; tk_b * tk_v];
+                for bb in 0..tk_b {
+                    for i in 0..tk_v {
+                        logits_cpu[bb * tk_v + i] = ((next() as f32) - 128.0) * 0.8 + ((i % 13) as f32) * 0.1;
+                    }
+                    // Inject exact ties, NaN, and -inf edge values
+                    logits_cpu[bb * tk_v + 123] = 200.0;
+                    logits_cpu[bb * tk_v + 4096] = 200.0;
+                    logits_cpu[bb * tk_v + 8999] = 199.0;
+                    logits_cpu[bb * tk_v + 77] = f32::NAN;
+                    logits_cpu[bb * tk_v + 88] = f32::NEG_INFINITY;
+                }
+                let (lg_h, lg_d) = dev.raw_alloc_mapped(logits_cpu.len() * 4).unwrap();
+                let pv_d = dev.raw_alloc_dev(tk_b * tk_tc * 4).unwrap();
+                let pi_d = dev.raw_alloc_dev(tk_b * tk_tc * 4).unwrap();
+                let (op_h, op_d) = dev.raw_alloc_mapped(tk_b * tk_k * std::mem::size_of::<TopKPair>()).unwrap();
+                std::ptr::copy_nonoverlapping(logits_cpu.as_ptr(), lg_h as *mut f32, logits_cpu.len());
+                let k_tk1 = dev.module_get_fn(module, "topk_stage1_k").unwrap();
+                let k_tk2 = dev.module_get_fn(module, "topk_stage2_k").unwrap();
+                let mut p_lg = lg_d; let mut p_pv = pv_d; let mut p_pi = pi_d; let mut p_op = op_d;
+                let mut p_vi = tk_v as i32; let mut p_cs = tk_csz as i32; let mut p_nb = tk_nblk as i32;
+                let mut p_ki = tk_k as i32; let mut p_bc = tk_b as i32;
+                let mut p_sc = tk_scale; let mut p_cap = tk_cap; let mut p_tc = tk_tc as i32;
+                let mut ps_t1 = [
+                    &mut p_lg as *mut _ as *mut core::ffi::c_void, &mut p_pv as *mut _ as *mut core::ffi::c_void,
+                    &mut p_pi as *mut _ as *mut core::ffi::c_void, &mut p_vi as *mut _ as *mut core::ffi::c_void,
+                    &mut p_cs as *mut _ as *mut core::ffi::c_void, &mut p_nb as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ki as *mut _ as *mut core::ffi::c_void, &mut p_bc as *mut _ as *mut core::ffi::c_void,
+                    &mut p_sc as *mut _ as *mut core::ffi::c_void, &mut p_cap as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_tk1, tk_nblk as u32, tk_b as u32, 1, 256, 1, 1, 0, &mut ps_t1), 0);
+                let mut ps_t2 = [
+                    &mut p_pv as *mut _ as *mut core::ffi::c_void, &mut p_pi as *mut _ as *mut core::ffi::c_void,
+                    &mut p_op as *mut _ as *mut core::ffi::c_void, &mut p_tc as *mut _ as *mut core::ffi::c_void,
+                    &mut p_ki as *mut _ as *mut core::ffi::c_void, &mut p_bc as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_tk2, tk_b as u32, 1, 1, 256, 1, 1, 0, &mut ps_t2), 0);
+                dev.raw_stream_sync().unwrap();
+                let got_tk = std::slice::from_raw_parts(op_h as *const TopKPair, tk_b * tk_k);
+                for bb in 0..tk_b {
+                    let mut exp: Vec<(u32, f32)> = (0..tk_v)
+                        .map(|i| {
+                            let raw = logits_cpu[bb * tk_v + i];
+                            let v = if raw.is_finite() && raw > -1e30 {
+                                let s = raw * tk_scale;
+                                let c = tk_cap * (s / tk_cap).tanh();
+                                if c.is_finite() && c > -1e30 { c } else { -1e30 }
+                            } else {
+                                -1e30
+                            };
+                            (i as u32, v)
+                        })
+                        .collect();
+                    exp.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+                    for r in 0..tk_k {
+                        let g = got_tk[bb * tk_k + r];
+                        let e = exp[r];
+                        assert_eq!(g.id, e.0, "topk b={} r={} id got={} exp={} gv={} ev={}", bb, r, g.id, e.0, g.val, e.1);
+                        assert!((g.val - e.1).abs() < 5e-4, "topk b={} r={} val got={} exp={}", bb, r, g.val, e.1);
+                    }
+                }
+                eprintln!("topk_reg_fused vocab={} b={} k={} scale={} cap={} OK", tk_v, tk_b, tk_k, tk_scale, tk_cap);
+                // 4. Fused scaled+softcapped argmax_stage1_k + argmax_stage2_k (with margin) vs CPU reference
+                let k_am1 = dev.module_get_fn(module, "argmax_stage1_k").unwrap();
+                let k_am2 = dev.module_get_fn(module, "argmax_stage2_k").unwrap();
+                let am_nb = 64i32;
+                let apv_d = dev.raw_alloc_dev(tk_b * (am_nb as usize) * 4).unwrap();
+                let api_d = dev.raw_alloc_dev(tk_b * (am_nb as usize) * 4).unwrap();
+                let (aid_h, aid_d) = dev.raw_alloc_mapped(tk_b * 4).unwrap();
+                let (amr_h, amr_d) = dev.raw_alloc_mapped(tk_b * 4).unwrap();
+                let mut pa_lp = lg_d; let mut pa_pv = apv_d; let mut pa_pi = api_d;
+                let mut pa_vi = tk_v as i32; let mut pa_nb = am_nb; let mut pa_bc = tk_b as i32;
+                let mut pa_sc = tk_scale; let mut pa_cap = tk_cap;
+                let mut ps_a1 = [
+                    &mut pa_lp as *mut _ as *mut core::ffi::c_void, &mut pa_pv as *mut _ as *mut core::ffi::c_void,
+                    &mut pa_pi as *mut _ as *mut core::ffi::c_void, &mut pa_vi as *mut _ as *mut core::ffi::c_void,
+                    &mut pa_nb as *mut _ as *mut core::ffi::c_void, &mut pa_bc as *mut _ as *mut core::ffi::c_void,
+                    &mut pa_sc as *mut _ as *mut core::ffi::c_void, &mut pa_cap as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_am1, am_nb as u32, tk_b as u32, 1, 256, 1, 1, 0, &mut ps_a1), 0);
+                let mut pa_oi = aid_d; let mut pa_om = amr_d;
+                let mut ps_a2 = [
+                    &mut pa_pv as *mut _ as *mut core::ffi::c_void, &mut pa_pi as *mut _ as *mut core::ffi::c_void,
+                    &mut pa_oi as *mut _ as *mut core::ffi::c_void, &mut pa_om as *mut _ as *mut core::ffi::c_void,
+                    &mut pa_nb as *mut _ as *mut core::ffi::c_void, &mut pa_bc as *mut _ as *mut core::ffi::c_void,
+                ];
+                assert_eq!(dev.raw_launch(k_am2, tk_b as u32, 1, 1, 32, 1, 1, 0, &mut ps_a2), 0);
+                dev.raw_stream_sync().unwrap();
+                let got_aid = std::slice::from_raw_parts(aid_h as *const u32, tk_b);
+                let got_amr = std::slice::from_raw_parts(amr_h as *const f32, tk_b);
+                for bb in 0..tk_b {
+                    let mut best = (-1e30f32, 0u32);
+                    let mut second = -1e30f32;
+                    for i in 0..tk_v {
+                        let raw = logits_cpu[bb * tk_v + i];
+                        let s = raw * tk_scale;
+                        let c = tk_cap * (s / tk_cap).tanh();
+                        if c > best.0 || (c == best.0 && (i as u32) < best.1) {
+                            second = best.0;
+                            best = (c, i as u32);
+                        } else if c > second {
+                            second = c;
+                        }
+                    }
+                    assert_eq!(got_aid[bb], best.1, "argmax_scaled b={} got={} exp={}", bb, got_aid[bb], best.1);
+                    let exp_m = best.0 - second;
+                    assert!((got_amr[bb] - exp_m).abs() < 5e-4, "argmax_scaled margin b={} got={} exp={}", bb, got_amr[bb], exp_m);
+                }
+                eprintln!("argmax_scaled_fused vocab={} b={} scale={} cap={} OK", tk_v, tk_b, tk_scale, tk_cap);
+                // 5. Fused multi4 IQ3_S (3 mats) + Q4_K (w3, r3=-rows) vs standalone b8_lds / q4_k_b8_m16
+                {
+                    let (mc, mr0, mr1, mr2, mr3, mb) = (1024usize, 64usize, 48usize, 32usize, 32usize, 7usize);
+                    let mnb256 = mc / 256;
+                    let mnb32 = mc / 32;
+                    let mut mk_iq3 = |rows: usize| {
+                        let mut v = vec![0u8; rows * mnb256 * 110];
+                        for blk in v.chunks_mut(110) {
+                            blk[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.02).to_le_bytes());
+                            for byte in blk[2..].iter_mut() { *byte = next(); }
+                        }
+                        v
+                    };
+                    let w0_v = mk_iq3(mr0); let w1_v = mk_iq3(mr1); let w2_v = mk_iq3(mr2);
+                    let mut w3_v = vec![0u8; mr3 * mnb256 * 144];
+                    for blk in w3_v.chunks_mut(144) {
+                        blk[0..2].copy_from_slice(&crate::quant::f32_to_f16(0.03).to_le_bytes());
+                        blk[2..4].copy_from_slice(&crate::quant::f32_to_f16(0.01).to_le_bytes());
+                        for byte in blk[4..].iter_mut() { *byte = next() & 0x3f; }
+                    }
+                    let mut xm = vec![0u8; mb * mnb32 * 40];
+                    for blk in xm.chunks_mut(40) {
+                        let d_x = 0.04f32;
+                        let mut s_i = 0i32;
+                        for byte in blk[8..].iter_mut() { let q = (next() % 120) as i8 - 60; *byte = q as u8; s_i += q as i32; }
+                        blk[0..4].copy_from_slice(&d_x.to_le_bytes());
+                        blk[4..8].copy_from_slice(&(d_x * (s_i as f32)).to_le_bytes());
+                    }
+                    let mut vr = u64::MAX;
+                    let w0d = dev.upload_weight_auto(&w0_v, true, &mut vr).unwrap();
+                    let w1d = dev.upload_weight_auto(&w1_v, true, &mut vr).unwrap();
+                    let w2d = dev.upload_weight_auto(&w2_v, true, &mut vr).unwrap();
+                    let w3d = dev.upload_weight_auto(&w3_v, true, &mut vr).unwrap();
+                    let xmd = dev.raw_alloc_dev(xm.len()).unwrap();
+                    assert_eq!(dev.raw_h2d_async(xmd, xm.as_ptr() as *const _, xm.len()), 0);
+                    let (y0h, y0d) = dev.raw_alloc_mapped(mb * mr0 * 4).unwrap();
+                    let (y1h, y1d) = dev.raw_alloc_mapped(mb * mr1 * 4).unwrap();
+                    let (y2h, y2d) = dev.raw_alloc_mapped(mb * mr2 * 4).unwrap();
+                    let (y3h, y3d) = dev.raw_alloc_mapped(mb * mr3 * 4).unwrap();
+                    let (r0h, r0d) = dev.raw_alloc_mapped(mb * mr0 * 4).unwrap();
+                    let (r3h, r3d) = dev.raw_alloc_mapped(mb * mr3 * 4).unwrap();
+                    let k_m4 = dev.module_get_fn(module, "q4_multi4_iq3_s_b8_lds").unwrap();
+                    let k_i3 = dev.module_get_fn(module, "q4_gemm_iq3_s_b8_lds").unwrap();
+                    let k_q4 = dev.module_get_fn(module, "q4_gemm_q4_k_b8_m16").unwrap();
+                    let (mut mw0, mut mw1, mut mw2, mut mw3) = (w0d.ptr, w1d.ptr, w2d.ptr, w3d.ptr);
+                    let mut mx = xmd;
+                    let (mut my0, mut my1, mut my2, mut my3) = (y0d, y1d, y2d, y3d);
+                    let (mut mci, mut mbc) = (mc as i32, mb as i32);
+                    let (mut ri0, mut ri1, mut ri2, mut ri3) = (mr0 as i32, mr1 as i32, mr2 as i32, -(mr3 as i32));
+                    let gx_m = ((mr0 + 15) / 16 + (mr1 + 15) / 16 + (mr2 + 15) / 16 + (mr3 + 7) / 8) as u32;
+                    let mut ps_m = [
+                        &mut mw0 as *mut _ as *mut core::ffi::c_void, &mut mw1 as *mut _ as *mut core::ffi::c_void,
+                        &mut mw2 as *mut _ as *mut core::ffi::c_void, &mut mw3 as *mut _ as *mut core::ffi::c_void,
+                        &mut mx as *mut _ as *mut core::ffi::c_void,
+                        &mut my0 as *mut _ as *mut core::ffi::c_void, &mut my1 as *mut _ as *mut core::ffi::c_void,
+                        &mut my2 as *mut _ as *mut core::ffi::c_void, &mut my3 as *mut _ as *mut core::ffi::c_void,
+                        &mut mci as *mut _ as *mut core::ffi::c_void,
+                        &mut ri0 as *mut _ as *mut core::ffi::c_void, &mut ri1 as *mut _ as *mut core::ffi::c_void,
+                        &mut ri2 as *mut _ as *mut core::ffi::c_void, &mut ri3 as *mut _ as *mut core::ffi::c_void,
+                        &mut mbc as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(k_m4, gx_m, 1, 1, 256, 1, 1, 0, &mut ps_m), 0);
+                    let mut mr0d = r0d; let mut mr0i = mr0 as i32;
+                    let mut ps_i3 = [
+                        &mut mw0 as *mut _ as *mut core::ffi::c_void, &mut mx as *mut _ as *mut core::ffi::c_void,
+                        &mut mr0d as *mut _ as *mut core::ffi::c_void, &mut mci as *mut _ as *mut core::ffi::c_void,
+                        &mut mr0i as *mut _ as *mut core::ffi::c_void, &mut mbc as *mut _ as *mut core::ffi::c_void,
+                        &mut mr0i as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(k_i3, ((mr0 + 15) / 16) as u32, 1, 1, 256, 1, 1, 0, &mut ps_i3), 0);
+                    let mut mr3d = r3d; let mut mr3i = mr3 as i32;
+                    let mut ps_q4 = [
+                        &mut mw3 as *mut _ as *mut core::ffi::c_void, &mut mx as *mut _ as *mut core::ffi::c_void,
+                        &mut mr3d as *mut _ as *mut core::ffi::c_void, &mut mci as *mut _ as *mut core::ffi::c_void,
+                        &mut mr3i as *mut _ as *mut core::ffi::c_void, &mut mbc as *mut _ as *mut core::ffi::c_void,
+                        &mut mr3i as *mut _ as *mut core::ffi::c_void,
+                    ];
+                    assert_eq!(dev.raw_launch(k_q4, ((mr3 + 15) / 16) as u32, 1, 1, 128, 1, 1, 0, &mut ps_q4), 0);
+                    dev.raw_stream_sync().unwrap();
+                    let rr0 = rel_rms(std::slice::from_raw_parts(y0h as *const f32, mb * mr0), std::slice::from_raw_parts(r0h as *const f32, mb * mr0));
+                    let rr3 = rel_rms(std::slice::from_raw_parts(y3h as *const f32, mb * mr3), std::slice::from_raw_parts(r3h as *const f32, mb * mr3));
+                    eprintln!("multi4_iq3s_q4k rr_iq3s={:.3e} rr_q4k={:.3e}", rr0, rr3);
+                    assert!(rr0 < 1e-6 && rr3 < 1e-6, "multi4_iq3s_q4k mismatch rr0={} rr3={}", rr0, rr3);
+                    let _ = (y1h, y2h);
+                    dev.raw_free_host(y0h); dev.raw_free_host(y1h); dev.raw_free_host(y2h); dev.raw_free_host(y3h);
+                    dev.raw_free_host(r0h); dev.raw_free_host(r3h); dev.raw_free_dev(xmd);
+                    dev.free_weight_buf(w0d); dev.free_weight_buf(w1d); dev.free_weight_buf(w2d); dev.free_weight_buf(w3d);
+                }
+                dev.raw_free_dev(apv_d); dev.raw_free_dev(api_d); dev.raw_free_host(aid_h); dev.raw_free_host(amr_h);
+                dev.raw_free_host(lg_h); dev.raw_free_dev(pv_d); dev.raw_free_dev(pi_d); dev.raw_free_host(op_h);
+            }
+            // --- 1-second throughput probe on gfx120x: (6656x6656) IQ3_S b1_lds vs b8_lds vs wmma_sb256 N16 ---
+            if on_wmma {
+                let (br, bc) = (6656usize, 6656usize);
+                let b_nb256 = bc / 256;
+                let b_nb32 = bc / 32;
+                let bytes = br * b_nb256 * 110;
+                let w_big = vec![0x24u8; bytes];
+                let x_big = vec![0u8; 16 * b_nb32 * 40];
+                let mut vram_rem = u64::MAX;
+                let wb = dev.upload_weight_auto(&w_big, true, &mut vram_rem).unwrap();
+                let xb = dev.raw_alloc_dev(x_big.len()).unwrap();
+                assert_eq!(dev.raw_h2d_async(xb, x_big.as_ptr() as *const _, x_big.len()), 0);
+                let yb = dev.raw_alloc_dev(16 * br * 4).unwrap();
+                let pb = dev.raw_alloc_dev(4 * 16 * br * 4).unwrap();
+                let bench = |label: &str, kname: &str, gx: u32, gy: u32, bx: u32, b_cnt: usize, is_w: bool| {
+                    let kf = dev.module_get_fn(module, kname).unwrap();
+                    let mut p_w = wb.ptr; let mut p_x = xb; let mut p_y = yb; let mut p_p = pb;
+                    let mut p_c = bc as i32; let mut p_r = br as i32; let mut p_b = b_cnt as i32; let mut p_os = br as i32; let mut p_sk = 1i32;
+                    for it in 0..12 {
+                        if it == 2 { dev.raw_stream_sync().unwrap(); }
+                        let t0 = if it == 2 { Some(std::time::Instant::now()) } else { None };
+                        let _ = t0;
+                        if is_w {
+                            let mut ps = [
+                                &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_x as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y as *mut _ as *mut core::ffi::c_void, &mut p_p as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, gx, gy, 1, bx, 1, 1, 0, &mut ps), 0);
+                        } else {
+                            let mut ps = [
+                                &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_x as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y as *mut _ as *mut core::ffi::c_void, &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                &mut p_os as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, gx, gy, 1, bx, 1, 1, 0, &mut ps), 0);
+                        }
+                    }
+                    dev.raw_stream_sync().unwrap();
+                    let t0 = std::time::Instant::now();
+                    let iters = 30usize;
+                    for _ in 0..iters {
+                        if is_w {
+                            let mut ps = [
+                                &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_x as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y as *mut _ as *mut core::ffi::c_void, &mut p_p as *mut _ as *mut core::ffi::c_void,
+                                &mut p_c as *mut _ as *mut core::ffi::c_void, &mut p_r as *mut _ as *mut core::ffi::c_void,
+                                &mut p_b as *mut _ as *mut core::ffi::c_void, &mut p_os as *mut _ as *mut core::ffi::c_void,
+                                &mut p_sk as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, gx, gy, 1, bx, 1, 1, 0, &mut ps), 0);
+                        } else {
+                            let mut ps = [
+                                &mut p_w as *mut _ as *mut core::ffi::c_void, &mut p_x as *mut _ as *mut core::ffi::c_void,
+                                &mut p_y as *mut _ as *mut core::ffi::c_void, &mut p_c as *mut _ as *mut core::ffi::c_void,
+                                &mut p_r as *mut _ as *mut core::ffi::c_void, &mut p_b as *mut _ as *mut core::ffi::c_void,
+                                &mut p_os as *mut _ as *mut core::ffi::c_void,
+                            ];
+                            assert_eq!(dev.raw_launch(kf, gx, gy, 1, bx, 1, 1, 0, &mut ps), 0);
+                        }
+                    }
+                    dev.raw_stream_sync().unwrap();
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                    let gbs = (bytes as f64 / 1e9) / (ms / 1000.0);
+                    eprintln!("BENCH_IQ3S_6656 {:20} {:.3} ms  {:.1} GB/s", label, ms, gbs);
+                };
+                bench("b1_lds b=1", "q4_gemm_iq3_s_b1_lds", ((br + 7) / 8) as u32, 1, 256, 1, false);
+                bench("b8_lds b=8", "q4_gemm_iq3_s_b8_lds", ((br + 15) / 16) as u32, 1, 256, 8, false);
+                bench("b16_lds b=16", "q4_gemm_iq3_s_b16_lds", ((br + 15) / 16) as u32, 1, 256, 16, false);
+                bench("wmma_n16 b=8", "q4_gemm_iq3_s_wmma_n16_iu8", ((br + 31) / 32) as u32, 1, 128, 8, true);
+                bench("wmma_n16 b=16", "q4_gemm_iq3_s_wmma_n16_iu8", ((br + 31) / 32) as u32, 1, 128, 16, true);
+                dev.raw_free_dev(pb); dev.raw_free_dev(yb); dev.raw_free_dev(xb); dev.free_weight_buf(wb);
+            }
+        }
+        dev.module_unload(module);
+    }
+
+    #[test]
+    fn wmma_plan_routes_new_formats_and_keeps_qwen4_tiles() {
+        // Zero-min 3-bit/6-bit formats route b=2..=8 and b>=17 to conflict-free SoA dp4a (None)
+        // unless FERRUM_WMMA_N16_ALL=1 opts in for b>=17; b=9..=16 uses N16 WMMA.
+        assert_eq!(wmma_plan(19968, 6656, 2, GgmlType::IQ3S), None);
+        assert_eq!(wmma_plan(19968, 6656, 8, GgmlType::IQ3S), None);
+        assert_eq!(wmma_plan(19968, 6656, 16, GgmlType::IQ3S), Some((16, 2)));
+        assert_eq!(wmma_plan(6656, 19968, 16, GgmlType::IQ3S), Some((16, 4)));
+        assert_eq!(wmma_plan(6656, 4096, 16, GgmlType::IQ3S), Some((16, 1)));
+        assert_eq!(wmma_plan(6656, 6656, 16, GgmlType::IQ3S), Some((16, 4)));
+        assert_eq!(wmma_plan(19968, 6656, 20, GgmlType::Q3K), None);
+        assert_eq!(wmma_plan(19968, 6656, 64, GgmlType::IQ2XXS), None);
+        assert_eq!(wmma_plan(19968, 6656, 1, GgmlType::IQ3S), None); // b=1 uses b1_lds
+        assert_eq!(wmma_plan(256, 6656, 16, GgmlType::IQ3S), None); // rows too small
+        // Qwen4's dedicated Q6_K LM head kernel keeps its path.
+        assert_eq!(wmma_plan(248320, 2048, 16, GgmlType::Q6K), None);
+        assert_eq!(wmma_plan(248320, 2048, 64, GgmlType::Q6K), None);
+        assert_eq!(wmma_plan(202048, 6656, 2, GgmlType::Q6K), None);
+        assert_eq!(wmma_plan(202048, 6656, 8, GgmlType::Q6K), None);
+        assert_eq!(wmma_plan(202048, 6656, 16, GgmlType::Q6K), Some((16, 1)));
+        assert_eq!(wmma_plan(202048, 6656, 32, GgmlType::Q6K), None);
+        // IQ4_XS / Q4_K mid batches stay on dp4a unless FERRUM_WMMA_N16_ALL=1; >=32 unchanged.
+        assert_eq!(wmma_plan(8192, 2048, 16, GgmlType::IQ4XS), None);
+        assert_eq!(wmma_plan(8192, 2048, 64, GgmlType::IQ4XS), wmma_split_k(8192, 2048, 64, false).map(|s| (32, s)));
+        assert_eq!(wmma_plan(8192, 2048, 64, GgmlType::Q4K), wmma_split_k(8192, 2048, 64, true).map(|s| (32, s)));
+        // Partial buffer bound.
+        for b in [2usize, 8, 16, 17, 32, 64] {
+            for (rows, cols) in [(19968usize, 6656usize), (6656, 19968), (4096, 6656), (1024, 6656)] {
+                if let Some((t, sp)) = wmma_plan(rows, cols, b, GgmlType::IQ3S) {
+                    assert!(t == 16 || t == 32);
+                    assert!(sp == 1 || sp * b * rows <= WMMA_PART_ELEMS, "b={} rows={} sp={}", b, rows, sp);
+                }
+            }
+        }
     }
 
     /// Kernel-level A/B (gfx120x only): dp4a tile vs WMMA iu8/fp8 at
@@ -17287,6 +22198,7 @@ mod tests {
                         (n_heads as i32, n_kv as i32, hd as i32, 0i32, split_k as i32, kv_mode);
                     let (mut d_selst, mut d_swa, mut d_rcap, mut d_rbase, mut d_nce) = (0i32, 0i32, 0i32, 0i32, 0i32);
                     let (mut d_td, mut d_ta) = (0u64, 0u64);
+                    let mut d_oqd = nullp;
                     let mut dps = [
                         &mut d_q as *mut _ as *mut core::ffi::c_void,
                         &mut d_kc as *mut _ as *mut core::ffi::c_void,
@@ -17312,6 +22224,7 @@ mod tests {
                         &mut d_nce as *mut _ as *mut core::ffi::c_void,
                         &mut d_td as *mut _ as *mut core::ffi::c_void,
                         &mut d_ta as *mut _ as *mut core::ffi::c_void,
+                        &mut d_oqd as *mut _ as *mut core::ffi::c_void,
                     ];
                     let group = n_heads / n_kv;
                     assert_eq!(dev.raw_launch(fn_dec, n_kv as u32, split_k as u32, b_cnt as u32, (group.max(8) * 32) as u32, 1, 1, 0, &mut dps), 0);

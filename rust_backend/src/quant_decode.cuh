@@ -1103,12 +1103,23 @@ __device__ static const uint64_t IQ1S_GRID[2048] = {
 typedef unsigned long long uint64_t;
 
 __device__ __forceinline__ uint16_t fq_rd_u16(const uint8_t* p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return *(const uint16_t*)p;
 }
 __device__ __forceinline__ uint32_t fq_rd_u32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 __device__ __forceinline__ float fq_f16(uint16_t bits) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 530)
+    float res;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(res) : "h"(bits));
+    return res;
+#elif defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC_RTC__) || defined(__HIP_PLATFORM_AMD__) \
+   || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) \
+   || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    _Float16 h;
+    __builtin_memcpy(&h, &bits, 2);
+    return (float)h;
+#else
     uint32_t s = ((uint32_t)(bits >> 15)) << 31;
     uint32_t e = (bits >> 10) & 0x1fu;
     uint32_t m = bits & 0x03ffu;
@@ -1120,6 +1131,7 @@ __device__ __forceinline__ float fq_f16(uint16_t bits) {
     }
     if (e == 31u) return __uint_as_float(s | 0x7f800000u | (m << 13));
     return __uint_as_float(s | ((e + 112u) << 23) | (m << 13));
+#endif
 }
 
 struct gen_u {
@@ -1132,29 +1144,27 @@ __device__ __forceinline__ int fq_pack4(int a, int b, int c, int d) {
     return (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((d & 0xff) << 24);
 }
 
+// 2-byte-aligned u32 read (3-bit/6-bit superblocks are 66/98/110/210 B: even but not 4-aligned).
+__device__ __forceinline__ uint32_t fq_rd_u32_a2(const uint8_t* p) {
+    return (uint32_t)(*(const uint16_t*)p) | ((uint32_t)(*(const uint16_t*)(p + 2)) << 16);
+}
+
+// SWAR sign application: negate the bytes of `g` selected by the low 4 bits of `s4`.
+// Grid magnitudes are never 0 (IQ2/IQ3 grids: >= 1), so (v ^ 0xff) + 1 never carries across bytes.
+__device__ __forceinline__ int fq_sign4(uint32_t g, uint32_t s4) {
+    uint32_t m = ((s4 & 0xfu) * 0x00204081u) & 0x01010101u;
+    return (int)((g ^ (m * 0xffu)) + m);
+}
+
 // Signed grid bytes for 8 elements -> two packed ints.
 __device__ __forceinline__ void fq_signed_grid8(uint64_t grid, uint8_t signs, int* lo, int* hi) {
-    int v[8];
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        int mag = (int)(uint8_t)(grid >> (8 * j));
-        v[j] = (signs & (uint8_t)(1u << j)) ? -mag : mag;
-    }
-    *lo = fq_pack4(v[0], v[1], v[2], v[3]);
-    *hi = fq_pack4(v[4], v[5], v[6], v[7]);
+    *lo = fq_sign4((uint32_t)grid, (uint32_t)signs);
+    *hi = fq_sign4((uint32_t)(grid >> 32), (uint32_t)signs >> 4);
 }
 
 __device__ __forceinline__ void fq_signed_grid4x2(uint32_t g1, uint32_t g2, uint8_t signs, int* lo, int* hi) {
-    int v[8];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int m1 = (int)(uint8_t)(g1 >> (8 * j));
-        int m2 = (int)(uint8_t)(g2 >> (8 * j));
-        v[j]     = (signs & (uint8_t)(1u << j))       ? -m1 : m1;
-        v[j + 4] = (signs & (uint8_t)(1u << (j + 4))) ? -m2 : m2;
-    }
-    *lo = fq_pack4(v[0], v[1], v[2], v[3]);
-    *hi = fq_pack4(v[4], v[5], v[6], v[7]);
+    *lo = fq_sign4(g1, (uint32_t)signs);
+    *hi = fq_sign4(g2, (uint32_t)signs >> 4);
 }
 
 __device__ __forceinline__ gen_u fq_make(float dl0, float dm0, float dl1, float dm1,
@@ -1270,35 +1280,38 @@ __device__ __forceinline__ gen_u unpack_gen_q2_k(const uint8_t* blk, int sub) {
                    fq_pack4(v[8],v[9],v[10],v[11]), fq_pack4(v[12],v[13],v[14],v[15]));
 }
 
+// Q3_K 6-bit scale of 16-element subblock `sub` (0..15), already minus 32.
+__device__ __forceinline__ int fq_q3_k_scale(const uint8_t* blk, int sub) {
+    int g = sub >> 2;
+    int b = sub & 3;
+    uint32_t a_sel = fq_rd_u32_a2(blk + 96 + (g & 1) * 4);
+    uint32_t tmp = fq_rd_u32_a2(blk + 104);
+    int lo = (int)((a_sel >> (8 * b + (g >> 1) * 4)) & 0x0fu);
+    int hi = (int)((tmp >> (8 * b + 2 * g)) & 3u);
+    return (lo | (hi << 4)) - 32;
+}
+
+// Q3_K 16 signed 2-bit+hi values of subblock `sub` as 4 packed-int8 words (SWAR, 8 u32 loads).
+// unsigned u = q2 | (hbit << 2) in [0..7]; value = u - 4  ==  ((u + 0x7c) ^ 0x80) per byte.
+__device__ __forceinline__ void fq_q3_k_words(const uint8_t* blk, int sub, int* p) {
+    int shift = ((sub & 7) >> 1) * 2;
+    int hbit = sub >> 1;
+    const uint8_t* qp = blk + 32 + (sub >> 3) * 32 + (sub & 1) * 16;
+    const uint8_t* hp = blk + (sub & 1) * 16;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint32_t qw = (fq_rd_u32_a2(qp + w * 4) >> shift) & 0x03030303u;
+        uint32_t hw = ((fq_rd_u32_a2(hp + w * 4) >> hbit) & 0x01010101u) << 2;
+        p[w] = (int)(((qw | hw) + 0x7c7c7c7cu) ^ 0x80808080u);
+    }
+}
+
 __device__ __forceinline__ gen_u unpack_gen_q3_k(const uint8_t* blk, int sub) {
     float d = fq_f16(fq_rd_u16(blk + 108));
-    uint32_t aux[4];
-    aux[0] = fq_rd_u32(blk + 96);
-    aux[1] = fq_rd_u32(blk + 100);
-    aux[2] = fq_rd_u32(blk + 104);
-    uint32_t tmp = aux[2];
-    const uint32_t kmask1 = 0x03030303u;
-    const uint32_t kmask2 = 0x0f0f0f0fu;
-    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-    aux[0] = (aux[0] & kmask2) | ((tmp & kmask1) << 4);
-    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-    int sc = (int)(uint8_t)(aux[sub >> 2] >> (8 * (sub & 3)));
-    float dl = d * (float)(sc - 32);
-    int n128 = sub >> 3;
-    int j = (sub & 7) >> 1;
-    int shift = 2 * j;
-    uint8_t m = (uint8_t)(1u << (sub >> 1));
-    const uint8_t* q = blk + 32 + n128 * 32 + (sub & 1) * 16;
-    const uint8_t* hm = blk + (sub & 1) * 16;
-    int v[16];
-    #pragma unroll
-    for (int l = 0; l < 16; ++l) {
-        v[l] = (int)((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
-    }
-    return fq_make(dl, 0.0f, dl, 0.0f, sub >> 1, (sub & 1) * 4,
-                   fq_pack4(v[0],v[1],v[2],v[3]), fq_pack4(v[4],v[5],v[6],v[7]),
-                   fq_pack4(v[8],v[9],v[10],v[11]), fq_pack4(v[12],v[13],v[14],v[15]));
+    float dl = d * (float)fq_q3_k_scale(blk, sub);
+    int p[4];
+    fq_q3_k_words(blk, sub, p);
+    return fq_make(dl, 0.0f, dl, 0.0f, sub >> 1, (sub & 1) * 4, p[0], p[1], p[2], p[3]);
 }
 
 __device__ __forceinline__ gen_u unpack_gen_q8_k(const uint8_t* blk, int sub) {
@@ -1380,12 +1393,50 @@ __device__ __forceinline__ gen_u unpack_gen_iq3_s(const uint8_t* blk, int sub) {
     float db = d * (float)(1 + 2 * nib);
     int qh = blk[66 + ib];
     int p0, p1, p2, p3;
-    int i0 = blk[2 + ib * 8 + 2 * l0]     | ((qh << (8 - 2 * l0)) & 256);
-    int i1 = blk[2 + ib * 8 + 2 * l0 + 1] | ((qh << (7 - 2 * l0)) & 256);
-    int i2 = blk[2 + ib * 8 + 2 * (l0 + 1)]     | ((qh << (8 - 2 * (l0 + 1))) & 256);
-    int i3 = blk[2 + ib * 8 + 2 * (l0 + 1) + 1] | ((qh << (7 - 2 * (l0 + 1))) & 256);
-    fq_signed_grid4x2(IQ3S_GRID[i0], IQ3S_GRID[i1], blk[74 + ib * 4 + l0], &p0, &p1);
-    fq_signed_grid4x2(IQ3S_GRID[i2], IQ3S_GRID[i3], blk[74 + ib * 4 + l0 + 1], &p2, &p3);
+    uint32_t q32 = fq_rd_u32_a2(blk + 2 + ib * 8 + 2 * l0);
+    uint32_t s16 = (uint32_t)(*(const uint16_t*)(blk + 74 + ib * 4 + l0));
+    int i0 = (int)(q32 & 0xffu)         | ((qh << (8 - 2 * l0)) & 256);
+    int i1 = (int)((q32 >> 8) & 0xffu)  | ((qh << (7 - 2 * l0)) & 256);
+    int i2 = (int)((q32 >> 16) & 0xffu) | ((qh << (8 - 2 * (l0 + 1))) & 256);
+    int i3 = (int)(q32 >> 24)           | ((qh << (7 - 2 * (l0 + 1))) & 256);
+    fq_signed_grid4x2(IQ3S_GRID[i0], IQ3S_GRID[i1], (uint8_t)(s16 & 0xffu), &p0, &p1);
+    fq_signed_grid4x2(IQ3S_GRID[i2], IQ3S_GRID[i3], (uint8_t)(s16 >> 8), &p2, &p3);
+    return fq_make(db, 0.0f, db, 0.0f, ib, l0 * 2, p0, p1, p2, p3);
+}
+
+__device__ __forceinline__ gen_u unpack_gen_iq3_s_lds(const uint8_t* blk, int sub, const uint32_t* s_iq3s) {
+    int ib = sub >> 1; int l0 = (sub & 1) * 2;
+    float d = fq_f16(fq_rd_u16(blk));
+    uint8_t sc = blk[106 + (ib >> 1)];
+    int nib = (ib & 1) ? (sc >> 4) : (sc & 0x0f);
+    float db = d * (float)(1 + 2 * nib);
+    int qh = blk[66 + ib];
+    int p0, p1, p2, p3;
+    uint32_t q32 = fq_rd_u32_a2(blk + 2 + ib * 8 + 2 * l0);
+    uint32_t s16 = (uint32_t)(*(const uint16_t*)(blk + 74 + ib * 4 + l0));
+    int i0 = (int)(q32 & 0xffu)         | ((qh << (8 - 2 * l0)) & 256);
+    int i1 = (int)((q32 >> 8) & 0xffu)  | ((qh << (7 - 2 * l0)) & 256);
+    int i2 = (int)((q32 >> 16) & 0xffu) | ((qh << (8 - 2 * (l0 + 1))) & 256);
+    int i3 = (int)(q32 >> 24)           | ((qh << (7 - 2 * (l0 + 1))) & 256);
+    fq_signed_grid4x2(s_iq3s[i0], s_iq3s[i1], (uint8_t)(s16 & 0xffu), &p0, &p1);
+    fq_signed_grid4x2(s_iq3s[i2], s_iq3s[i3], (uint8_t)(s16 >> 8), &p2, &p3);
+    return fq_make(db, 0.0f, db, 0.0f, ib, l0 * 2, p0, p1, p2, p3);
+}
+
+__device__ __forceinline__ gen_u unpack_gen_iq2_xxs_lds(
+    const uint8_t* blk, int sub, const uint64_t* s_iq2, const uint8_t* s_ksigns
+) {
+    int ib = sub >> 1; int l0 = (sub & 1) * 2;
+    float d = fq_f16(fq_rd_u16(blk));
+    const uint8_t* qs = blk + 2 + ib * 8;
+    uint32_t aux0 = fq_rd_u32_a2(qs);
+    uint32_t aux1 = fq_rd_u32_a2(qs + 4);
+    float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+    int p0, p1, p2, p3;
+    fq_signed_grid8(s_iq2[(aux0 >> (8 * l0)) & 0xffu],
+                    s_ksigns[(aux1 >> (7 * l0)) & 127u], &p0, &p1);
+    fq_signed_grid8(s_iq2[(aux0 >> (8 * (l0 + 1))) & 0xffu],
+                    s_ksigns[(aux1 >> (7 * (l0 + 1))) & 127u], &p2, &p3);
     return fq_make(db, 0.0f, db, 0.0f, ib, l0 * 2, p0, p1, p2, p3);
 }
 
