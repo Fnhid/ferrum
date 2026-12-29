@@ -764,6 +764,14 @@ impl VocabLangTable {
     }
 
     #[inline]
+    pub fn has_trailing_utf8(&self, id: u32) -> bool {
+        self.metas
+            .get(id as usize)
+            .map(|m| m.trail_range.is_some())
+            .unwrap_or(false)
+    }
+
+    #[inline]
     pub fn is_token_allowed(bits: &[u32], id: u32) -> bool {
         let idx = id as usize;
         let wi = idx >> 5;

@@ -1997,6 +1997,124 @@ impl Model {
         }
     }
 
+    #[inline]
+    fn should_stop_spec_after(&self, params: &crate::sampler::SamplingParams, tok: u32) -> bool {
+        params.stop_spec_after_tok == Some(tok)
+            || (params.stop_spec_on_partial_utf8 && self.vocab_lang.has_trailing_utf8(tok))
+    }
+
+    /// Evaluate a single token at `slot.n_past` with GPU vocab masking temporarily disabled,
+    /// keeping `blk.40` MTP KV and `DFlash2` SWA KV contiguous across the 1-token CPU-masked
+    /// UTF-8 continuation step, then restore `vocab_mask_active = restore_mask_active`.
+    pub fn forward_single_unmasked_with_spec_refresh(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        want_mtp: bool,
+        want_dflash: bool,
+        restore_mask_active: bool,
+    ) -> Vec<f32> {
+        let ppn_devs = self.stream_gpu_list();
+        let ppn_ctx = self.ppn_stream.as_ref().zip(ppn_devs.as_deref());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        let pos = slot.n_past;
+        if ppn_ctx.is_none() && dual_ctx.is_none() && single_ctx.is_none() {
+            self.set_slot_vocab_mask_active(slot.id, false);
+            let lg = self.forward_token(slot, cur_tok, pos);
+            slot.tokens.push(cur_tok);
+            slot.n_past = pos + 1;
+            self.set_slot_vocab_mask_active(slot.id, restore_mask_active);
+            return lg;
+        }
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let mut cur_emb = vec![0.0f32; d];
+        self.embed_row(cur_tok, &mut cur_emb);
+        slot.ple_token_hist.push(cur_tok);
+        let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+        if has_ple {
+            self.gather_ple_row(&slot.ple_token_hist, &mut cur_ple);
+        }
+
+        let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+            Some(self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
+            single_ctx.map(|(p, _)| p.lock_decode_step())
+        } else {
+            None
+        };
+        self.set_slot_vocab_mask_active(slot.id, false);
+
+        if want_mtp && pos > 0 {
+            let mut r_embs = Vec::new();
+            let mut r_h_idx = Vec::new();
+            let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
+            for (bi, (rtok, _rh, _rpos)) in slot.pending_mtp_refresh.iter().enumerate() {
+                let mut re = vec![0.0f32; d];
+                self.embed_row(*rtok, &mut re);
+                r_embs.extend_from_slice(&re);
+                r_h_idx.push(bi);
+            }
+            slot.pending_mtp_refresh.clear();
+            let _ = if let Some((ppn, devs)) = ppn_ctx {
+                ppn.mtp_refresh_and_draft(devs, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.mtp_refresh_and_draft(dev0, dev1, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.mtp_refresh_and_draft(rocm, &self.cfg, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else {
+                Ok((Vec::new(), 0.0, 0.0))
+            };
+        } else {
+            slot.pending_mtp_refresh.clear();
+        }
+
+        let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
+            ppn.forward_trunk_batch(
+                devs, slot.id, pos, 1, &cur_emb, &cur_ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            )
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch(
+                dev0, dev1, slot.id, pos, 1, &cur_emb, &cur_ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            )
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch(
+                rocm, &self.cfg, slot.id, pos, 1, &cur_emb, &cur_ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            )
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        let logits = match trunk_res {
+            Ok(out) => {
+                if want_dflash {
+                    if let Some(df) = &self.dflash {
+                        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                        let _ = df.inject_kv(single_ctx, t_dual, slot.id, pos, 1);
+                    }
+                }
+                slot.tokens.push(cur_tok);
+                slot.n_past = pos + 1;
+                out.logits
+            }
+            Err(_) => {
+                slot.ple_token_hist.pop();
+                vec![0.0f32; self.cfg.vocab_size]
+            }
+        };
+        self.set_slot_vocab_mask_active(slot.id, restore_mask_active);
+        drop(step_guard);
+        drop(_dual_guard);
+        logits
+    }
+
     pub fn set_slot_vocab_mask_active(&self, slot_id: usize, active: bool) {
         if let Some(ppn) = &self.ppn_stream {
             ppn.set_slot_vocab_mask_active(slot_id, active);
@@ -2721,15 +2839,15 @@ impl Model {
                 if argmax_ids[di] == drafts[di] {
                     accepted += 1;
                     out_toks.push(drafts[di]);
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
-                    keep_b = di + 2;
-                    if params.stop_spec_after_tok == Some(drafts[di]) {
+                    if self.should_stop_spec_after(params, drafts[di]) {
                         if b_cnt > di + 1 {
                             rollback_to(di, di);
                         }
                         hit_stop_spec = true;
                         break;
                     }
+                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    keep_b = di + 2;
                     di += 1;
                 } else {
                     out_toks.push(argmax_ids[di]);
@@ -2750,15 +2868,15 @@ impl Model {
                 if ok {
                     accepted += 1;
                     out_toks.push(tok);
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
-                    keep_b = di + 2;
-                    if params.stop_spec_after_tok == Some(tok) {
+                    if self.should_stop_spec_after(params, tok) {
                         if b_cnt > di + 1 {
                             rollback_to(di, di);
                         }
                         hit_stop_spec = true;
                         break;
                     }
+                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    keep_b = di + 2;
                     di += 1;
                 } else {
                     out_toks.push(tok);
@@ -2797,18 +2915,18 @@ impl Model {
                 if ok {
                     accepted += 1;
                     out_toks.push(tok);
-                    if rp_active {
-                        tmp_hist.push(tok);
-                    }
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
-                    keep_b = di + 2;
-                    if params.stop_spec_after_tok == Some(tok) {
+                    if self.should_stop_spec_after(params, tok) {
                         if b_cnt > di + 1 {
                             rollback_to(di, di);
                         }
                         hit_stop_spec = true;
                         break;
                     }
+                    if rp_active {
+                        tmp_hist.push(tok);
+                    }
+                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    keep_b = di + 2;
                     di += 1;
                 } else {
                     out_toks.push(tok);
@@ -4797,10 +4915,10 @@ impl Model {
                     let next_b = idx + 1;
                     out_toks.push(target_tok);
                     accepted += 1;
-                    accepted_b.push(next_b);
-                    if params.stop_spec_after_tok == Some(target_tok) {
+                    if self.should_stop_spec_after(params, target_tok) {
                         break;
                     }
+                    accepted_b.push(next_b);
                     cur_b = next_b;
                 } else {
                     out_toks.push(target_tok);
@@ -4830,10 +4948,10 @@ impl Model {
                 out_toks.push(tok);
                 if let Some(next_b) = next_opt {
                     accepted += 1;
-                    accepted_b.push(next_b);
-                    if params.stop_spec_after_tok == Some(tok) {
+                    if self.should_stop_spec_after(params, tok) {
                         break;
                     }
+                    accepted_b.push(next_b);
                     cur_b = next_b;
                 } else {
                     break;
@@ -4874,14 +4992,14 @@ impl Model {
                 let (next_opt, tok) = sampler.verify_tree_children_draft(row, &tmp_hist, params, &ch_buf);
                 out_toks.push(tok);
                 if let Some(next_b) = next_opt {
+                    accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        break;
+                    }
                     if rp_active {
                         tmp_hist.push(tok);
                     }
-                    accepted += 1;
                     accepted_b.push(next_b);
-                    if params.stop_spec_after_tok == Some(tok) {
-                        break;
-                    }
                     cur_b = next_b;
                 } else {
                     break;
@@ -5129,12 +5247,12 @@ impl Model {
             for (i, &dt) in drafts.iter().enumerate() {
                 if ids[i] == dt {
                     accepted += 1;
-                    keep_b += 1;
                     out_toks.push(dt);
-                    if params.stop_spec_after_tok == Some(dt) {
+                    if self.should_stop_spec_after(params, dt) {
                         all_ok = false;
                         break;
                     }
+                    keep_b += 1;
                 } else {
                     out_toks.push(ids[i]);
                     all_ok = false;
@@ -5152,11 +5270,11 @@ impl Model {
                 out_toks.push(tok);
                 if ok {
                     accepted += 1;
-                    keep_b += 1;
-                    if params.stop_spec_after_tok == Some(tok) {
+                    if self.should_stop_spec_after(params, tok) {
                         all_ok = false;
                         break;
                     }
+                    keep_b += 1;
                 } else {
                     all_ok = false;
                     break;
@@ -5190,15 +5308,15 @@ impl Model {
                 );
                 out_toks.push(tok);
                 if ok {
-                    if rp_active {
-                        tmp_hist.push(tok);
-                    }
                     accepted += 1;
-                    keep_b += 1;
-                    if params.stop_spec_after_tok == Some(tok) {
+                    if self.should_stop_spec_after(params, tok) {
                         all_ok = false;
                         break;
                     }
+                    if rp_active {
+                        tmp_hist.push(tok);
+                    }
+                    keep_b += 1;
                 } else {
                     all_ok = false;
                     break;
@@ -6907,6 +7025,214 @@ pub mod tests {
                 dual.set_slot_vocab_mask_active(0, false);
                 dual.free_all(dev0, dev1);
             }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn v0221_speculative_split_utf8_and_think_boundary_no_ufffd() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v0221_utf8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build minimal GPT-2 byte->char encoder for split UTF-8 byte prefixes.
+        let mut b2c = ['\0'; 256];
+        let mut extra = 0u32;
+        for b in 0u32..=255 {
+            let direct = (0x21..=0x7E).contains(&b)
+                || (0xA1..=0xAC).contains(&b)
+                || (0xAE..=0xFF).contains(&b);
+            if direct {
+                b2c[b as usize] = char::from_u32(b).unwrap();
+            } else {
+                b2c[b as usize] = char::from_u32(256 + extra).unwrap();
+                extra += 1;
+            }
+        }
+        let enc_bytes = |bs: &[u8]| -> String { bs.iter().map(|&b| b2c[b as usize]).collect() };
+
+        // Vocab layout (16 tokens):
+        // 0: <|im_end|>, 1: <think>, 2: </think>, 3: 中 (Hanzi), 4: 한 (Hangul),
+        // 5: [0xED, 0x82] (킴 prefix), 6: <0xB4> (킴 cont),
+        // 7: [0xE2, 0x9D] (❌ prefix), 8: <0x8C> (❌ cont),
+        // 9..15: ASCII filler
+        let tok_kim_pre = enc_bytes(&[0xED, 0x82]);
+        let tok_x_pre = enc_bytes(&[0xE2, 0x9D]);
+        let vocab_strs: [&str; 16] = [
+            "<|im_end|>", "<think>", "</think>", "中", "한",
+            &tok_kim_pre, "<0xB4>", &tok_x_pre, "<0x8C>",
+            "a", "b", "c", "d", "e", "f", "g",
+        ];
+        let tok_types: Vec<u32> = (0..16)
+            .map(|i| match i {
+                0..=2 => 3,
+                6 | 8 => 6,
+                _ => 1,
+            })
+            .collect();
+        let (vocab, embd, ff, n_heads, n_kv, hd) = (16usize, 64usize, 64usize, 4usize, 2usize, 16usize);
+        let q_d = n_heads * hd;
+        let kv_d = n_kv * hd;
+        let ones = vec![1.0f32; embd];
+        let zeros = vec![0.0f32; q_d * embd];
+        // Dim 0 drives split-UTF8 test (input token 1); dim 1 drives </think> boundary test (input token 9).
+        let mut tok_emb = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            if t == 9 {
+                tok_emb[t * embd + 1] = 1.0;
+            } else {
+                tok_emb[t * embd] = 1.0;
+            }
+        }
+        let mut w_out = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            w_out[t * embd] = match t {
+                5 => 9.0, // [0xED, 0x82]
+                6 => 8.0, // <0xB4>
+                3 => 7.0, // 中
+                4 => 5.0, // 한
+                7 => 4.0, // [0xE2, 0x9D]
+                8 => 3.0, // <0x8C>
+                _ => -1.0,
+            };
+            w_out[t * embd + 1] = match t {
+                2 => 12.0, // </think>
+                3 => 10.0, // 中
+                4 => 5.0,  // 한
+                _ => -1.0,
+            };
+        }
+        let z_kv = vec![0.0f32; kv_d * embd];
+        let z_ff = vec![0.0f32; ff * embd];
+        let z_fd = vec![0.0f32; embd * ff];
+        let toks: Vec<GgufValue> = vocab_strs.iter().map(|s| GgufValue::Str(s.to_string())).collect();
+        let merges = vec![GgufValue::Str("a b".to_string())];
+        let raw = GgufBuilder::new()
+            .kv_str("general.architecture", "glm4")
+            .kv_str("general.name", "mini-glm4-v0221-utf8")
+            .kv_u32("glm4.embedding_length", embd as u32)
+            .kv_u32("glm4.block_count", 2)
+            .kv_u32("glm4.attention.head_count", n_heads as u32)
+            .kv_u32("glm4.attention.head_count_kv", n_kv as u32)
+            .kv_u32("glm4.attention.key_length", hd as u32)
+            .kv_u32("glm4.feed_forward_length", ff as u32)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .kv_arr("tokenizer.ggml.merges", merges)
+            .kv_arr("tokenizer.ggml.token_type", tok_types.into_iter().map(GgufValue::U32).collect())
+            .kv_u32("tokenizer.ggml.eos_token_id", 0)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output.weight", vec![embd, vocab], &w_out)
+            .tensor_f32("blk.0.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.0.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.0.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_down.weight", vec![ff, embd], &z_fd)
+            .tensor_f32("blk.1.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.1.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.1.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_down.weight", vec![ff, embd], &z_fd)
+            .build();
+        let model_p = dir.join("mini_utf8.gguf");
+        std::fs::write(&model_p, raw).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            // 1. Verify decoder helper drops valid truncated prefix but keeps invalid bytes as U+FFFD.
+            let mut d_trunc = crate::tokenizer::Utf8StreamDecoder::default();
+            assert_eq!(d_trunc.push_bytes(&[0xED, 0x82]), "");
+            d_trunc.drop_incomplete_trailing_prefix();
+            assert_eq!(d_trunc.flush(), "");
+            let mut d_bad = crate::tokenizer::Utf8StreamDecoder::default();
+            let _ = d_bad.push_bytes(&[0xFF]);
+            d_bad.drop_incomplete_trailing_prefix();
+            // push_bytes already turned lone 0xFF into U+FFFD (pending empty)
+            assert_eq!(d_bad.pending_bytes().len(), 0);
+
+            // 2. Verify CPU token decoding + trailing UTF-8 flags + mid-UTF8 masking for both 킴 and ❌.
+            let m_cpu = Model::load(&model_p, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+            assert_eq!(m_cpu.tok.decode_token_bytes(5), vec![0xED, 0x82]);
+            assert_eq!(m_cpu.tok.decode_token_bytes(6), vec![0xB4]);
+            assert_eq!(m_cpu.tok.decode_token_bytes(7), vec![0xE2, 0x9D]);
+            assert_eq!(m_cpu.tok.decode_token_bytes(8), vec![0x8C]);
+            assert!(m_cpu.vocab_lang.has_trailing_utf8(5));
+            assert!(m_cpu.vocab_lang.has_trailing_utf8(7));
+            assert!(!m_cpu.vocab_lang.has_trailing_utf8(4));
+            let pol = crate::lang_guard::OutputLangPolicy::parse("ko", true).unwrap();
+            let c = pol.resolve_for_request("안녕", "", "안녕").unwrap();
+            let mask = m_cpu.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars);
+            assert!(crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 5));
+            assert!(!crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 6));
+            assert!(crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 7));
+            assert!(!crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 8));
+
+            let mut lg_x = vec![0.0f32; vocab];
+            lg_x[8] = 6.0;
+            lg_x[5] = 10.0;
+            m_cpu.vocab_lang.apply_mid_utf8_cpu_mask(&m_cpu.tok, &[0xE2, 0x9D], c.allowed_scripts, &c.exempt_chars, &mut lg_x);
+            let best_x = lg_x.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(best_x, 8);
+            let mut dec_x = crate::tokenizer::Utf8StreamDecoder::default();
+            let sx = format!("{}{}", dec_x.push_token(&m_cpu.tok, 7), dec_x.push_token(&m_cpu.tok, best_x));
+            assert_eq!(sx, "❌");
+
+            // 3. Verify GPU N-gram speculative boundary stops cleanly with keep_b == out_toks.len().
+            let eng_gpu = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            if eng_gpu.gpu.is_none() {
+                return;
+            }
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 1;
+            opts.n_ctx = 64;
+            opts.unified_kv = true;
+            let m_gpu = Model::load(&model_p, eng_gpu, opts, None).unwrap();
+            let mut pg = m_gpu.new_kv_pool();
+            let (sg, r0, _) = pg.acquire_slot(&[1]).unwrap();
+            m_gpu.notify_slot_acquired(sg, r0);
+            m_gpu.set_slot_vocab_mask(sg, Some(&mask));
+            m_gpu.set_slot_vocab_mask_active(sg, true);
+            // Seed history so N-gram proposes [5, 6] after cur_tok = 1.
+            pg.slots[sg].tokens = vec![10, 1, 5, 6, 11, 10];
+            pg.slots[sg].n_past = 6;
+            let mut sp = crate::sampler::SamplingParams::default();
+            sp.temperature = 0.0;
+            sp.stop_spec_on_partial_utf8 = true;
+            let mut smp = crate::sampler::Sampler::new(1);
+            let (_, _, out_toks) = m_gpu.gpu_ngram_step_with_sampler(&mut pg.slots[sg], 1, 2, &mut smp, &[], &sp).unwrap();
+            assert_eq!(out_toks, vec![5], "must accept split-UTF8 prefix 5 and stop before cont 6");
+            assert_eq!(pg.slots[sg].n_past, 7, "keep_b must equal out_toks.len() (1)");
+            let mut dec_k = crate::tokenizer::Utf8StreamDecoder::default();
+            assert_eq!(dec_k.push_token(&m_gpu.tok, 5), "");
+            assert_eq!(dec_k.pending_bytes(), &[0xED, 0x82]);
+            let mut lg_k = m_gpu.forward_single_unmasked_with_spec_refresh(&mut pg.slots[sg], 5, false, false, true);
+            assert_eq!(pg.slots[sg].n_past, 8);
+            m_gpu.vocab_lang.apply_mid_utf8_cpu_mask(&m_gpu.tok, dec_k.pending_bytes(), c.allowed_scripts, &c.exempt_chars, &mut lg_k);
+            let next_k = smp.sample(&mut lg_k, &[], &sp);
+            assert_eq!(next_k, 6, "mid-UTF8 CPU mask must pick Hangul cont <0xB4> (6)");
+            assert_eq!(dec_k.push_token(&m_gpu.tok, next_k), "킴");
+            assert_eq!(dec_k.flush(), "");
+
+            // Also test </think> boundary stop keeps keep_b == out_toks.len().
+            m_gpu.set_slot_vocab_mask_active(sg, false);
+            pg.slots[sg].tokens.extend_from_slice(&[12, 9, 2, 3, 13, 12]);
+            pg.slots[sg].n_past = pg.slots[sg].tokens.len();
+            let pos_before = pg.slots[sg].n_past;
+            sp.stop_spec_on_partial_utf8 = false;
+            sp.stop_spec_after_tok = Some(2);
+            let (_, _, out_th) = m_gpu.gpu_ngram_step_with_sampler(&mut pg.slots[sg], 9, 2, &mut smp, &[], &sp).unwrap();
+            assert_eq!(out_th, vec![2], "must stop immediately after </think> (2) before Hanzi (3)");
+            assert_eq!(pg.slots[sg].n_past, pos_before + 1, "keep_b must equal out_toks.len() on think_end stop");
+            m_gpu.set_slot_vocab_mask_active(sg, false);
         });
         let _ = std::fs::remove_dir_all(&dir);
         res.unwrap();

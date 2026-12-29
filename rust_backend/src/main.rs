@@ -52,7 +52,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.22.0";
+pub const FERRUM_VERSION: &str = "0.22.1";
 
 fn print_help() {
     println!(
@@ -757,13 +757,15 @@ fn main() {
                             } else {
                                 None
                             };
+                            greedy_sp.stop_spec_on_partial_utf8 = lang_mask.is_some() && !guard_cli.in_think;
                             let step = if let (Some(ref c), true) = (&lang_c, !guard_cli.in_think && utf8_dec.has_pending()) {
-                                model.set_slot_vocab_mask_active(sid, false);
-                                let cur_pos = pool.slots[sid].n_past;
-                                let mut lg = model.forward_token(&mut pool.slots[sid], cur_tok, cur_pos);
-                                model.set_slot_vocab_mask_active(sid, !guard_cli.in_think);
-                                pool.slots[sid].tokens.push(cur_tok);
-                                pool.slots[sid].n_past += 1;
+                                let mut lg = model.forward_single_unmasked_with_spec_refresh(
+                                    &mut pool.slots[sid],
+                                    cur_tok,
+                                    want_mtp,
+                                    want_dflash,
+                                    !guard_cli.in_think,
+                                );
                                 model.vocab_lang.apply_mid_utf8_cpu_mask(
                                     &model.tok,
                                     utf8_dec.pending_bytes(),
@@ -832,6 +834,9 @@ fn main() {
                     }
                 }
                 model.set_slot_vocab_mask_active(sid, false);
+                if gen >= max_tokens {
+                    utf8_dec.drop_incomplete_trailing_prefix();
+                }
                 print!("{}", utf8_dec.flush());
                 let tg_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 println!();
@@ -856,6 +861,7 @@ fn main() {
                     model.tok.think_end_id,
                     Vec::new(),
                 );
+                let mut gen_cpu = 0usize;
                 for _ in 0..max_tokens {
                     if !guard_cli.in_think {
                         if let (Some(ref c), Some(ref bm)) = (&lang_c, &lang_mask) {
@@ -879,9 +885,13 @@ fn main() {
                     }
                     print!("{}", utf8_dec.push_token(&model.tok, next));
                     history.push(next);
+                    gen_cpu += 1;
                     logits = model.eval_tokens(&mut pool.slots[sid], &[next]);
                 }
                 model.set_slot_vocab_mask_active(sid, false);
+                if gen_cpu >= max_tokens {
+                    utf8_dec.drop_incomplete_trailing_prefix();
+                }
                 print!("{}", utf8_dec.flush());
                 println!();
             }

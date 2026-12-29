@@ -557,6 +557,16 @@ impl Utf8StreamDecoder {
         &self.pending
     }
 
+    /// If `pending` is solely a valid incomplete trailing UTF-8 scalar prefix (1..=3 bytes)
+    /// cut off by a hard `max_tokens` limit, clear it without emitting a spurious `U+FFFD`.
+    pub fn drop_incomplete_trailing_prefix(&mut self) {
+        if !self.pending.is_empty()
+            && crate::lang_guard::partial_utf8_scalar_range(&self.pending).is_some()
+        {
+            self.pending.clear();
+        }
+    }
+
     pub fn flush(&mut self) -> String {
         if self.pending.is_empty() {
             return String::new();

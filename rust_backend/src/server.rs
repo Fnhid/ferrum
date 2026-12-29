@@ -1431,6 +1431,7 @@ fn generate_for_prompt(
                         } else {
                             None
                         };
+                        step_params.stop_spec_on_partial_utf8 = lang_mask.is_some() && !guard.in_think;
                         if let Some(forced) = guard.next_forced() {
                             let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &step_params);
                             cur_tok = forced;
@@ -1443,14 +1444,15 @@ fn generate_for_prompt(
                         }
                         let step = if let (Some(c), true) = (lang_constraint, !guard.in_think && utf8_dec.has_pending()) {
                             // Mid-character multi-byte UTF-8 continuation (e.g. split Hangul/Emoji):
-                            // temporarily disable the clean-boundary GPU mask so continuation bytes
-                            // can be filtered accurately on CPU against the pending prefix.
-                            state.model.set_slot_vocab_mask_active(slot.id, false);
-                            let cur_pos = slot.n_past;
-                            let mut lg = state.model.forward_token(&mut slot, cur_tok, cur_pos);
-                            slot.tokens.push(cur_tok);
-                            slot.n_past += 1;
-                            state.model.set_slot_vocab_mask_active(slot.id, !guard.in_think);
+                            // disable the clean-boundary GPU mask for this 1-token step while keeping
+                            // MTP/DFlash KV contiguous, then mask continuation bytes accurately on CPU.
+                            let mut lg = state.model.forward_single_unmasked_with_spec_refresh(
+                                &mut slot,
+                                cur_tok,
+                                want_mtp,
+                                want_dflash,
+                                !guard.in_think,
+                            );
                             state.model.vocab_lang.apply_mid_utf8_cpu_mask(
                                 &state.model.tok,
                                 utf8_dec.pending_bytes(),
@@ -1514,6 +1516,9 @@ fn generate_for_prompt(
                         }
                     }
                 }
+            }
+            if finish_reason == "length" {
+                utf8_dec.drop_incomplete_trailing_prefix();
             }
             let rem = utf8_dec.flush();
             if !rem.is_empty() {
@@ -1694,6 +1699,9 @@ fn generate_for_prompt(
                     }
                 }
             }
+        }
+        if finish_reason == "length" {
+            utf8_dec_cpu.drop_incomplete_trailing_prefix();
         }
         let rem_cpu = utf8_dec_cpu.flush();
         if !rem_cpu.is_empty() {
