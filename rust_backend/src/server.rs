@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chat::{
     collect_tool_names, extract_reasoning_and_tools, extract_reasoning_and_tools_with_known,
@@ -956,13 +956,17 @@ fn build_timings_json(g: &GenResult) -> json::Val {
     json::Val::Obj(timings)
 }
 
+/// How long a request may wait for a free slot.
+const SLOT_WAIT: Duration = Duration::from_secs(600);
+
+/// `on_delta` returns false once its client is gone, which ends the generation.
 fn generate_for_prompt(
     state: &ServerState,
     prompt: &str,
     started_in_think: bool,
     params: &SamplingParams,
     slot_role: SlotRole,
-    mut on_delta: Option<&mut dyn FnMut(&str)>,
+    mut on_delta: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<GenResult, String> {
     let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
     state.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -972,6 +976,7 @@ fn generate_for_prompt(
     let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
 
     let sticky_wait_start = Instant::now();
+    let mut last_ping = sticky_wait_start;
     let (slot_id, reuse_n, sim, fork) = loop {
         let mut pool = state.kv_pool.lock().unwrap();
         state.model.sync_kv_pool_before_acquire(&mut pool);
@@ -996,6 +1001,18 @@ fn generate_for_prompt(
         }
         let acq = match pool.acquire_slot_with_role(&prompt_ids, slot_role) {
             Some(a) => a,
+            // Wait for a turn: an error here reached the client as an empty answer.
+            None if sticky_wait_start.elapsed() < SLOT_WAIT => {
+                drop(pool);
+                if let Some(cb) = on_delta.as_deref_mut().filter(|_| last_ping.elapsed().as_millis() >= 1000) {
+                    last_ping = Instant::now();
+                    if !cb("") {
+                        return Err("client left while waiting for a slot".to_string());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             None => return Err("all inference slots busy".to_string()),
         };
         let fork = pool.take_last_fork();
@@ -1247,7 +1264,7 @@ fn generate_for_prompt(
                 sampler.sample(&mut logits, &history, params)
             };
             let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
-            let emit_tok = |tid: u32, utf8_dec: &mut crate::tokenizer::Utf8StreamDecoder, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str)>, finish_reason: &mut &str| -> bool {
+            let emit_tok = |tid: u32, utf8_dec: &mut crate::tokenizer::Utf8StreamDecoder, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str) -> bool>, finish_reason: &mut &str| -> bool {
                 guard.observe(tid);
                 if state.model.tok.is_stop(tid) {
                     *finish_reason = "stop";
@@ -1257,7 +1274,10 @@ fn generate_for_prompt(
                 if !piece.is_empty() {
                     raw_text.push_str(&piece);
                     if let Some(cb) = on_delta.as_deref_mut() {
-                        cb(&piece);
+                        if !cb(&piece) {
+                            *finish_reason = "stop";
+                            return true;
+                        }
                     }
                 }
                 gen_ids.push(tid);
@@ -1395,7 +1415,10 @@ fn generate_for_prompt(
             if !piece.is_empty() {
                 raw_text.push_str(&piece);
                 if let Some(cb) = on_delta.as_deref_mut() {
-                    cb(&piece);
+                    if !cb(&piece) {
+                        finish_reason = "stop";
+                        break;
+                    }
                 }
             }
             gen_ids.push(next_id);
@@ -1597,7 +1620,7 @@ fn write_sse_delta(
     reasoning: Option<&str>,
     content: Option<&str>,
     tool_calls: Option<Vec<json::Val>>,
-) {
+) -> bool {
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
     if is_chat {
@@ -1616,13 +1639,13 @@ fn write_sse_delta(
             delta.insert("tool_calls".to_string(), json::Val::Arr(tcs));
         }
         if delta.is_empty() {
-            return;
+            return true;
         }
         choice.insert("delta".to_string(), json::Val::Obj(delta));
     } else {
         let txt = content.unwrap_or("");
         if txt.is_empty() {
-            return;
+            return true;
         }
         choice.insert("text".to_string(), json::Val::Str(txt.to_string()));
     }
@@ -1634,8 +1657,7 @@ fn write_sse_delta(
     chunk.insert("model".to_string(), json::Val::Str(model_name.to_string()));
     chunk.insert("choices".to_string(), json::Val::Arr(vec![json::Val::Obj(choice)]));
     let line = format!("data: {}\n\n", json::Val::Obj(chunk).to_json());
-    let _ = sock.write_all(line.as_bytes());
-    let _ = sock.flush();
+    sock.write_all(line.as_bytes()).and_then(|_| sock.flush()).is_ok()
 }
 
 struct ChatSseSplitter {
@@ -2023,16 +2045,21 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     let _ = writer.flush();
     let mut sock_clone = writer.try_clone().ok();
     let mut splitter = ChatSseSplitter::new(started_in_think);
-    let mut cb = |piece: &str| {
+    let mut alive = true;
+    let mut cb = |piece: &str| -> bool {
         if let Some(ref mut s) = sock_clone {
-            if is_chat {
+            if piece.is_empty() {
+                // An SSE comment: nothing for the client to read, but it shows whether one is there.
+                alive &= s.write_all(b": waiting\n\n").is_ok();
+            } else if is_chat {
                 splitter.push(piece, |r, c| {
-                    write_sse_delta(s, &req_id, &model_name, true, r, c, None);
+                    alive &= write_sse_delta(s, &req_id, &model_name, true, r, c, None);
                 });
             } else {
-                write_sse_delta(s, &req_id, &model_name, false, None, Some(piece), None);
+                alive &= write_sse_delta(s, &req_id, &model_name, false, None, Some(piece), None);
             }
         }
+        alive
     };
     let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, Some(&mut cb));
     let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
@@ -2281,6 +2308,47 @@ mod tests {
         assert!(agent_off.contains("404 Not Found"));
         let ui_off = http_req("GET /ui HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(ui_off.contains("404 Not Found"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn full_slots_queue_and_a_client_that_left_frees_its_slot() {
+        let p = std::env::temp_dir().join("ferrum_srv_queue_test.gguf");
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, None).unwrap());
+        let st = Arc::new(ServerState::new(model, None));
+        let sp = SamplingParams { temperature: 0.0, max_tokens: 40, ..SamplingParams::default() };
+
+        // Taken: the request waits instead of failing, and is served once the slot is free.
+        st.kv_pool.lock().unwrap().slots[0].busy = true;
+        let waiting = {
+            let (st, sp) = (Arc::clone(&st), sp.clone());
+            std::thread::spawn(move || generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, None).map(|g| g.eval_n))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        // One whose client goes away meanwhile gives up its place.
+        let mut gone = |_: &str| false;
+        let r = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, Some(&mut gone));
+        assert!(r.is_err());
+        st.kv_pool.lock().unwrap().slots[0].busy = false;
+        let full = waiting.join().unwrap().unwrap();
+        assert!(full > 1);
+
+        // The client leaves at the first piece: generation ends there and the slot is free again.
+        let mut calls = 0;
+        let mut leave = |_: &str| {
+            calls += 1;
+            false
+        };
+        let g = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, Some(&mut leave)).unwrap();
+        assert!(g.eval_n < full, "{} of {}", g.eval_n, full);
+        assert_eq!(calls, 1);
+        assert!(!st.kv_pool.lock().unwrap().slots[0].busy);
         let _ = std::fs::remove_file(&p);
     }
 }
