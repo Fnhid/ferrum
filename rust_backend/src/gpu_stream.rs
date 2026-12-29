@@ -2732,6 +2732,185 @@ extern "C" __global__ void q4_gemm_q4_k_b8(
     q4k_k8_opt_impl<4, 8, 2, 4>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
 }
 
+// Coalesced K_LANES=8 Q5_K MMQ (`176 B` superblock, `16 B` aligned `u32x4` loads).
+// Requires `cols % 256 == 0`; handles arbitrary `rows`, `b_cnt`, and `out_stride`.
+template<int WARPS, int N_TILE, int KB, int RG>
+__device__ void q5k_k8_opt_impl(
+    int tile_bx,
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    constexpr int ROWS_PER_WARP = 4 * RG;
+    constexpr int M_TILE = WARPS * ROWS_PER_WARP;
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int lane_k = lane & 7;
+    int r0 = tile_bx * M_TILE + (tid >> 5) * ROWS_PER_WARP + (lane >> 3) * RG;
+    int b0 = (int)blockIdx.y * N_TILE;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0;
+    if (bn > N_TILE) bn = N_TILE;
+    int nb256 = cols >> 8;
+    int nb32 = cols >> 5;
+
+    __shared__ i32x4 sq4[KB][N_TILE][16];
+    __shared__ f32x2 sds[KB][N_TILE][8];
+
+    float acc[RG][N_TILE];
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        #pragma unroll
+        for (int t = 0; t < N_TILE; ++t) acc[g][t] = 0.0f;
+    }
+
+    int j = lane_k >> 1;
+    int h = lane_k & 1;
+    int is = j * 2;
+    int li = is * 2 + h;
+    int hi = (is + 1) * 2 + h;
+    uint32_t m_lo = 0x01010101u << is;
+    uint32_t m_hi = 0x01010101u << (is + 1);
+
+    for (int b_base = 0; b_base < nb256; b_base += KB) {
+        int kb_act = nb256 - b_base;
+        if (kb_act > KB) kb_act = KB;
+        int total_q = kb_act * bn * 16;
+        for (int idx = tid; idx < total_q; idx += WARPS * 32) {
+            int qi = idx & 15;
+            int rem = idx >> 4;
+            int t = rem % bn;
+            int k = rem / bn;
+            const int* p = &xq[(size_t)(b0 + t) * nb32 + (b_base + k) * 8 + (qi >> 1)].qs[(qi & 1) * 4];
+            i32x4 val;
+            val.x = p[0]; val.y = p[1]; val.z = p[2]; val.w = p[3];
+            sq4[k][t][qi] = val;
+        }
+        int total_d = kb_act * bn * 8;
+        for (int idx = tid; idx < total_d; idx += WARPS * 32) {
+            int sb = idx & 7;
+            int rem = idx >> 3;
+            int t = rem % bn;
+            int k = rem / bn;
+            const block_q8_1* xb = xq + (size_t)(b0 + t) * nb32 + (b_base + k) * 8 + sb;
+            f32x2 dv;
+            dv.x = xb->d; dv.y = xb->s;
+            sds[k][t][sb] = dv;
+        }
+        __syncthreads();
+
+        for (int k = 0; k < kb_act; ++k) {
+            u32x4 hdr[RG], qh[RG], q4[RG];
+            #pragma unroll
+            for (int g = 0; g < RG; ++g) {
+                int r = r0 + g;
+                if (r < rows) {
+                    const uint8_t* blk = w + (size_t)r * nb256 * 176 + (b_base + k) * 176;
+                    hdr[g] = *(const u32x4*)blk;
+                    qh[g]  = *(const u32x4*)(blk + 16 + h * 16);
+                    q4[g]  = *(const u32x4*)(blk + 48 + lane_k * 16);
+                } else {
+                    hdr[g].x = 0u; hdr[g].y = 0u; hdr[g].z = 0u; hdr[g].w = 0u;
+                    qh[g].x  = 0u; qh[g].y  = 0u; qh[g].z  = 0u; qh[g].w  = 0u;
+                    q4[g].x  = 0u; q4[g].y  = 0u; q4[g].z  = 0u; q4[g].w  = 0u;
+                }
+            }
+            float ds1[RG], dm1[RG], ds2[RG], dm2[RG];
+            int lo_w[RG][4], hi_w[RG][4];
+            #pragma unroll
+            for (int g = 0; g < RG; ++g) {
+                float d = f16_to_f32((uint16_t)(hdr[g].x & 0xffffu));
+                float dmin = f16_to_f32((uint16_t)(hdr[g].x >> 16));
+                unpack_sc_mn_pair(hdr[g].y, hdr[g].z, hdr[g].w, j, d, dmin, ds1[g], dm1[g], ds2[g], dm2[g], 0.5f);
+                lo_w[g][0] = (int)((q4[g].x & 0x0f0f0f0fu) | (((qh[g].x & m_lo) >> is) << 4));
+                lo_w[g][1] = (int)((q4[g].y & 0x0f0f0f0fu) | (((qh[g].y & m_lo) >> is) << 4));
+                lo_w[g][2] = (int)((q4[g].z & 0x0f0f0f0fu) | (((qh[g].z & m_lo) >> is) << 4));
+                lo_w[g][3] = (int)((q4[g].w & 0x0f0f0f0fu) | (((qh[g].w & m_lo) >> is) << 4));
+                hi_w[g][0] = (int)(((q4[g].x >> 4) & 0x0f0f0f0fu) | (((qh[g].x & m_hi) >> (is + 1)) << 4));
+                hi_w[g][1] = (int)(((q4[g].y >> 4) & 0x0f0f0f0fu) | (((qh[g].y & m_hi) >> (is + 1)) << 4));
+                hi_w[g][2] = (int)(((q4[g].z >> 4) & 0x0f0f0f0fu) | (((qh[g].z & m_hi) >> (is + 1)) << 4));
+                hi_w[g][3] = (int)(((q4[g].w >> 4) & 0x0f0f0f0fu) | (((qh[g].w & m_hi) >> (is + 1)) << 4));
+            }
+            #pragma unroll
+            for (int t = 0; t < N_TILE; ++t) {
+                if (t < bn) {
+                    i32x4 xl = sq4[k][t][li];
+                    i32x4 xh = sq4[k][t][hi];
+                    f32x2 dl = sds[k][t][is];
+                    f32x2 dh = sds[k][t][is + 1];
+                    #pragma unroll
+                    for (int g = 0; g < RG; ++g) {
+                        int a0 = dp4a_u8s8(lo_w[g][0], xl.x, 0);
+                        a0     = dp4a_u8s8(lo_w[g][1], xl.y, a0);
+                        a0     = dp4a_u8s8(lo_w[g][2], xl.z, a0);
+                        a0     = dp4a_u8s8(lo_w[g][3], xl.w, a0);
+                        int a1 = dp4a_u8s8(hi_w[g][0], xh.x, 0);
+                        a1     = dp4a_u8s8(hi_w[g][1], xh.y, a1);
+                        a1     = dp4a_u8s8(hi_w[g][2], xh.z, a1);
+                        a1     = dp4a_u8s8(hi_w[g][3], xh.w, a1);
+                        acc[g][t] += (ds1[g] * dl.x * (float)a0 - dm1[g] * dl.y)
+                                   + (ds2[g] * dh.x * (float)a1 - dm2[g] * dh.y);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        int r = r0 + g;
+        if (r < rows) {
+            #pragma unroll
+            for (int t = 0; t < N_TILE; ++t) {
+                if (t < bn) {
+                    float v = acc[g][t];
+                    v += FERRUM_SHFL_DOWN(v, 4);
+                    v += FERRUM_SHFL_DOWN(v, 2);
+                    v += FERRUM_SHFL_DOWN(v, 1);
+                    if (lane_k == 0) y[(size_t)(b0 + t) * out_stride + r] = v;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q4_gemm_q5_k_mmq_b4(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q5k_k8_opt_impl<4, 4, 2, 2>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_q5_k_b4_m16(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q5k_k8_opt_impl<4, 4, 2, 1>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_q5_k_b8_mmq(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q5k_k8_opt_impl<4, 8, 2, 4>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_q5_k_b16_mmq(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q5k_k8_opt_impl<4, 16, 1, 4>((int)blockIdx.x, w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
 // Coalesced single-pass Q4_K MMQ for b_cnt >= 9 (`M_TILE=64`, `N_TILE=16`, `KB=1`, `RG=4`, 128 thr/CTA).
 extern "C" __global__ void q4_gemm_q4_k_b16(
     const uint8_t* __restrict__ w,
@@ -3141,6 +3320,73 @@ extern "C" __global__ void q4_gemm_q4_k_row1(
         if (bn > 1) s1 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 1) * nb32 + bi * 8);
         if (bn > 2) s2 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 2) * nb32 + bi * 8);
         if (bn > 3) s3 += dot_q4_k_one(blk, sub, xq + (size_t)(b0 + 3) * nb32 + bi * 8);
+    }
+    __shared__ float sm[4][4];
+    s0 = warp_sum(s0); if (lane == 0) sm[0][wid] = s0;
+    if (bn > 1) { s1 = warp_sum(s1); if (lane == 0) sm[1][wid] = s1; }
+    if (bn > 2) { s2 = warp_sum(s2); if (lane == 0) sm[2][wid] = s2; }
+    if (bn > 3) { s3 = warp_sum(s3); if (lane == 0) sm[3][wid] = s3; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        y[(size_t)(b0 + 0) * out_stride + r] = sm[0][0] + sm[0][1] + sm[0][2] + sm[0][3];
+        if (bn > 1) y[(size_t)(b0 + 1) * out_stride + r] = sm[1][0] + sm[1][1] + sm[1][2] + sm[1][3];
+        if (bn > 2) y[(size_t)(b0 + 2) * out_stride + r] = sm[2][0] + sm[2][1] + sm[2][2] + sm[2][3];
+        if (bn > 3) y[(size_t)(b0 + 3) * out_stride + r] = sm[3][0] + sm[3][1] + sm[3][2] + sm[3][3];
+    }
+}
+
+extern "C" __global__ void q4_gemm_q5_k_b1_lds(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    (void)b_cnt;
+    (void)out_stride;
+    __shared__ block_q8_1 sxq[320];
+    int nb32 = cols / 32;
+    int* dst_i = (int*)sxq;
+    const int* src_i = (const int*)xq;
+    for (int i = threadIdx.x; i < nb32 * 10; i += blockDim.x) dst_i[i] = src_i[i];
+    __syncthreads();
+
+    int r = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
+    if (r >= rows) return;
+    int lane = threadIdx.x & 31;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    const uint8_t* row = w + (size_t)r * nb256 * 176;
+    float s = 0.0f;
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
+        s += dot_q5_k_one(row + bi * 176, sub, sxq + bi * 8);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[r] = s;
+}
+
+extern "C" __global__ void q4_gemm_q5_k_row1(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    int r = (int)blockIdx.x;
+    int b0 = (int)blockIdx.y * 4;
+    if (r >= rows || b0 >= b_cnt) return;
+    int bn = b_cnt - b0; if (bn > 4) bn = 4;
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    int nb32 = cols / 32;
+    const uint8_t* row = w + (size_t)r * nb256 * 176;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int bi = wid * 2 + (lane >> 4); bi < nb256; bi += 8) {
+        const uint8_t* blk = row + bi * 176;
+        s0 += dot_q5_k_one(blk, sub, xq + (size_t)(b0 + 0) * nb32 + bi * 8);
+        if (bn > 1) s1 += dot_q5_k_one(blk, sub, xq + (size_t)(b0 + 1) * nb32 + bi * 8);
+        if (bn > 2) s2 += dot_q5_k_one(blk, sub, xq + (size_t)(b0 + 2) * nb32 + bi * 8);
+        if (bn > 3) s3 += dot_q5_k_one(blk, sub, xq + (size_t)(b0 + 3) * nb32 + bi * 8);
     }
     __shared__ float sm[4][4];
     s0 = warp_sum(s0); if (lane == 0) sm[0][wid] = s0;
@@ -4470,6 +4716,132 @@ extern "C" __global__ void q4_gemm_f32_row1(
     }
 }
 
+template<int RG>
+__device__ void q8_0_b4_lds_impl(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    int b0 = (int)blockIdx.y * 4;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0;
+    if (bn > 4) bn = 4;
+    int nb = cols / 32; // <= 128
+    __shared__ block_q8_1 sxq[4 * 128];
+    const int* src_i = (const int*)(xq + (size_t)b0 * nb);
+    int* dst_i = (int*)sxq;
+    int total_i = bn * nb * 10;
+    for (int i = (int)threadIdx.x; i < total_i; i += (int)blockDim.x) dst_i[i] = src_i[i];
+    __syncthreads();
+
+    int wid = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int sub = lane & 7;
+    int g_lane = lane >> 3;
+    int r0 = (int)blockIdx.x * (8 * RG) + wid * RG;
+    float s[RG][4];
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        s[g][0] = 0.0f; s[g][1] = 0.0f; s[g][2] = 0.0f; s[g][3] = 0.0f;
+    }
+    for (int bi = g_lane; bi < nb; bi += 4) {
+        #pragma unroll
+        for (int g = 0; g < RG; ++g) {
+            int r = r0 + g;
+            if (r < rows) {
+                const uint8_t* blk = w + ((size_t)r * nb + bi) * 34;
+                float d = f16_to_f32(rd_u16(blk));
+                int qw = (int)rd_u32_align2(blk + 2 + sub * 4);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    if (t < bn) {
+                        const block_q8_1* xb = sxq + t * nb + bi;
+                        s[g][t] += d * xb->d * (float)dp4a_s8(qw, xb->qs[sub], 0);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        int r = r0 + g;
+        if (r < rows) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                if (t < bn) {
+                    float sv = warp_sum(s[g][t]);
+                    if (lane == 0) y[(size_t)(b0 + t) * out_stride + r] = sv;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q4_gemm_q8_0_b4_lds(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q8_0_b4_lds_impl<2>(w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_q8_0_b4_lds_m8(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    q8_0_b4_lds_impl<1>(w, xq, y, cols, rows, b_cnt, out_stride);
+}
+
+extern "C" __global__ void q4_gemm_f32_b4_lds(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int cols, int rows, int b_cnt, int out_stride
+) {
+    int b0 = (int)blockIdx.y * 4;
+    if (b0 >= b_cnt) return;
+    int bn = b_cnt - b0;
+    if (bn > 4) bn = 4;
+    int cols4 = cols / 4; // <= 512
+    __shared__ f32x4 sx[4][512];
+    int total4 = bn * cols4;
+    const f32x4* src4 = (const f32x4*)(x + (size_t)b0 * cols);
+    for (int i = (int)threadIdx.x; i < total4; i += (int)blockDim.x) {
+        int t = i / cols4;
+        int c4 = i - t * cols4;
+        sx[t][c4] = src4[i];
+    }
+    __syncthreads();
+
+    int wid = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int r = (int)blockIdx.x * 4 + wid;
+    if (r >= rows) return;
+    const f32x4* row4 = (const f32x4*)(w + (size_t)r * cols * 4);
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int i4 = lane; i4 < cols4; i4 += 32) {
+        f32x4 wv = row4[i4];
+        { f32x4 xv = sx[0][i4]; s0 += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; }
+        if (bn > 1) { f32x4 xv = sx[1][i4]; s1 += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; }
+        if (bn > 2) { f32x4 xv = sx[2][i4]; s2 += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; }
+        if (bn > 3) { f32x4 xv = sx[3][i4]; s3 += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w; }
+    }
+    s0 = warp_sum(s0);
+    if (bn > 1) s1 = warp_sum(s1);
+    if (bn > 2) s2 = warp_sum(s2);
+    if (bn > 3) s3 = warp_sum(s3);
+    if (lane == 0) {
+        y[(size_t)(b0 + 0) * out_stride + r] = s0;
+        if (bn > 1) y[(size_t)(b0 + 1) * out_stride + r] = s1;
+        if (bn > 2) y[(size_t)(b0 + 2) * out_stride + r] = s2;
+        if (bn > 3) y[(size_t)(b0 + 3) * out_stride + r] = s3;
+    }
+}
+
 extern "C" __global__ void moe_build_unique_k(
     const int* __restrict__ exp_ids,
     int* __restrict__ u_eids,
@@ -4702,6 +5074,83 @@ DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_xs, 74, gen_u, unpack_gen_iq2
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq2_s, 82, gen_u, unpack_gen_iq2_s, dot_gen_zm)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_xxs, 98, gen_u, unpack_gen_iq3_xxs, dot_gen_zm)
 DEFINE_MOE_DOWN_GROUPED_SB256(moe_down_grp_gen_iq3_s, 110, gen_u, unpack_gen_iq3_s, dot_gen_zm)
+
+#define DEFINE_MOE_DOWN_GROUPED_LDS_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w_down, \
+    const uint8_t* __restrict__ w_down_alt, \
+    const int* __restrict__ exp_map, \
+    const block_q8_1* __restrict__ hq, \
+    const int* __restrict__ u_eids, \
+    const int* __restrict__ u_off, \
+    const int* __restrict__ u_pairs, \
+    const int* __restrict__ u_cnt_out, \
+    float* __restrict__ down_part, \
+    int cols, int rows \
+) { \
+    int u = (int)blockIdx.y; \
+    if (u >= *u_cnt_out) return; \
+    int eid = u_eids[u]; \
+    int p0 = u_off[u]; \
+    int p1 = u_off[u + 1]; \
+    if (p0 >= p1) return; \
+    int tid = (int)threadIdx.x; \
+    int wid = tid >> 5; \
+    int lane = tid & 31; \
+    int sub = lane & 15; \
+    int nb256 = cols / 256; \
+    int nb32 = cols / 32; \
+    int packed = eid; \
+    const uint8_t* bd = w_down; \
+    if (exp_map) { int m = exp_map[eid]; if (m < 0) { packed = ~m; bd = w_down_alt; } else packed = m; } \
+    int r0 = (int)blockIdx.x * 32 + wid * 4; \
+    __shared__ block_q8_1 shq[8 * 32]; \
+    for (int idx = p0; idx < p1; idx += 8) { \
+        int cnt = p1 - idx; if (cnt > 8) cnt = 8; \
+        int ps[8]; \
+        _Pragma("unroll") \
+        for (int t = 0; t < 8; ++t) { \
+            if (t < cnt) ps[t] = u_pairs[idx + t]; \
+        } \
+        int total_i = cnt * nb32 * 10; \
+        int* dst_i = (int*)shq; \
+        for (int li = tid; li < total_i; li += 256) { \
+            int per = nb32 * 10; \
+            int t = li / per; \
+            int off_i = li - t * per; \
+            dst_i[li] = ((const int*)(hq + (size_t)ps[t] * nb32))[off_i]; \
+        } \
+        __syncthreads(); \
+        _Pragma("unroll") \
+        for (int g = 0; g < 4; ++g) { \
+            int r = r0 + g; \
+            if (r < rows) { \
+                const uint8_t* rd = bd + ((size_t)packed * rows + r) * nb256 * BLK_BYTES; \
+                float sd[8] = {0,0,0,0,0,0,0,0}; \
+                for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
+                    const UNPACK_TY ud = UNPACK_FN(rd + bi * BLK_BYTES, sub); \
+                    _Pragma("unroll") \
+                    for (int t = 0; t < 8; ++t) { \
+                        if (t < cnt) sd[t] += DOT_U_FN(ud, shq + t * nb32 + bi * 8); \
+                    } \
+                } \
+                _Pragma("unroll") \
+                for (int t = 0; t < 8; ++t) { \
+                    if (t < cnt) { \
+                        float sv = warp_sum(sd[t]); \
+                        if (lane == 0) down_part[(size_t)ps[t] * rows + r] = sv; \
+                    } \
+                } \
+            } \
+        } \
+        if (idx + 8 < p1) __syncthreads(); \
+    } \
+}
+
+DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_q4_k, 144, sb256_q45_k_u, unpack_q4_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_q5_k, 176, sb256_q45_k_u, unpack_q5_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
+DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_q6_k, 210, sb256_q6_k_u, unpack_q6_k_one, dot_q6_k_u)
 
 extern "C" __global__ void q4_gemm_bf16(
     const uint8_t* __restrict__ w,
@@ -4979,6 +5428,126 @@ extern "C" __global__ void moe_topk_softmax(
     if (lane == 0 && wsum > 0.0f) {
         float winv = 1.0f / wsum;
         for (int k = 0; k < top_k; ++k) exp_w[b * top_k + k] *= winv;
+    }
+}
+
+// Fused MoE router top-k softmax + unique-expert compaction in 1 launch (b_cnt <= 8, n_exp <= 256).
+extern "C" __global__ void moe_topk_softmax_unique_k(
+    const float* __restrict__ router,
+    int* __restrict__ exp_ids,
+    float* __restrict__ exp_w,
+    int* __restrict__ u_eids,
+    int* __restrict__ u_off,
+    int* __restrict__ u_pairs,
+    int* __restrict__ u_cnt_out,
+    int n_exp, int top_k, int b_cnt,
+    unsigned int* __restrict__ hist_row
+) {
+    __shared__ int cnt[256];
+    __shared__ int cursor[256];
+    __shared__ int eid_to_u[256];
+    __shared__ int sm_u[8];
+    __shared__ int sm_p[8];
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    if (tid < 256) cnt[tid] = 0;
+    __syncthreads();
+
+    if (wid < b_cnt) {
+        int b = wid;
+        const float* row = router + (size_t)b * n_exp;
+        float mx = -1e30f;
+        for (int i = lane; i < n_exp; i += 32) {
+            float v = row[i];
+            if (v > mx) mx = v;
+        }
+        mx = warp_max_all(mx);
+        float sum = 0.0f;
+        for (int i = lane; i < n_exp; i += 32) sum += __expf(row[i] - mx);
+        sum = warp_sum_all(sum);
+        float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+        uint32_t used_mask[8] = {0,0,0,0,0,0,0,0};
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            float bv = -1e30f;
+            int bi = 0;
+            for (int i = lane; i < n_exp; i += 32) {
+                int blk = i >> 5;
+                if (!((used_mask[blk] >> (i & 31)) & 1u)) {
+                    float p = __expf(row[i] - mx) * inv;
+                    if (p > bv) { bv = p; bi = i; }
+                }
+            }
+            _Pragma("unroll")
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = FERRUM_SHFL_XOR(bv, off);
+                int oi = FERRUM_SHFL_XOR(bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == (bi & 31)) used_mask[bi >> 5] |= (1u << (bi & 31));
+            if (lane == 0) {
+                exp_ids[b * top_k + k] = bi;
+                exp_w[b * top_k + k] = bv;
+                if (hist_row) atomicAdd(&hist_row[bi], 1u);
+                atomicAdd(&cnt[bi], 1);
+            }
+            wsum += bv;
+        }
+        if (lane == 0 && wsum > 0.0f) {
+            float winv = 1.0f / wsum;
+            for (int k = 0; k < top_k; ++k) exp_w[b * top_k + k] *= winv;
+        }
+    }
+    __syncthreads();
+
+    int my_c = (tid < n_exp) ? cnt[tid] : 0;
+    int u_inc = (my_c > 0) ? 1 : 0;
+    int c_inc = my_c;
+    _Pragma("unroll")
+    for (int off = 1; off < 32; off <<= 1) {
+        int src = (lane >= off) ? (lane - off) : 0;
+        int tu = FERRUM_SHFL(u_inc, src);
+        int tc = FERRUM_SHFL(c_inc, src);
+        if (lane >= off) { u_inc += tu; c_inc += tc; }
+    }
+    if (lane == 31) {
+        sm_u[wid] = u_inc;
+        sm_p[wid] = c_inc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int au = 0;
+        int ap = 0;
+        for (int w = 0; w < 8; ++w) {
+            int nu = sm_u[w];
+            int np = sm_p[w];
+            sm_u[w] = au;
+            sm_p[w] = ap;
+            au += nu;
+            ap += np;
+        }
+        u_off[au] = ap;
+        *u_cnt_out = au;
+    }
+    __syncthreads();
+    if (my_c > 0) {
+        int ui = sm_u[wid] + u_inc - 1;
+        int pi = sm_p[wid] + c_inc - my_c;
+        eid_to_u[tid] = ui;
+        u_eids[ui] = tid;
+        u_off[ui] = pi;
+        cursor[ui] = pi;
+    }
+    __syncthreads();
+    int total_pairs = b_cnt * top_k;
+    for (int p = tid; p < total_pairs; p += 256) {
+        int eid = exp_ids[p];
+        if (eid >= 0 && eid < n_exp) {
+            int u = eid_to_u[eid];
+            int dst = atomicAdd(&cursor[u], 1);
+            u_pairs[dst] = p;
+        }
     }
 }
 
@@ -5340,11 +5909,11 @@ extern "C" __global__ void hc_post_down_q8_1_k(
     float* __restrict__ inject,
     int total_rows, int lr, int hc, int b_cnt
 ) {
-    int bi = (int)blockIdx.x;
+    int bi = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
     int b = (int)blockIdx.y;
     int nb_lr = lr / 32;
     if (bi >= nb_lr || b >= b_cnt) return;
-    int lane = threadIdx.x;
+    int lane = (int)threadIdx.x & 31;
     int i = bi * 32 + lane;
     float inv_hc = 1.0f / (float)hc;
     float v = silu_f(lo_inj[(size_t)b * total_rows + i] * inv_hc);
@@ -5381,11 +5950,11 @@ extern "C" __global__ void hc_apply_gate_q8_1_k(
     block_q8_1* __restrict__ out_q,
     int d, int hc, int b_cnt
 ) {
-    int bi = (int)blockIdx.x;
+    int bi = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
     int b = (int)blockIdx.y;
     int nb_d = d / 32;
     if (bi >= nb_d || b >= b_cnt) return;
-    int lane = threadIdx.x;
+    int lane = (int)threadIdx.x & 31;
     int i = bi * 32 + lane;
     float acc = 0.0f;
     float inv_hc = 1.0f / (float)hc;
@@ -5464,6 +6033,73 @@ extern "C" __global__ void hc_combine_k(
     for (int s = 0; s < hc; ++s) {
         float g = 2.0f * sigmoid_f(inject[(size_t)b * hc + s]);
         res_hc[(size_t)b * d * hc + s * d + i] += bv * g;
+    }
+}
+
+// Fused HC residual combine + next grouped RMSNorm + Q8_1 quant (`d % 32 == 0 && d <= 4096`).
+extern "C" __global__ void hc_combine_rms_norm_q8_1_k(
+    float* __restrict__ res_hc,
+    const float* __restrict__ block_out,
+    const float* __restrict__ inject,
+    const float* __restrict__ norm_w,
+    float* __restrict__ xn_out,
+    block_q8_1* __restrict__ xq_out,
+    int d, int hc, float eps, int b_cnt
+) {
+    int s = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    if (s >= hc || b >= b_cnt) return;
+    size_t off = (size_t)b * (size_t)(d * hc) + (size_t)s * (size_t)d;
+    float g_inj = 2.0f * sigmoid_f(inject[(size_t)b * hc + s]);
+    float rv[16];
+    int nk = 0;
+    float ss = 0.0f;
+    for (int i = (int)threadIdx.x; i < d; i += 256) {
+        float v = res_hc[off + i] + block_out[(size_t)b * d + i] * g_inj;
+        res_hc[off + i] = v;
+        rv[nk++] = v;
+        ss += v * v;
+    }
+    __shared__ float sm[8];
+    int lane = (int)threadIdx.x & 31;
+    int wid = (int)threadIdx.x >> 5;
+    ss = warp_sum(ss);
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sm[lane] : 0.0f;
+        t = warp_sum_all(t);
+        if (lane == 0) sm[0] = rsqrtf((t / (float)d) + eps);
+    }
+    __syncthreads();
+    float sc = sm[0];
+    const float* wg = norm_w ? (norm_w + (size_t)s * d) : nullptr;
+    int nb_g = d / 32;
+    int q_base = (b * hc + s) * nb_g;
+    for (int k = 0, bi = wid; bi < nb_g; bi += 8, ++k) {
+        int i = bi * 32 + lane;
+        float v = rv[k] * sc * (wg ? wg[i] : 1.0f);
+        xn_out[off + i] = v;
+        float amax = warp_max_all(v < 0.0f ? -v : v);
+        float dq = amax * (1.0f / 127.0f);
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        int qsum = warp_sum_i_all(q);
+        int g0 = (lane & ~3);
+        int q0 = FERRUM_SHFL(q, g0 + 0);
+        int q1 = FERRUM_SHFL(q, g0 + 1);
+        int q2 = FERRUM_SHFL(q, g0 + 2);
+        int q3 = FERRUM_SHFL(q, g0 + 3);
+        if ((lane & 3) == 0) {
+            xq_out[q_base + bi].qs[lane >> 2] =
+                (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+        }
+        if (lane == 0) {
+            xq_out[q_base + bi].d = dq;
+            xq_out[q_base + bi].s = dq * (float)qsum;
+        }
     }
 }
 
@@ -8191,6 +8827,38 @@ fn mtp_allow_d3_forced() -> bool {
         .unwrap_or(false)
 }
 
+#[inline]
+fn env_enabled_default_true(name: &str) -> bool {
+    !matches!(
+        std::env::var(name).ok().as_deref().map(|s| s.trim()),
+        Some("0" | "false" | "FALSE" | "no" | "NO")
+    )
+}
+
+#[inline]
+fn phase_b_gemm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_enabled_default_true("FERRUM_PHASE_B_GEMM"))
+}
+
+#[inline]
+fn phase_b_q8f32_lds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_PHASE_B_Q8F32_LDS").ok().as_deref() == Some("1"))
+}
+
+#[inline]
+fn phase_b_hc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_enabled_default_true("FERRUM_PHASE_B_HC"))
+}
+
+#[inline]
+fn phase_b_moe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_PHASE_B_MOE").ok().as_deref() == Some("1"))
+}
+
 fn gpt2_byte_to_unicode_inv() -> [i16; 512] {
     let mut inv = [-1i16; 512];
     let mut present = [false; 256];
@@ -8716,19 +9384,29 @@ struct Kernels {
     logit_scale_softcap: *mut core::ffi::c_void,
     gemm_q5_k: *mut core::ffi::c_void,
     gemm_q5_k_b8: *mut core::ffi::c_void,
+    gemm_q5_k_b1_lds: *mut core::ffi::c_void,
+    gemm_q5_k_row1: *mut core::ffi::c_void,
+    gemm_q5_k_mmq_b4: *mut core::ffi::c_void,
+    gemm_q5_k_b4_m16: *mut core::ffi::c_void,
+    gemm_q5_k_b8_mmq: *mut core::ffi::c_void,
+    gemm_q5_k_b16_mmq: *mut core::ffi::c_void,
     gemm_q6_k: *mut core::ffi::c_void,
     gemm_q6_k_b8: *mut core::ffi::c_void,
     lm_head_q6_k_lds: *mut core::ffi::c_void,
     lm_head_q6_k_shortlist_lds: *mut core::ffi::c_void,
     gemm_q8_0: *mut core::ffi::c_void,
     gemm_q8_0_row1: *mut core::ffi::c_void,
+    gemm_q8_0_b4_lds: *mut core::ffi::c_void,
+    gemm_q8_0_b4_lds_m8: *mut core::ffi::c_void,
     gemm_q8_0_b8: *mut core::ffi::c_void,
     gemm_bf16: *mut core::ffi::c_void,
     gemm_bf16_b16: *mut core::ffi::c_void,
     gemm_f16: *mut core::ffi::c_void,
     gemm_f32: *mut core::ffi::c_void,
     gemm_f32_row1: *mut core::ffi::c_void,
+    gemm_f32_b4_lds: *mut core::ffi::c_void,
     moe_topk_softmax: *mut core::ffi::c_void,
+    moe_topk_softmax_unique: *mut core::ffi::c_void,
     moe_build_unique: *mut core::ffi::c_void,
     moe_gu_iq4_xs: *mut core::ffi::c_void,
     moe_gu_q4_k: *mut core::ffi::c_void,
@@ -8748,6 +9426,10 @@ struct Kernels {
     moe_down_grp_q4_k: *mut core::ffi::c_void,
     moe_down_grp_q5_k: *mut core::ffi::c_void,
     moe_down_grp_q6_k: *mut core::ffi::c_void,
+    moe_down_grp_lds_iq4_xs: *mut core::ffi::c_void,
+    moe_down_grp_lds_q4_k: *mut core::ffi::c_void,
+    moe_down_grp_lds_q5_k: *mut core::ffi::c_void,
+    moe_down_grp_lds_q6_k: *mut core::ffi::c_void,
     shexp_gu_swiglu_q8_0: *mut core::ffi::c_void,
     shexp_swiglu_dot: *mut core::ffi::c_void,
     moe_combine_shexp: *mut core::ffi::c_void,
@@ -8758,6 +9440,7 @@ struct Kernels {
     hc_apply_gate: *mut core::ffi::c_void,
     hc_apply_gate_q8_1: *mut core::ffi::c_void,
     hc_combine: *mut core::ffi::c_void,
+    hc_combine_rms_norm_q8_1: *mut core::ffi::c_void,
     hc_broadcast_emb: *mut core::ffi::c_void,
     ple_gate: *mut core::ffi::c_void,
     ple_conv_add: *mut core::ffi::c_void,
@@ -8955,10 +9638,67 @@ enum ShardSpec {
     },
 }
 
+#[derive(Clone, Copy)]
+struct ResolvedLayer {
+    ple_key: Option<GpuWeight>,
+    ple_val: Option<GpuWeight>,
+    ple_norm_key: *mut core::ffi::c_void,
+    ple_norm_query: *mut core::ffi::c_void,
+    ple_norm_conv: *mut core::ffi::c_void,
+    ple_conv1d: Option<GpuWeight>,
+    hc_attn_norm: *mut core::ffi::c_void,
+    hc_attn_di: Option<GpuWeight>,
+    hc_attn_up: Option<GpuWeight>,
+    hc_ffn_norm: *mut core::ffi::c_void,
+    hc_ffn_di: Option<GpuWeight>,
+    hc_ffn_up: Option<GpuWeight>,
+    attn_q: Option<GpuWeight>,
+    attn_k: Option<GpuWeight>,
+    attn_v: Option<GpuWeight>,
+    attn_output: Option<GpuWeight>,
+    attn_q_norm: *mut core::ffi::c_void,
+    attn_k_norm: *mut core::ffi::c_void,
+    idx_k_proj: Option<GpuWeight>,
+    idx_k_norm: *mut core::ffi::c_void,
+    idx_q_proj: Option<GpuWeight>,
+    idx_q_norm: *mut core::ffi::c_void,
+    dn_qkvg: Option<GpuWeight>,
+    dn_ba: Option<GpuWeight>,
+    dn_conv: Option<GpuWeight>,
+    dn_out: Option<GpuWeight>,
+    dn_ssm_a: *mut core::ffi::c_void,
+    dn_ssm_dt_bias: *mut core::ffi::c_void,
+    dn_ssm_norm: *mut core::ffi::c_void,
+    moe_router: Option<GpuWeight>,
+    moe_gate_exps: Option<GpuWeight>,
+    moe_up_exps: Option<GpuWeight>,
+    moe_down_exps: Option<GpuWeight>,
+    shexp_gate: Option<GpuWeight>,
+    shexp_up: Option<GpuWeight>,
+    shexp_down: Option<GpuWeight>,
+    shexp_gate_inp: *mut core::ffi::c_void,
+    exp_hist_row: *mut core::ffi::c_void,
+    nextn_enorm: *mut core::ffi::c_void,
+    nextn_hnorm: *mut core::ffi::c_void,
+    nextn_eh_proj: Option<GpuWeight>,
+    nextn_hc_head_norm: *mut core::ffi::c_void,
+    nextn_hc_head_di: Option<GpuWeight>,
+    nextn_hc_head_up: Option<GpuWeight>,
+}
+
+unsafe impl Send for ResolvedLayer {}
+unsafe impl Sync for ResolvedLayer {}
+
 pub struct GpuStreamPlan {
     module: *mut core::ffi::c_void,
     k: Kernels,
     weights: HashMap<String, GpuWeight>,
+    resolved_layers: Vec<ResolvedLayer>,
+    w_token_embd: Option<GpuWeight>,
+    w_output: Option<GpuWeight>,
+    w_out_hc_norm: *mut core::ffi::c_void,
+    w_out_hc_di: Option<GpuWeight>,
+    w_out_hc_up: Option<GpuWeight>,
     owned_bufs: Vec<StreamWeightBuf>,
     shared_layers: Vec<SharedLayerPool>,
     slots: Vec<GpuSlot>,
@@ -8973,6 +9713,7 @@ pub struct GpuStreamPlan {
     ev_b: Option<*mut core::ffi::c_void>,
     ev_in_done: [*mut core::ffi::c_void; IN_RING_SLOTS],
     in_ring_seq: AtomicUsize,
+    in_ring_synced: AtomicUsize,
     kv_mode: i32,
     kv_row_bytes: usize,
     slot_ctx: usize,
@@ -9283,19 +10024,29 @@ impl GpuStreamPlan {
             logit_scale_softcap: get_k("logit_scale_softcap_k")?,
             gemm_q5_k: get_k("q4_gemm_q5_k")?,
             gemm_q5_k_b8: get_k("q4_gemm_q5_k_b8")?,
+            gemm_q5_k_b1_lds: get_k("q4_gemm_q5_k_b1_lds")?,
+            gemm_q5_k_row1: get_k("q4_gemm_q5_k_row1")?,
+            gemm_q5_k_mmq_b4: get_k("q4_gemm_q5_k_mmq_b4")?,
+            gemm_q5_k_b4_m16: get_k("q4_gemm_q5_k_b4_m16")?,
+            gemm_q5_k_b8_mmq: get_k("q4_gemm_q5_k_b8_mmq")?,
+            gemm_q5_k_b16_mmq: get_k("q4_gemm_q5_k_b16_mmq")?,
             gemm_q6_k: get_k("q4_gemm_q6_k")?,
             gemm_q6_k_b8: get_k("q4_gemm_q6_k_b8")?,
             lm_head_q6_k_lds: get_k("q4_lm_head_q6_k_lds")?,
             lm_head_q6_k_shortlist_lds: get_k("q4_lm_head_q6_k_shortlist_lds")?,
             gemm_q8_0: get_k("q4_gemm_q8_0")?,
             gemm_q8_0_row1: get_k("q4_gemm_q8_0_row1")?,
+            gemm_q8_0_b4_lds: get_k("q4_gemm_q8_0_b4_lds")?,
+            gemm_q8_0_b4_lds_m8: get_k("q4_gemm_q8_0_b4_lds_m8")?,
             gemm_q8_0_b8: get_k("q4_gemm_q8_0_b8")?,
             gemm_bf16: get_k("q4_gemm_bf16")?,
             gemm_bf16_b16: get_k("q4_gemm_bf16_b16")?,
             gemm_f16: get_k("q4_gemm_f16")?,
             gemm_f32: get_k("q4_gemm_f32")?,
             gemm_f32_row1: get_k("q4_gemm_f32_row1")?,
+            gemm_f32_b4_lds: get_k("q4_gemm_f32_b4_lds")?,
             moe_topk_softmax: get_k("moe_topk_softmax")?,
+            moe_topk_softmax_unique: get_k("moe_topk_softmax_unique_k")?,
             moe_build_unique: get_k("moe_build_unique_k")?,
             moe_gu_iq4_xs: get_k("moe_gu_iq4_xs")?,
             moe_gu_q4_k: get_k("moe_gu_q4_k")?,
@@ -9315,6 +10066,10 @@ impl GpuStreamPlan {
             moe_down_grp_q4_k: get_k("moe_down_grp_q4_k")?,
             moe_down_grp_q5_k: get_k("moe_down_grp_q5_k")?,
             moe_down_grp_q6_k: get_k("moe_down_grp_q6_k")?,
+            moe_down_grp_lds_iq4_xs: get_k("moe_down_grp_lds_iq4_xs")?,
+            moe_down_grp_lds_q4_k: get_k("moe_down_grp_lds_q4_k")?,
+            moe_down_grp_lds_q5_k: get_k("moe_down_grp_lds_q5_k")?,
+            moe_down_grp_lds_q6_k: get_k("moe_down_grp_lds_q6_k")?,
             shexp_gu_swiglu_q8_0: get_k("moe_shexp_gu_swiglu_q8_0")?,
             shexp_swiglu_dot: get_k("shexp_swiglu_dot")?,
             moe_combine_shexp: get_k("moe_combine_shexp")?,
@@ -9325,6 +10080,7 @@ impl GpuStreamPlan {
             hc_apply_gate: get_k("hc_apply_gate_k")?,
             hc_apply_gate_q8_1: get_k("hc_apply_gate_q8_1_k")?,
             hc_combine: get_k("hc_combine_k")?,
+            hc_combine_rms_norm_q8_1: get_k("hc_combine_rms_norm_q8_1_k")?,
             hc_broadcast_emb: get_k("hc_broadcast_emb_k")?,
             ple_gate: get_k("ple_gate_k")?,
             ple_conv_add: get_k("ple_conv_add_k")?,
@@ -10056,8 +10812,76 @@ impl GpuStreamPlan {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
 
+        let gw = |name: &str| weights.get(name).copied();
+        let gp = |name: &str| weights.get(name).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let resolved_layers: Vec<ResolvedLayer> = (0..(full_cfg.n_layers + full_cfg.n_nextn_layers))
+            .map(|l| {
+                let pre = format!("blk.{}", l);
+                let hist_row = if !exp_hist_dev.is_null() && l < exp_hist_layers {
+                    unsafe { (exp_hist_dev as *mut u8).add(l * exp_hist_experts * 4) as *mut core::ffi::c_void }
+                } else {
+                    std::ptr::null_mut()
+                };
+                ResolvedLayer {
+                    ple_key: gw(&format!("{}.ple_key.weight", pre)),
+                    ple_val: gw(&format!("{}.ple_value.weight", pre)),
+                    ple_norm_key: gp(&format!("{}.ple_norm_key.weight", pre)),
+                    ple_norm_query: gp(&format!("{}.ple_norm_query.weight", pre)),
+                    ple_norm_conv: gp(&format!("{}.ple_norm_conv.weight", pre)),
+                    ple_conv1d: gw(&format!("{}.ple_conv1d.weight", pre)),
+                    hc_attn_norm: gp(&format!("{}.hc_attn_norm.weight", pre)),
+                    hc_attn_di: gw(&format!("{}.hc_attn_down_inject.weight", pre)),
+                    hc_attn_up: gw(&format!("{}.hc_attn_up.weight", pre)),
+                    hc_ffn_norm: gp(&format!("{}.hc_ffn_norm.weight", pre)),
+                    hc_ffn_di: gw(&format!("{}.hc_ffn_down_inject.weight", pre)),
+                    hc_ffn_up: gw(&format!("{}.hc_ffn_up.weight", pre)),
+                    attn_q: gw(&format!("{}.attn_q.weight", pre)),
+                    attn_k: gw(&format!("{}.attn_k.weight", pre)),
+                    attn_v: gw(&format!("{}.attn_v.weight", pre)),
+                    attn_output: gw(&format!("{}.attn_output.weight", pre)),
+                    attn_q_norm: gp(&format!("{}.attn_q_norm.weight", pre)),
+                    attn_k_norm: gp(&format!("{}.attn_k_norm.weight", pre)),
+                    idx_k_proj: gw(&format!("{}.indexer.k_proj.weight", pre)),
+                    idx_k_norm: gp(&format!("{}.indexer.k_norm.weight", pre)),
+                    idx_q_proj: gw(&format!("{}.indexer.q_proj.weight", pre)),
+                    idx_q_norm: gp(&format!("{}.indexer.q_norm.weight", pre)),
+                    dn_qkvg: gw(&format!("{}.attn_qkv_gate.weight", pre))
+                        .or_else(|| gw(&format!("{}.attn_qkv_z.weight", pre))),
+                    dn_ba: gw(&format!("{}.ssm_beta_alpha.weight", pre))
+                        .or_else(|| gw(&format!("{}.ssm_ba.weight", pre))),
+                    dn_conv: gw(&format!("{}.ssm_conv1d.weight", pre)),
+                    dn_out: gw(&format!("{}.ssm_out.weight", pre)),
+                    dn_ssm_a: gp(&format!("{}.ssm_a", pre)),
+                    dn_ssm_dt_bias: gp(&format!("{}.ssm_dt.bias", pre)),
+                    dn_ssm_norm: gp(&format!("{}.ssm_norm.weight", pre)),
+                    moe_router: gw(&format!("{}.ffn_gate_inp.weight", pre)),
+                    moe_gate_exps: gw(&format!("{}.ffn_gate_exps.weight", pre)),
+                    moe_up_exps: gw(&format!("{}.ffn_up_exps.weight", pre)),
+                    moe_down_exps: gw(&format!("{}.ffn_down_exps.weight", pre)),
+                    shexp_gate: gw(&format!("{}.ffn_gate_shexp.weight", pre)),
+                    shexp_up: gw(&format!("{}.ffn_up_shexp.weight", pre)),
+                    shexp_down: gw(&format!("{}.ffn_down_shexp.weight", pre)),
+                    shexp_gate_inp: gp(&format!("{}.ffn_gate_inp_shexp.weight", pre)),
+                    exp_hist_row: hist_row,
+                    nextn_enorm: gp(&format!("{}.nextn.enorm.weight", pre)),
+                    nextn_hnorm: gp(&format!("{}.nextn.hnorm.weight", pre)),
+                    nextn_eh_proj: gw(&format!("{}.nextn.eh_proj.weight", pre)),
+                    nextn_hc_head_norm: gp(&format!("{}.nextn.hc_head_norm.weight", pre)),
+                    nextn_hc_head_di: gw(&format!("{}.nextn.hc_head_down.weight", pre)),
+                    nextn_hc_head_up: gw(&format!("{}.nextn.hc_head_up.weight", pre)),
+                }
+            })
+            .collect();
+        let w_token_embd = gw("token_embd.weight");
+        let w_output = gw("output.weight");
+        let w_out_hc_norm = gp("output_hc_norm.weight");
+        let w_out_hc_di = gw("output_hc_down.weight");
+        let w_out_hc_up = gw("output_hc_up.weight");
+
         let plan = Self {
-            module, k, weights, owned_bufs, shared_layers, slots,
+            module, k, weights, resolved_layers,
+            w_token_embd, w_output, w_out_hc_norm, w_out_hc_di, w_out_hc_up,
+            owned_bufs, shared_layers, slots,
             page_alloc: Mutex::new(PageAllocState::new(ns, total_pages, max_pages_per_slot)),
             snap_bufs,
             snap_ring_buf: Mutex::new((std::ptr::null_mut(), 0)),
@@ -10065,6 +10889,7 @@ impl GpuStreamPlan {
             prefill_snap: Mutex::new(None),
             snap_total_bytes: shared_snap_total, sc, ev_a, ev_b, ev_in_done,
             in_ring_seq: AtomicUsize::new(0),
+            in_ring_synced: AtomicUsize::new(0),
             kv_mode,
             kv_row_bytes,
             slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin, mtp_d3_margin,
@@ -10121,6 +10946,7 @@ impl GpuStreamPlan {
 
     /// Device pointer to this layer's histogram row, or null when
     /// collection is off. `pre` is `blk.{layer}`.
+    #[allow(dead_code)]
     fn exp_hist_row(&self, pre: &str, n_exp: usize) -> *mut core::ffi::c_void {
         if self.exp_hist_dev.is_null() || n_exp != self.exp_hist_experts {
             return std::ptr::null_mut();
@@ -10318,12 +11144,16 @@ impl GpuStreamPlan {
         emb_batch: &[f32],
         ple_batch: &[f32],
     ) -> (usize, *mut core::ffi::c_void) {
-        let rslot = self.in_ring_seq.fetch_add(1, Ordering::Relaxed) % IN_RING_SLOTS;
+        let seq = self.in_ring_seq.fetch_add(1, Ordering::Relaxed);
+        let rslot = seq % IN_RING_SLOTS;
         let ev = self.ev_in_done[rslot];
-        if !ev.is_null() {
-            dev.raw_event_sync(ev);
-        } else {
-            let _ = dev.raw_stream_sync();
+        let synced = self.in_ring_synced.load(Ordering::Acquire);
+        if seq >= synced + IN_RING_SLOTS {
+            if !ev.is_null() {
+                dev.raw_event_sync(ev);
+            } else {
+                let _ = dev.raw_stream_sync();
+            }
         }
         let emb_dst_host = (self.sc.emb_host as *mut u8).add(rslot * self.sc.emb_slot_bytes);
         let ple_dst_host = (self.sc.ple_emb_host as *mut u8).add(rslot * self.sc.ple_slot_bytes);
@@ -11064,8 +11894,29 @@ impl GpuStreamPlan {
                 }
             }
             GgmlType::Q5K => {
-                if use_b8 { (self.k.gemm_q5_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32) }
-                else { (self.k.gemm_q5_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32) }
+                if phase_b_gemm_on() {
+                    if b_cnt == 1 && w.cols <= 10240 && w.cols % 256 == 0 && w.rows > 512 {
+                        (self.k.gemm_q5_k_b1_lds, true, ((w.rows + 7) / 8) as u32, 1u32, 256u32)
+                    } else if !use_b8 && w.rows <= 512 && w.cols >= 512 && w.cols % 256 == 0 {
+                        (self.k.gemm_q5_k_row1, true, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                    } else if use_b16 && w.cols % 256 == 0 && w.rows > 512 {
+                        (self.k.gemm_q5_k_b16_mmq, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
+                    } else if use_b8 && w.cols % 256 == 0 && w.rows > 512 {
+                        (self.k.gemm_q5_k_b8_mmq, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                    } else if b_cnt >= 2 && w.cols % 256 == 0 && w.rows <= 2048 {
+                        (self.k.gemm_q5_k_b4_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                    } else if b_cnt >= 2 && w.rows > 2048 && w.cols % 256 == 0 {
+                        (self.k.gemm_q5_k_mmq_b4, true, ((w.rows + 31) / 32) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                    } else if use_b8 {
+                        (self.k.gemm_q5_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                    } else {
+                        (self.k.gemm_q5_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                    }
+                } else if use_b8 {
+                    (self.k.gemm_q5_k_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
+                } else {
+                    (self.k.gemm_q5_k, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                }
             }
             GgmlType::Q6K => {
                 if w.rows >= 65536 && w.cols <= 2048 {
@@ -11087,6 +11938,12 @@ impl GpuStreamPlan {
                     (self.k.gemm_q8_0_b8, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
                 } else if w.rows <= 320 {
                     (self.k.gemm_q8_0_row1, true, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                } else if phase_b_q8f32_lds_on() && w.cols % 32 == 0 && w.cols <= 4096 {
+                    if w.rows <= 1024 {
+                        (self.k.gemm_q8_0_b4_lds_m8, true, ((w.rows + 7) / 8) as u32, ((b_cnt + 3) / 4) as u32, 256u32)
+                    } else {
+                        (self.k.gemm_q8_0_b4_lds, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 3) / 4) as u32, 256u32)
+                    }
                 } else {
                     (self.k.gemm_q8_0, true, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 }
@@ -11184,7 +12041,9 @@ impl GpuStreamPlan {
                 panic!("generic GEMM requires cols%256==0, got {:?} cols={}", qt, w.cols);
             }
             _ => {
-                if !use_b8 && w.rows <= 320 {
+                if phase_b_q8f32_lds_on() && b_cnt <= 4 && w.cols % 4 == 0 && w.cols <= 2048 && w.rows >= 64 {
+                    (self.k.gemm_f32_b4_lds, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
+                } else if !use_b8 && w.rows <= 320 {
                     (self.k.gemm_f32_row1, false, w.rows as u32, ((b_cnt + 3) / 4) as u32, 128u32)
                 } else {
                     (self.k.gemm_f32, false, ((w.rows + 3) / 4) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
@@ -11506,37 +12365,62 @@ impl GpuStreamPlan {
         out_q: *mut core::ffi::c_void,
         b_cnt: usize,
     ) {
+        let nw = self.weights.get(norm_name).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let di = self.weights.get(di_name).copied();
+        let up = self.weights.get(up_name).copied();
+        self.launch_hc_mix_w(rocm, cfg, nw, di, up, res_hc, out, out_q, b_cnt, false);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_hc_mix_w(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        nw: *mut core::ffi::c_void,
+        di_opt: Option<GpuWeight>,
+        up_opt: Option<GpuWeight>,
+        res_hc: *mut core::ffi::c_void,
+        out: *mut core::ffi::c_void,
+        out_q: *mut core::ffi::c_void,
+        b_cnt: usize,
+        skip_norm: bool,
+    ) {
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
-        let nw = self.weights.get(norm_name).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let (Some(&di), Some(&up)) = (self.weights.get(di_name), self.weights.get(up_name)) else {
-            self.launch_grouped_norm(rocm, res_hc, nw, self.sc.xn, d, hc, cfg.rms_eps, b_cnt);
+        let (Some(di), Some(up)) = (di_opt, up_opt) else {
+            if !skip_norm {
+                self.launch_grouped_norm(rocm, res_hc, nw, self.sc.xn, d, hc, cfg.rms_eps, b_cnt);
+            }
             return;
         };
         let has_inj = di.rows >= cfg.hc_low_rank + hc;
         let lr = if has_inj { di.rows - hc } else { di.rows };
-        if d % 32 == 0 {
-            let mut xp = res_hc;
-            let mut wp = nw;
-            let mut op = self.sc.xn;
-            let mut oq = self.sc.xq;
-            let mut gs = d as i32;
-            let mut ng = hc as i32;
-            let mut ep = cfg.rms_eps;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 8] = [
-                &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
-                &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
-                &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
-                &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
-            ];
-            let _ = rocm.raw_launch(self.k.grouped_rms_norm_q8_1, hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
-        } else {
-            self.launch_grouped_norm(rocm, res_hc, nw, self.sc.xn, d, hc, cfg.rms_eps, b_cnt);
-            self.launch_quant(rocm, self.sc.xn, self.sc.xq, b_cnt * d * hc);
+        if !skip_norm {
+            if d % 32 == 0 {
+                let mut xp = res_hc;
+                let mut wp = nw;
+                let mut op = self.sc.xn;
+                let mut oq = self.sc.xq;
+                let mut gs = d as i32;
+                let mut ng = hc as i32;
+                let mut ep = cfg.rms_eps;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 8] = [
+                    &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                    &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
+                    &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
+                    &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.grouped_rms_norm_q8_1, hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+            } else {
+                self.launch_grouped_norm(rocm, res_hc, nw, self.sc.xn, d, hc, cfg.rms_eps, b_cnt);
+                self.launch_quant(rocm, self.sc.xn, self.sc.xq, b_cnt * d * hc);
+            }
         }
         self.launch_gemm(rocm, di, self.sc.xn, self.sc.xq, self.sc.lo_inj, b_cnt, di.rows);
         if lr % 32 == 0 {
+            let nb_lr = lr / 32;
             let mut lip = self.sc.lo_inj;
             let mut laq = self.sc.xq;
             let mut inj = self.sc.inject;
@@ -11549,7 +12433,7 @@ impl GpuStreamPlan {
                 &mut inj as *mut _ as *mut _, &mut tr as *mut _ as *mut _,
                 &mut lri as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
             ];
-            let _ = rocm.raw_launch(self.k.hc_post_down_q8_1, (lr / 32) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            let _ = rocm.raw_launch(self.k.hc_post_down_q8_1, ((nb_lr + 7) / 8) as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         } else {
             let mut lip = self.sc.lo_inj;
             let mut lap = self.sc.lo_act;
@@ -11568,6 +12452,7 @@ impl GpuStreamPlan {
         }
         self.launch_gemm(rocm, up, self.sc.lo_act, self.sc.xq, self.sc.hc_gate, b_cnt, d * hc);
         if !out_q.is_null() && d % 32 == 0 {
+            let nb_d = d / 32;
             let mut xnp = self.sc.xn;
             let mut gp = self.sc.hc_gate;
             let mut op = out;
@@ -11580,7 +12465,7 @@ impl GpuStreamPlan {
                 &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
                 &mut di_i as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
             ];
-            let _ = rocm.raw_launch(self.k.hc_apply_gate_q8_1, (d / 32) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            let _ = rocm.raw_launch(self.k.hc_apply_gate_q8_1, ((nb_d + 7) / 8) as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         } else {
             let mut xnp = self.sc.xn;
             let mut gp = self.sc.hc_gate;
@@ -11598,6 +12483,41 @@ impl GpuStreamPlan {
                 self.launch_quant(rocm, out, out_q, b_cnt * d);
             }
         }
+    }
+
+    #[inline]
+    unsafe fn launch_hc_combine_norm_q8_1(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        norm_w: *mut core::ffi::c_void,
+        res_hc: *mut core::ffi::c_void,
+        block_out: *mut core::ffi::c_void,
+        b_cnt: usize,
+    ) {
+        let mut rp = res_hc;
+        let mut bp = block_out;
+        let mut ip = self.sc.inject;
+        let mut nw = norm_w;
+        let mut xn = self.sc.xn;
+        let mut xq = self.sc.xq;
+        let mut di = cfg.n_embd as i32;
+        let mut hci = cfg.hc_count as i32;
+        let mut ep = cfg.rms_eps;
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 10] = [
+            &mut rp as *mut _ as *mut _,
+            &mut bp as *mut _ as *mut _,
+            &mut ip as *mut _ as *mut _,
+            &mut nw as *mut _ as *mut _,
+            &mut xn as *mut _ as *mut _,
+            &mut xq as *mut _ as *mut _,
+            &mut di as *mut _ as *mut _,
+            &mut hci as *mut _ as *mut _,
+            &mut ep as *mut _ as *mut _,
+            &mut bc as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(self.k.hc_combine_rms_norm_q8_1, cfg.hc_count as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
     }
 
     #[inline]
@@ -11625,7 +12545,7 @@ impl GpuStreamPlan {
         rocm: &dyn StreamGpuDevice,
         cfg: &ModelConfig,
         layer_idx: usize,
-        pre: &str,
+        _pre: &str,
         pt_dev: *mut core::ffi::c_void,
         pos0: usize,
         b_cnt: usize,
@@ -11635,12 +12555,13 @@ impl GpuStreamPlan {
         if slp.k_pool_ptr.is_null() {
             return;
         }
-        let Some(&wk) = self.weights.get(&format!("{}.attn_k.weight", pre)) else { return };
-        let Some(&wv) = self.weights.get(&format!("{}.attn_v.weight", pre)) else { return };
+        let Some(rl) = self.resolved_layers.get(layer_idx) else { return };
+        let Some(wk) = rl.attn_k else { return };
+        let Some(wv) = rl.attn_v else { return };
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.kv_dim();
         let q_has_gate = if !kv_only {
-            let Some(&wq) = self.weights.get(&format!("{}.attn_q.weight", pre)) else { return };
+            let Some(wq) = rl.attn_q else { return };
             self.launch_gemm(rocm, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, b_cnt, wq.rows);
             if wq.rows == q_dim * 2 { 1i32 } else { 0i32 }
         } else {
@@ -11648,8 +12569,8 @@ impl GpuStreamPlan {
         };
         self.launch_gemm(rocm, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, b_cnt, kv_dim);
         self.launch_gemm(rocm, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, b_cnt, kv_dim);
-        let qnw = self.weights.get(&format!("{}.attn_q_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let knw = self.weights.get(&format!("{}.attn_k_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let qnw = rl.attn_q_norm;
+        let knw = rl.attn_k_norm;
         {
             let mut qg = self.sc.fa_qg;
             let mut ki = self.sc.fa_k;
@@ -11690,7 +12611,7 @@ impl GpuStreamPlan {
         // (runs even when `kv_only == true` so `blk.40` MTP prefill/refresh populates `idx_pool_ptr`!).
         let kpool = slp.qsa_kpool;
         if kpool > 0 {
-            if let Some(&wk_idx) = self.weights.get(&format!("{}.indexer.k_proj.weight", pre)) {
+            if let Some(wk_idx) = rl.idx_k_proj {
                 let idx_dim = cfg.idx_key_length;
                 self.launch_gemm(rocm, wk_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_k_raw, b_cnt, idx_dim);
                 {
@@ -11710,7 +12631,7 @@ impl GpuStreamPlan {
                 let blk_end = (pos0 + b_cnt) / kpool;
                 let n_complete = blk_end.saturating_sub(blk_start);
                 if n_complete > 0 {
-                    let knw_idx = self.weights.get(&format!("{}.indexer.k_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+                    let knw_idx = rl.idx_k_norm;
                     let mut kr = self.sc.qsa_k_raw;
                     let mut irp = slp.idx_raw_dev;
                     let mut knp = knw_idx;
@@ -11741,17 +12662,17 @@ impl GpuStreamPlan {
         if kv_only {
             return;
         }
-        let Some(&wo) = self.weights.get(&format!("{}.attn_output.weight", pre)) else { return };
+        let Some(wo) = rl.attn_output else { return };
 
         // QSA Lightning Indexer Step 2: when `pos0 + b_cnt >= idx_top_k + kpool`, select top-512 blocks (`<= 2051` tokens)!
         let max_pos = pos0 + b_cnt;
         let mut use_qsa_sel = false;
         if kpool > 0 && max_pos >= cfg.idx_top_k + kpool {
-            if let Some(&wq_idx) = self.weights.get(&format!("{}.indexer.q_proj.weight", pre)) {
+            if let Some(wq_idx) = rl.idx_q_proj {
                 let idx_heads = cfg.idx_head_count;
                 let idx_dim = cfg.idx_key_length;
                 self.launch_gemm(rocm, wq_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_q, b_cnt, idx_heads * idx_dim);
-                let qnw_idx = self.weights.get(&format!("{}.indexer.q_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+                let qnw_idx = rl.idx_q_norm;
                 {
                     let mut qp = self.sc.qsa_q;
                     let mut qnp = qnw_idx;
@@ -12759,23 +13680,28 @@ impl GpuStreamPlan {
         apply_scale_softcap: bool,
     ) {
         if cfg.arch.is_qwen4() {
-            self.launch_hc_mix(
+            self.launch_hc_mix_w(
                 rocm, cfg,
-                "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight",
-                res_head_src, self.sc.block_in, self.sc.block_in_q, head_b,
+                self.w_out_hc_norm, self.w_out_hc_di, self.w_out_hc_up,
+                res_head_src, self.sc.block_in, self.sc.block_in_q, head_b, false,
             );
-            if let Some(&wout) = self.weights.get("output.weight") {
+            if let Some(wout) = self.w_output {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
             }
         } else {
             self.launch_std_rms_norm(rocm, cfg, "output_norm.weight", res_head_src, self.sc.block_in, self.sc.block_in_q, head_b);
-            if let Some(&wout) = self.weights.get("output.weight").or_else(|| self.weights.get("token_embd.weight")) {
+            if let Some(wout) = self.w_output.or(self.w_token_embd) {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
             }
         }
         if apply_scale_softcap {
             self.launch_logit_scale_softcap(rocm, cfg, head_b);
         }
+    }
+
+    #[inline]
+    fn parse_blk_layer_idx(pre: &str) -> Option<usize> {
+        pre.strip_prefix("blk.").and_then(|r| r.parse::<usize>().ok())
     }
 
     unsafe fn launch_deltanet_layer(
@@ -12793,12 +13719,30 @@ impl GpuStreamPlan {
         snap_ring_stride: i32,
         snap_ring_n: i32,
     ) {
-        let Some(&wqkvg) = self.weights.get(&format!("{}.attn_qkv_gate.weight", pre))
-            .or_else(|| self.weights.get(&format!("{}.attn_qkv_z.weight", pre))) else { return };
-        let Some(&wba) = self.weights.get(&format!("{}.ssm_beta_alpha.weight", pre))
-            .or_else(|| self.weights.get(&format!("{}.ssm_ba.weight", pre))) else { return };
-        let Some(&wconv) = self.weights.get(&format!("{}.ssm_conv1d.weight", pre)) else { return };
-        let Some(&wout) = self.weights.get(&format!("{}.ssm_out.weight", pre)) else { return };
+        let Some(rl) = Self::parse_blk_layer_idx(pre).and_then(|i| self.resolved_layers.get(i)) else { return };
+        self.launch_deltanet_layer_r(rocm, cfg, rl, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b, snap_ring, snap_ring_stride, snap_ring_n);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_deltanet_layer_r(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        rl: &ResolvedLayer,
+        lkv: &LayerKvGpu,
+        snap0: *mut core::ffi::c_void,
+        snap1: *mut core::ffi::c_void,
+        b_cnt: usize,
+        snap0_b: i32,
+        snap1_b: i32,
+        snap_ring: *mut core::ffi::c_void,
+        snap_ring_stride: i32,
+        snap_ring_n: i32,
+    ) {
+        let Some(wqkvg) = rl.dn_qkvg else { return };
+        let Some(wba) = rl.dn_ba else { return };
+        let Some(wconv) = rl.dn_conv else { return };
+        let Some(wout) = rl.dn_out else { return };
         let nk = cfg.ssm_group_count;
         let nv = cfg.ssm_time_step_rank;
         let hd = cfg.ssm_state_size;
@@ -12850,8 +13794,8 @@ impl GpuStreamPlan {
             let _ = rocm.raw_launch(self.k.deltanet_l2norm_qk, (2 * nk) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
         {
-            let sa = self.weights.get(&format!("{}.ssm_a", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-            let sdt = self.weights.get(&format!("{}.ssm_dt.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+            let sa = rl.dn_ssm_a;
+            let sdt = rl.dn_ssm_dt_bias;
             let mut bp = self.sc.dn_ba;
             let mut sap = sa;
             let mut sdtp = sdt;
@@ -12899,7 +13843,7 @@ impl GpuStreamPlan {
             let _ = rocm.raw_launch(self.k.deltanet_step, nv as u32, ((hd + 7) / 8) as u32, 1, 256, 1, 1, 0, &mut ps);
         }
         {
-            let nw = self.weights.get(&format!("{}.ssm_norm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+            let nw = rl.dn_ssm_norm;
             let mut core_p = self.sc.dn_core;
             let mut mp = self.sc.dn_mixed;
             let mut nwp = nw;
@@ -12923,22 +13867,61 @@ impl GpuStreamPlan {
     }
 
     unsafe fn launch_moe_layer(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) -> bool {
-        let Some(&wrouter) = self.weights.get(&format!("{}.ffn_gate_inp.weight", pre)) else { return false };
-        let Some(&wg) = self.weights.get(&format!("{}.ffn_gate_exps.weight", pre)) else { return false };
-        let Some(&wu) = self.weights.get(&format!("{}.ffn_up_exps.weight", pre)) else { return false };
-        let Some(&wd) = self.weights.get(&format!("{}.ffn_down_exps.weight", pre)) else { return false };
+        let Some(rl) = Self::parse_blk_layer_idx(pre).and_then(|i| self.resolved_layers.get(i)) else { return false };
+        self.launch_moe_layer_r(rocm, cfg, rl, b_cnt)
+    }
+
+    unsafe fn launch_moe_layer_r(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, rl: &ResolvedLayer, b_cnt: usize) -> bool {
+        let Some(wrouter) = rl.moe_router else { return false };
+        let Some(wg) = rl.moe_gate_exps else { return false };
+        let Some(wu) = rl.moe_up_exps else { return false };
+        let Some(wd) = rl.moe_down_exps else { return false };
         let top_k = cfg.n_experts_used.min(cfg.n_experts).max(1);
         let ff = wg.rows;
 
+        let local_n_exp = if self.ep_exp_base.is_some() { self.ep_exp_count } else { cfg.n_experts };
+        // When b_cnt >= 2 and quantized, deduplicate active experts so EVERY unique expert
+        // weight row is read ONCE (huge win on BOTH PCIe overflow layers and B=64 prefill!).
+        let use_grouped = b_cnt >= 2
+            && local_n_exp <= 256
+            && wg.cols % 256 == 0
+            && wd.cols % 256 == 0
+            && (wg.qtype.is_generic() || matches!(wg.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
+            && (wd.qtype.is_generic() || matches!(wd.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
+        let use_fused_topk_uniq = phase_b_moe_on()
+            && use_grouped
+            && self.ep_exp_base.is_none()
+            && b_cnt <= 8
+            && cfg.n_experts <= 256;
+
         self.launch_gemm(rocm, wrouter, self.sc.block_in, self.sc.block_in_q, self.sc.router, b_cnt, cfg.n_experts);
-        {
+        if use_fused_topk_uniq {
+            let mut rp = self.sc.router;
+            let mut ip = self.sc.exp_ids;
+            let mut wp = self.sc.exp_w;
+            let mut ue = self.sc.u_eids;
+            let mut uo = self.sc.u_off;
+            let mut up = self.sc.u_pairs;
+            let mut uc = self.sc.u_cnt_dev;
+            let mut ne = cfg.n_experts as i32;
+            let mut tk = top_k as i32;
+            let mut bc = b_cnt as i32;
+            let mut hist = rl.exp_hist_row;
+            let mut ps: [*mut core::ffi::c_void; 11] = [
+                &mut rp as *mut _ as *mut _, &mut ip as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                &mut ue as *mut _ as *mut _, &mut uo as *mut _ as *mut _, &mut up as *mut _ as *mut _,
+                &mut uc as *mut _ as *mut _, &mut ne as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _, &mut hist as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(self.k.moe_topk_softmax_unique, 1, 1, 1, 256, 1, 1, 0, &mut ps);
+        } else {
             let mut rp = self.sc.router;
             let mut ip = self.sc.exp_ids;
             let mut wp = self.sc.exp_w;
             let mut ne = cfg.n_experts as i32;
             let mut tk = top_k as i32;
             let mut bc = b_cnt as i32;
-            let mut hist = self.exp_hist_row(pre, cfg.n_experts);
+            let mut hist = rl.exp_hist_row;
             let mut ps: [*mut core::ffi::c_void; 7] = [
                 &mut rp as *mut _ as *mut _, &mut ip as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
                 &mut ne as *mut _ as *mut _, &mut tk as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
@@ -12946,7 +13929,7 @@ impl GpuStreamPlan {
             ];
             let _ = rocm.raw_launch(self.k.moe_topk_softmax, b_cnt as u32, 1, 1, 32, 1, 1, 0, &mut ps);
         }
-        let local_n_exp = if let Some(ep_base) = self.ep_exp_base {
+        if let Some(ep_base) = self.ep_exp_base {
             let total_pairs = (b_cnt * top_k) as i32;
             let mut ip = self.sc.exp_ids;
             let mut wp = self.sc.exp_w;
@@ -12958,22 +13941,11 @@ impl GpuStreamPlan {
                 &mut tp as *mut _ as *mut _, &mut eb as *mut _ as *mut _, &mut ec as *mut _ as *mut _,
             ];
             let _ = rocm.raw_launch(self.k.moe_remap_ep, ((total_pairs as u32) + 127) / 128, 1, 1, 128, 1, 1, 0, &mut ps);
-            self.ep_exp_count
-        } else {
-            cfg.n_experts
-        };
-        // When b_cnt >= 2 and quantized, deduplicate active experts so EVERY unique expert
-        // weight row is read ONCE (huge win on BOTH PCIe overflow layers and B=64 prefill!).
-        let use_grouped = b_cnt >= 2
-            && local_n_exp <= 256
-            && wg.cols % 256 == 0
-            && wd.cols % 256 == 0
-            && (wg.qtype.is_generic() || matches!(wg.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K))
-            && (wd.qtype.is_generic() || matches!(wd.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K));
+        }
         if use_grouped {
             let total_pairs = (b_cnt * top_k) as i32;
             let max_u = (b_cnt * top_k).min(local_n_exp) as u32;
-            {
+            if !use_fused_topk_uniq {
                 let mut ep = self.sc.exp_ids;
                 let mut ue = self.sc.u_eids;
                 let mut uo = self.sc.u_off;
@@ -13031,12 +14003,28 @@ impl GpuStreamPlan {
                 let _ = rocm.raw_launch(gu_fn, ((ff as u32) + 3) / 4, max_u, gz, 128, 1, 1, 0, &mut ps);
             }
             self.launch_quant(rocm, self.sc.moe_h, self.sc.moe_hq, b_cnt * top_k * ff);
-            let dn_fn = match wd.qtype {
-                GgmlType::IQ4XS => self.k.moe_down_grp_iq4_xs,
-                GgmlType::Q4K => self.k.moe_down_grp_q4_k,
-                GgmlType::Q5K => self.k.moe_down_grp_q5_k,
-                GgmlType::Q6K => self.k.moe_down_grp_q6_k,
-                qt => self.k.moe_down_grp_gen[gen_index(qt).unwrap()],
+            let use_down_lds = phase_b_moe_on()
+                && b_cnt <= 8
+                && gz == 1
+                && wd.cols <= 1024
+                && matches!(wd.qtype, GgmlType::Q4K | GgmlType::Q5K | GgmlType::IQ4XS | GgmlType::Q6K);
+            let (dn_fn, dn_gx, dn_bx, dn_gz) = if use_down_lds {
+                let f = match wd.qtype {
+                    GgmlType::IQ4XS => self.k.moe_down_grp_lds_iq4_xs,
+                    GgmlType::Q4K => self.k.moe_down_grp_lds_q4_k,
+                    GgmlType::Q5K => self.k.moe_down_grp_lds_q5_k,
+                    _ => self.k.moe_down_grp_lds_q6_k,
+                };
+                (f, ((wd.rows as u32) + 31) / 32, 256u32, 1u32)
+            } else {
+                let f = match wd.qtype {
+                    GgmlType::IQ4XS => self.k.moe_down_grp_iq4_xs,
+                    GgmlType::Q4K => self.k.moe_down_grp_q4_k,
+                    GgmlType::Q5K => self.k.moe_down_grp_q5_k,
+                    GgmlType::Q6K => self.k.moe_down_grp_q6_k,
+                    qt => self.k.moe_down_grp_gen[gen_index(qt).unwrap()],
+                };
+                (f, ((wd.rows as u32) + 3) / 4, 128u32, gz)
             };
             {
                 let mut dp = wd.ptr;
@@ -13057,7 +14045,7 @@ impl GpuStreamPlan {
                     &mut up as *mut _ as *mut _, &mut uc as *mut _ as *mut _,
                     &mut out as *mut _ as *mut _, &mut c as *mut _ as *mut _, &mut r as *mut _ as *mut _,
                 ];
-                let _ = rocm.raw_launch(dn_fn, ((wd.rows as u32) + 3) / 4, max_u, gz, 128, 1, 1, 0, &mut ps);
+                let _ = rocm.raw_launch(dn_fn, dn_gx, max_u, dn_gz, dn_bx, 1, 1, 0, &mut ps);
             }
         } else {
             // Direct B=1 (or F32 fixture) path: Fused Gate + Up + SwiGLU
@@ -13149,13 +14137,9 @@ impl GpuStreamPlan {
         let mut sh_out_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
         let mut sh_gate_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
         if self.shared_exp_enabled {
-            if let (Some(&sg), Some(&su), Some(&sd)) = (
-                self.weights.get(&format!("{}.ffn_gate_shexp.weight", pre)),
-                self.weights.get(&format!("{}.ffn_up_shexp.weight", pre)),
-                self.weights.get(&format!("{}.ffn_down_shexp.weight", pre)),
-            ) {
+            if let (Some(sg), Some(su), Some(sd)) = (rl.shexp_gate, rl.shexp_up, rl.shexp_down) {
                 let sff = sg.rows;
-                let ginp = self.weights.get(&format!("{}.ffn_gate_inp_shexp.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+                let ginp = rl.shexp_gate_inp;
                 if sg.qtype == GgmlType::Q8_0 && su.qtype == GgmlType::Q8_0 && sg.cols % 32 == 0 {
                     let mut gp = sg.ptr;
                     let mut up = su.ptr;
@@ -13497,9 +14481,12 @@ impl GpuStreamPlan {
             };
 
             let mut prev_prenorm_fused = false;
+            let mut prev_hc_norm_fused = false;
+            let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096;
             for l in 0..cfg.n_layers {
-                let pre = format!("blk.{}", l);
+                let rl = &self.resolved_layers[l];
                 if !cfg.arch.is_qwen4() {
+                    let pre = format!("blk.{}", l);
                     if !prev_prenorm_fused {
                         self.launch_std_rms_norm(
                             rocm, cfg, &format!("{}.attn_norm.weight", pre),
@@ -13539,17 +14526,14 @@ impl GpuStreamPlan {
 
                 // 1. Engram PLE
                 if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
-                    if let (Some(&wk), Some(&wv)) = (
-                        self.weights.get(&format!("{}.ple_key.weight", pre)),
-                        self.weights.get(&format!("{}.ple_value.weight", pre)),
-                    ) {
+                    if let (Some(wk), Some(wv)) = (rl.ple_key, rl.ple_val) {
                         let ps_t = self.prof_start(rocm);
                         let ple_in_dim = wk.cols;
                         self.launch_gemm(rocm, wk, ple_dev, std::ptr::null_mut(), self.sc.ple_key, b_cnt, hc_dim);
                         self.launch_gemm(rocm, wv, ple_dev, std::ptr::null_mut(), self.sc.ple_val, b_cnt, d);
-                        let knw = self.weights.get(&format!("{}.ple_norm_key.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-                        let qnw = self.weights.get(&format!("{}.ple_norm_query.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-                        let cnw = self.weights.get(&format!("{}.ple_norm_conv.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+                        let knw = rl.ple_norm_key;
+                        let qnw = rl.ple_norm_query;
+                        let cnw = rl.ple_norm_conv;
                         self.launch_grouped_norm(rocm, self.sc.ple_key, knw, self.sc.ple_key_n, d, hc, cfg.rms_eps, b_cnt);
                         self.launch_grouped_norm(rocm, self.sc.res_hc, qnw, self.sc.ple_qry_n, d, hc, cfg.rms_eps, b_cnt);
                         {
@@ -13568,7 +14552,7 @@ impl GpuStreamPlan {
                             let _ = rocm.raw_launch(self.k.ple_gate, hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
                         }
                         self.launch_grouped_norm(rocm, self.sc.ple_gated, cnw, self.sc.ple_normed, d, hc, cfg.rms_eps, b_cnt);
-                        if let Some(&cw) = self.weights.get(&format!("{}.ple_conv1d.weight", pre)) {
+                        if let Some(cw) = rl.ple_conv1d {
                             let s0_p = if !snap0.is_null() { (snap0 as *mut u8).add(lkv.snap_ple_off) as *mut _ } else { std::ptr::null_mut() };
                             let s1_p = if !snap1.is_null() { (snap1 as *mut u8).add(lkv.snap_ple_off) as *mut _ } else { std::ptr::null_mut() };
                             let sr_p = if !snap_ring.is_null() { (snap_ring as *mut u8).add(lkv.snap_ple_off) as *mut _ } else { std::ptr::null_mut() };
@@ -13605,12 +14589,10 @@ impl GpuStreamPlan {
 
                 // 2. Pre-attn HC mix
                 let p_hc = self.prof_start(rocm);
-                self.launch_hc_mix(
+                self.launch_hc_mix_w(
                     rocm, cfg,
-                    &format!("{}.hc_attn_norm.weight", pre),
-                    &format!("{}.hc_attn_down_inject.weight", pre),
-                    &format!("{}.hc_attn_up.weight", pre),
-                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
+                    rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up,
+                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt, prev_hc_norm_fused,
                 );
                 self.prof_end(rocm, p_hc, 0);
 
@@ -13618,33 +14600,49 @@ impl GpuStreamPlan {
                 let is_recr = cfg.is_recurrent_layer(l);
                 if !is_recr {
                     let pt = self.prof_start(rocm);
-                    self.launch_full_attn_layer(rocm, cfg, l, &pre, sl.pt_dev, pos0, b_cnt, false);
+                    self.launch_full_attn_layer(rocm, cfg, l, "", sl.pt_dev, pos0, b_cnt, false);
                     self.prof_end(rocm, pt, 3);
                 } else {
                     let pt = self.prof_start(rocm);
-                    self.launch_deltanet_layer(rocm, cfg, &pre, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b, snap_ring, snap_ring_stride, snap_ring_n);
+                    self.launch_deltanet_layer_r(rocm, cfg, rl, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b, snap_ring, snap_ring_stride, snap_ring_n);
                     self.prof_end(rocm, pt, 2);
                 }
 
                 let p_hc2 = self.prof_start(rocm);
-                self.launch_hc_combine(rocm, cfg, self.sc.res_hc, self.sc.block_out, b_cnt);
+                let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
+                if fuse_mid {
+                    self.launch_hc_combine_norm_q8_1(rocm, cfg, rl.hc_ffn_norm, self.sc.res_hc, self.sc.block_out, b_cnt);
+                } else {
+                    self.launch_hc_combine(rocm, cfg, self.sc.res_hc, self.sc.block_out, b_cnt);
+                }
                 // 4. Pre-FFN HC mix
-                self.launch_hc_mix(
+                self.launch_hc_mix_w(
                     rocm, cfg,
-                    &format!("{}.hc_ffn_norm.weight", pre),
-                    &format!("{}.hc_ffn_down_inject.weight", pre),
-                    &format!("{}.hc_ffn_up.weight", pre),
-                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
+                    rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up,
+                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt, fuse_mid,
                 );
                 self.prof_end(rocm, p_hc2, 0);
 
                 // 5. MoE FFN
                 let p_moe = self.prof_start(rocm);
-                let is_pcie = self.launch_moe_layer(rocm, cfg, &pre, b_cnt);
+                let is_pcie = self.launch_moe_layer_r(rocm, cfg, rl, b_cnt);
                 self.prof_end(rocm, p_moe, if is_pcie { 5 } else { 4 });
 
                 let p_hc3 = self.prof_start(rocm);
-                self.launch_hc_combine(rocm, cfg, self.sc.res_hc, self.sc.block_out, b_cnt);
+                let fuse_next = fuse_hc_ok
+                    && l + 1 < cfg.n_layers
+                    && !(sl.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
+                    && self.resolved_layers[l + 1].hc_attn_di.is_some()
+                    && self.resolved_layers[l + 1].hc_attn_up.is_some();
+                if fuse_next {
+                    self.launch_hc_combine_norm_q8_1(
+                        rocm, cfg, self.resolved_layers[l + 1].hc_attn_norm, self.sc.res_hc, self.sc.block_out, b_cnt,
+                    );
+                    prev_hc_norm_fused = true;
+                } else {
+                    self.launch_hc_combine(rocm, cfg, self.sc.res_hc, self.sc.block_out, b_cnt);
+                    prev_hc_norm_fused = false;
+                }
                 self.prof_end(rocm, p_hc3, 0);
                 self.maybe_capture_dflash_tap_hc(rocm, l, self.sc.res_hc, d, hc, b_cnt);
             }
@@ -13711,7 +14709,9 @@ impl GpuStreamPlan {
             self.prof_end(rocm, p_lm, 6);
             self.prof.lock().unwrap().calls += 1;
 
+            let seq_before_sync = self.in_ring_seq.load(Ordering::Acquire);
             rocm.raw_stream_sync()?;
+            self.in_ring_synced.fetch_max(seq_before_sync, Ordering::Release);
             match eff_mode {
                 LogitMode::None => Ok(TrunkBatchOut::default()),
                 LogitMode::Argmax => {
@@ -13779,11 +14779,11 @@ impl GpuStreamPlan {
             return Ok((Vec::new(), 0.0, 0.0));
         }
         let mtp_l = cfg.n_layers;
-        let pre = format!("blk.{}", mtp_l);
-        if !self.weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
+        if self.resolved_layers.get(mtp_l).and_then(|r| r.nextn_eh_proj).is_none() {
             if let Some(cb) = on_before_sync.take() { cb(); }
             return Ok((Vec::new(), 0.0, 0.0));
         }
+        let pre = "";
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
         let d = cfg.n_embd;
@@ -13844,7 +14844,7 @@ impl GpuStreamPlan {
             // Draft 2 (& optional Draft 3) chained 100% on GPU with zero extra host sync!
             let mut actual_draft = 1usize;
             if want_d2 {
-                if let Some(&wemb) = self.weights.get("token_embd.weight") {
+                if let Some(wemb) = self.w_token_embd {
                     let emb_fn = match wemb.qtype {
                         GgmlType::Q5K => self.k.embed_tok_q5_k,
                         qt if qt.is_generic() && d % 256 == 0 => {
@@ -13885,7 +14885,9 @@ impl GpuStreamPlan {
 
             self.prof_end(rocm, p_mtp, 7);
             if let Some(cb) = on_before_sync.take() { cb(); }
+            let seq_before_sync = self.in_ring_seq.load(Ordering::Acquire);
             rocm.raw_stream_sync()?;
+            self.in_ring_synced.fetch_max(seq_before_sync, Ordering::Release);
             let mut out = vec![0u32; actual_draft];
             std::ptr::copy_nonoverlapping(self.sc.draft_out_host as *const u32, out.as_mut_ptr(), actual_draft);
             let d1_margin = *((self.sc.draft_out_host as *const u8).add(12) as *const f32);
@@ -13926,10 +14928,10 @@ impl GpuStreamPlan {
             return Ok(());
         }
         let mtp_l = cfg.n_layers;
-        let pre = format!("blk.{}", mtp_l);
-        if !self.weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
+        if self.resolved_layers.get(mtp_l).and_then(|r| r.nextn_eh_proj).is_none() {
             return Ok(());
         }
+        let pre = "";
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
         let d = cfg.n_embd;
@@ -13957,12 +14959,13 @@ impl GpuStreamPlan {
         tok_out_dev: *mut core::ffi::c_void,
         margin_out_dev: *mut core::ffi::c_void,
     ) {
+        let Some(rl) = self.resolved_layers.get(layer_idx) else { return };
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
-        let enw = self.weights.get(&format!("{}.nextn.enorm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let hnw = self.weights.get(&format!("{}.nextn.hnorm.weight", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let Some(&weh) = self.weights.get(&format!("{}.nextn.eh_proj.weight", pre)) else { return };
+        let enw = rl.nextn_enorm;
+        let hnw = rl.nextn_hnorm;
+        let Some(weh) = rl.nextn_eh_proj else { return };
 
         self.launch_grouped_norm(rocm, emb_ptr, enw, self.sc.mtp_e_norm, d, 1, cfg.rms_eps, b_cnt);
         self.launch_grouped_norm(rocm, h_ptr, hnw, self.sc.mtp_h_norm, d, hc, cfg.rms_eps, b_cnt);
@@ -13981,27 +14984,34 @@ impl GpuStreamPlan {
         }
         self.launch_quant(rocm, self.sc.mtp_eh_in, self.sc.mtp_eh_q, b_cnt * hc * d * 2);
         self.launch_gemm(rocm, weh, self.sc.mtp_eh_in, self.sc.mtp_eh_q, self.sc.mtp_res_hc, b_cnt * hc, d);
-        self.launch_hc_mix(
+        self.launch_hc_mix_w(
             rocm, cfg,
-            &format!("{}.hc_attn_norm.weight", pre),
-            &format!("{}.hc_attn_down_inject.weight", pre),
-            &format!("{}.hc_attn_up.weight", pre),
-            self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
+            rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up,
+            self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt, false,
         );
         self.launch_full_attn_layer(rocm, cfg, layer_idx, pre, pt_dev, pos0, b_cnt, !emit_tok);
         if !emit_tok {
             return;
         }
-        self.launch_hc_combine(rocm, cfg, self.sc.mtp_res_hc, self.sc.block_out, b_cnt);
-        self.launch_hc_mix(
+        let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096;
+        let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
+        if fuse_mid {
+            self.launch_hc_combine_norm_q8_1(rocm, cfg, rl.hc_ffn_norm, self.sc.mtp_res_hc, self.sc.block_out, b_cnt);
+        } else {
+            self.launch_hc_combine(rocm, cfg, self.sc.mtp_res_hc, self.sc.block_out, b_cnt);
+        }
+        self.launch_hc_mix_w(
             rocm, cfg,
-            &format!("{}.hc_ffn_norm.weight", pre),
-            &format!("{}.hc_ffn_down_inject.weight", pre),
-            &format!("{}.hc_ffn_up.weight", pre),
-            self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt,
+            rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up,
+            self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, b_cnt, fuse_mid,
         );
-        let _ = self.launch_moe_layer(rocm, cfg, pre, b_cnt);
-        self.launch_hc_combine(rocm, cfg, self.sc.mtp_res_hc, self.sc.block_out, b_cnt);
+        let _ = self.launch_moe_layer_r(rocm, cfg, rl, b_cnt);
+        let fuse_head = fuse_hc_ok && b_cnt == 1 && rl.nextn_hc_head_di.is_some() && rl.nextn_hc_head_up.is_some();
+        if fuse_head {
+            self.launch_hc_combine_norm_q8_1(rocm, cfg, rl.nextn_hc_head_norm, self.sc.mtp_res_hc, self.sc.block_out, 1);
+        } else {
+            self.launch_hc_combine(rocm, cfg, self.sc.mtp_res_hc, self.sc.block_out, b_cnt);
+        }
 
         {
             let last_res = if b_cnt > 1 {
@@ -14009,14 +15019,12 @@ impl GpuStreamPlan {
             } else {
                 self.sc.mtp_res_hc
             };
-            self.launch_hc_mix(
+            self.launch_hc_mix_w(
                 rocm, cfg,
-                &format!("{}.nextn.hc_head_norm.weight", pre),
-                &format!("{}.nextn.hc_head_down.weight", pre),
-                &format!("{}.nextn.hc_head_up.weight", pre),
-                last_res, self.sc.block_in, self.sc.block_in_q, 1,
+                rl.nextn_hc_head_norm, rl.nextn_hc_head_di, rl.nextn_hc_head_up,
+                last_res, self.sc.block_in, self.sc.block_in_q, 1, fuse_head,
             );
-            if let Some(&wout) = self.weights.get("output.weight") {
+            if let Some(wout) = self.w_output {
                 if !self.mtp_shortlist_dev.is_null()
                     && self.mtp_shortlist_len > 0
                     && wout.qtype == GgmlType::Q6K
@@ -20467,20 +21475,21 @@ mod tests {
             "q4_gemm_iq4_xs", "q4_gemm_iq4_xs_b8", "q4_gemm_iq4_xs_wmma_iu8", "q4_gemm_iq4_xs_wmma_fp8", "q4_gemm_q4_k_wmma_iu8", "q4_gemm_q4_k_wmma_fp8", "q4_gemm_iq3_s_wmma_iu8", "q4_gemm_q3_k_wmma_iu8", "q4_gemm_iq2_xxs_wmma_iu8", "q4_gemm_q6_k_wmma_iu8", "q4_gemm_iq4_xs_wmma_n16_iu8", "q4_gemm_q4_k_wmma_n16_iu8", "q4_gemm_iq3_s_wmma_n16_iu8", "q4_gemm_q3_k_wmma_n16_iu8", "q4_gemm_iq2_xxs_wmma_n16_iu8", "q4_gemm_q6_k_wmma_n16_iu8", "q4_gu2_iq3_s_wmma_n16_iu8", "q4_gu2_q3_k_wmma_n16_iu8", "q4_gu2_iq2_xxs_wmma_n16_iu8", "q4_ffn_gate_up_swiglu_iq3_s_wmma_n16_iu8", "q4_ffn_gate_up_swiglu_q3_k_wmma_n16_iu8", "q4_ffn_gate_up_swiglu_iq2_xxs_wmma_n16_iu8", "q4_multi4_iq3_s_wmma_n16_iu8", "q4_multi4_q3_k_wmma_n16_iu8", "multi4_splitk_reduce", "wmma_splitk_reduce", "q4_gemm_q4_k", "q4_gemm_q4_k_b1_lds", "q4_gemm_iq3_s_b1_lds", "q4_gemm_q3_k_b1_lds", "q4_gemm_iq2_xxs_b1_lds", "q4_gemm_q6_k_b1_lds", "q4_gemm_iq3_s_b8_lds", "q4_gemm_q3_k_b8_lds", "q4_gemm_iq2_xxs_b8_lds", "q4_gemm_q6_k_b8_lds", "q4_gemm_iq3_s_b16_lds", "q4_gemm_q3_k_b16_lds", "q4_gemm_iq2_xxs_b16_lds", "q4_gemm_q6_k_b16_lds", "q4_multi4_iq3_s_b1_lds", "q4_multi4_q3_k_b1_lds", "q4_multi4_iq3_s_b8_lds", "q4_multi4_q3_k_b8_lds", "q4_multi4_iq3_s_b16_lds", "q4_multi4_q3_k_b16_lds", "q4_ffn_gate_up_swiglu_iq3_s_b1_lds", "q4_ffn_gate_up_swiglu_q3_k_b1_lds", "q4_ffn_gate_up_swiglu_iq2_xxs_b1_lds", "q4_ffn_gate_up_swiglu_iq3_s_b8_lds", "q4_ffn_gate_up_swiglu_q3_k_b8_lds", "q4_ffn_gate_up_swiglu_iq2_xxs_b8_lds", "q4_ffn_gate_up_swiglu_iq3_s_b16_lds", "q4_ffn_gate_up_swiglu_q3_k_b16_lds", "q4_ffn_gate_up_swiglu_iq2_xxs_b16_lds", "q4_gemm_q4_k_row1", "q4_gemm_q4_k_mmq_b4", "q4_gemm_q4_k_b8", "q4_gemm_q4_k_b16", "q4_gemm_q4_k_b32", "q4_gemm_q4_k_b32_m16", "q4_gemm_q4_k_b4_m16", "q4_gemm_q4_k_b8_m16", "q4_gemm_q4_k_b16_m16",
             "q4_qkvg_q4_k_b1_lds", "q4_qkvg_q4_k_b4", "q4_qkvg_q4_k_b8", "q4_qkvg_q4_k_b16", "q4_qkvg_q4_k_b32",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "q4_ffn_gate_up_swiglu_q4_k_b8", "logit_scale_softcap_k",
-            "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
-            "q4_lm_head_q6_k_lds", "q4_lm_head_q6_k_shortlist_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
-            "q4_gemm_bf16", "q4_gemm_bf16_b8", "q4_gemm_bf16_b16", "q4_gemm_f16", "q4_gemm_f32", "q4_gemm_f32_row1",
-            "moe_topk_softmax", "moe_build_unique_k",
+            "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q5_k_b1_lds", "q4_gemm_q5_k_row1", "q4_gemm_q5_k_mmq_b4", "q4_gemm_q5_k_b4_m16", "q4_gemm_q5_k_b8_mmq", "q4_gemm_q5_k_b16_mmq", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
+            "q4_lm_head_q6_k_lds", "q4_lm_head_q6_k_shortlist_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b4_lds", "q4_gemm_q8_0_b4_lds_m8", "q4_gemm_q8_0_b8",
+            "q4_gemm_bf16", "q4_gemm_bf16_b8", "q4_gemm_bf16_b16", "q4_gemm_f16", "q4_gemm_f32", "q4_gemm_f32_row1", "q4_gemm_f32_b4_lds",
+            "moe_topk_softmax", "moe_topk_softmax_unique_k", "moe_build_unique_k",
             "moe_gu_iq4_xs", "moe_gu_q4_k", "moe_gu_q5_k", "moe_gu_q6_k", "moe_gu_f32",
             "moe_gu_grp_iq4_xs", "moe_gu_grp_q4_k", "moe_gu_grp_q5_k", "moe_gu_grp_q6_k",
             "moe_down_iq4_xs", "moe_down_q4_k", "moe_down_q5_k", "moe_down_q6_k", "moe_down_f32",
             "moe_down_grp_iq4_xs", "moe_down_grp_q4_k", "moe_down_grp_q5_k", "moe_down_grp_q6_k",
+            "moe_down_grp_lds_iq4_xs", "moe_down_grp_lds_q4_k", "moe_down_grp_lds_q5_k", "moe_down_grp_lds_q6_k",
             "q4_gemm_gen_q4_0", "q4_gemm_gen_q4_0_b8", "q4_gemm_gen_q4_0_b16", "moe_gu_grp_gen_q4_0", "moe_down_grp_gen_q4_0", "moe_gu_gen_q4_0", "moe_down_gen_q4_0", "embed_tok_gen_q4_0", "q4_gemm_gen_q4_1", "q4_gemm_gen_q4_1_b8", "q4_gemm_gen_q4_1_b16", "moe_gu_grp_gen_q4_1", "moe_down_grp_gen_q4_1", "moe_gu_gen_q4_1", "moe_down_gen_q4_1", "embed_tok_gen_q4_1", "q4_gemm_gen_q5_0", "q4_gemm_gen_q5_0_b8", "q4_gemm_gen_q5_0_b16", "moe_gu_grp_gen_q5_0", "moe_down_grp_gen_q5_0", "moe_gu_gen_q5_0", "moe_down_gen_q5_0", "embed_tok_gen_q5_0", "q4_gemm_gen_q5_1", "q4_gemm_gen_q5_1_b8", "q4_gemm_gen_q5_1_b16", "moe_gu_grp_gen_q5_1", "moe_down_grp_gen_q5_1", "moe_gu_gen_q5_1", "moe_down_gen_q5_1", "embed_tok_gen_q5_1", "q4_gemm_gen_iq4_nl", "q4_gemm_gen_iq4_nl_b8", "q4_gemm_gen_iq4_nl_b16", "moe_gu_grp_gen_iq4_nl", "moe_down_grp_gen_iq4_nl", "moe_gu_gen_iq4_nl", "moe_down_gen_iq4_nl", "embed_tok_gen_iq4_nl", "q4_gemm_gen_q2_k", "q4_gemm_gen_q2_k_b8", "q4_gemm_gen_q2_k_b16", "moe_gu_grp_gen_q2_k", "moe_down_grp_gen_q2_k", "moe_gu_gen_q2_k", "moe_down_gen_q2_k", "embed_tok_gen_q2_k", "q4_gemm_gen_q3_k", "q4_gemm_gen_q3_k_b8", "q4_gemm_gen_q3_k_b16", "moe_gu_grp_gen_q3_k", "moe_down_grp_gen_q3_k", "moe_gu_gen_q3_k", "moe_down_gen_q3_k", "embed_tok_gen_q3_k", "q4_gemm_gen_q8_k", "q4_gemm_gen_q8_k_b8", "q4_gemm_gen_q8_k_b16", "moe_gu_grp_gen_q8_k", "moe_down_grp_gen_q8_k", "moe_gu_gen_q8_k", "moe_down_gen_q8_k", "embed_tok_gen_q8_k", "q4_gemm_gen_iq1_s", "q4_gemm_gen_iq1_s_b8", "q4_gemm_gen_iq1_s_b16", "moe_gu_grp_gen_iq1_s", "moe_down_grp_gen_iq1_s", "moe_gu_gen_iq1_s", "moe_down_gen_iq1_s", "embed_tok_gen_iq1_s", "q4_gemm_gen_iq1_m", "q4_gemm_gen_iq1_m_b8", "q4_gemm_gen_iq1_m_b16", "moe_gu_grp_gen_iq1_m", "moe_down_grp_gen_iq1_m", "moe_gu_gen_iq1_m", "moe_down_gen_iq1_m", "embed_tok_gen_iq1_m", "q4_gemm_gen_iq2_xxs", "q4_gemm_gen_iq2_xxs_b8", "q4_gemm_gen_iq2_xxs_b16", "moe_gu_grp_gen_iq2_xxs", "moe_down_grp_gen_iq2_xxs", "moe_gu_gen_iq2_xxs", "moe_down_gen_iq2_xxs", "embed_tok_gen_iq2_xxs", "q4_gemm_gen_iq2_xs", "q4_gemm_gen_iq2_xs_b8", "q4_gemm_gen_iq2_xs_b16", "moe_gu_grp_gen_iq2_xs", "moe_down_grp_gen_iq2_xs", "moe_gu_gen_iq2_xs", "moe_down_gen_iq2_xs", "embed_tok_gen_iq2_xs", "q4_gemm_gen_iq2_s", "q4_gemm_gen_iq2_s_b8", "q4_gemm_gen_iq2_s_b16", "moe_gu_grp_gen_iq2_s", "moe_down_grp_gen_iq2_s", "moe_gu_gen_iq2_s", "moe_down_gen_iq2_s", "embed_tok_gen_iq2_s", "q4_gemm_gen_iq3_xxs", "q4_gemm_gen_iq3_xxs_b8", "q4_gemm_gen_iq3_xxs_b16", "moe_gu_grp_gen_iq3_xxs", "moe_down_grp_gen_iq3_xxs", "moe_gu_gen_iq3_xxs", "moe_down_gen_iq3_xxs", "embed_tok_gen_iq3_xxs", "q4_gemm_gen_iq3_s", "q4_gemm_gen_iq3_s_b8", "q4_gemm_gen_iq3_s_b16", "moe_gu_grp_gen_iq3_s", "moe_down_grp_gen_iq3_s", "moe_gu_gen_iq3_s", "moe_down_gen_iq3_s", "embed_tok_gen_iq3_s",
             "moe_shexp_gu_swiglu_q8_0", "shexp_swiglu_dot", "moe_combine_shexp",
             "grouped_rms_norm_k", "grouped_rms_norm_q8_1_k",
             "hc_post_down_k", "hc_post_down_q8_1_k",
             "hc_apply_gate_k", "hc_apply_gate_q8_1_k",
-            "hc_combine_k", "hc_broadcast_emb_k",
+            "hc_combine_k", "hc_combine_rms_norm_q8_1_k", "hc_broadcast_emb_k",
             "ple_gate_k", "ple_conv_add_k",
             "deltanet_conv_silu_k", "deltanet_l2norm_qk_k", "deltanet_ba_prep_k",
             "gated_deltanet_step_vgpr", "ssm_norm_gate_k",
@@ -23754,5 +24763,505 @@ mod tests {
 
         let _ = std::fs::remove_file(&t_path);
         let _ = std::fs::remove_file(&d_path);
+    }
+
+    #[test]
+    fn phase_b_kernels_parity_and_rtx3060_microbench() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = dev
+            .compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream")
+            .expect("compile phase B kernels");
+        let get = |name: &str| dev.module_get_fn(module, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        let mut rng = 0x1234_5678u32;
+        let next_u8_fn = |st: &mut u32| -> u8 {
+            *st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+            (*st >> 24) as u8
+        };
+        let next_f_fn = |st: &mut u32| -> f32 { (next_u8_fn(st) as f32 / 255.0) * 0.4 - 0.2 };
+        let rel_rms = |a: &[f32], b: &[f32]| -> (f64, f32) {
+            let (mut num, mut den, mut ma) = (0f64, 0f64, 0f32);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let d = x - y;
+                num += (d as f64) * (d as f64);
+                den += (y as f64) * (y as f64);
+                if d.abs() > ma { ma = d.abs(); }
+            }
+            ((num / den.max(1e-30)).sqrt(), ma)
+        };
+        let make_q8_1 = |cols: usize, b_cnt: usize, st: &mut u32| -> Vec<u8> {
+            let nb32 = cols / 32;
+            let mut xq = vec![0u8; b_cnt * nb32 * 40];
+            for blk in xq.chunks_mut(40) {
+                let d = (next_f_fn(st).abs() * 0.1 + 0.01).min(0.08);
+                blk[0..4].copy_from_slice(&d.to_le_bytes());
+                let mut qsum = 0i32;
+                for i in 0..32 {
+                    let q = ((next_u8_fn(st) as i32) % 255) - 127;
+                    blk[8 + i] = (q as i8) as u8;
+                    qsum += q;
+                }
+                let s = d * qsum as f32;
+                blk[4..8].copy_from_slice(&s.to_le_bytes());
+            }
+            xq
+        };
+        let make_sb = |rows: usize, cols: usize, blk_bytes: usize, has_dmin: bool, st: &mut u32| -> Vec<u8> {
+            let nb256 = cols / 256;
+            let mut w = vec![0u8; rows * nb256 * blk_bytes];
+            for blk in w.chunks_mut(blk_bytes) {
+                let d = crate::quant::f32_to_f16(0.015);
+                if blk_bytes == 210 {
+                    for b in blk[..208].iter_mut() { *b = next_u8_fn(st); }
+                    blk[208..210].copy_from_slice(&d.to_le_bytes());
+                } else if blk_bytes == 136 {
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    for b in blk[2..].iter_mut() { *b = next_u8_fn(st); }
+                } else {
+                    blk[0..2].copy_from_slice(&d.to_le_bytes());
+                    if has_dmin {
+                        let dm = crate::quant::f32_to_f16(0.007);
+                        blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                        for b in blk[4..].iter_mut() { *b = next_u8_fn(st); }
+                    } else {
+                        for b in blk[2..].iter_mut() { *b = next_u8_fn(st); }
+                    }
+                }
+            }
+            w
+        };
+        let make_q8_0 = |rows: usize, cols: usize, st: &mut u32| -> Vec<u8> {
+            let nb32 = cols / 32;
+            let mut w = vec![0u8; rows * nb32 * 34];
+            for blk in w.chunks_mut(34) {
+                let d = crate::quant::f32_to_f16(0.02);
+                blk[0..2].copy_from_slice(&d.to_le_bytes());
+                for b in blk[2..].iter_mut() { *b = next_u8_fn(st); }
+            }
+            w
+        };
+
+        unsafe {
+            // 1. Track B1 parity: Q5_K (b1_lds, row1, b4_m16, mmq_b4, b8_mmq, b16_mmq), Q8_0 (b4_lds, m8), F32 (b4_lds).
+            let run_gemm = |kname: &str, w_dev: *mut core::ffi::c_void, x_dev: *mut core::ffi::c_void,
+                            cols: usize, rows: usize, b_cnt: usize, gx: u32, gy: u32, bx: u32| -> Vec<f32> {
+                let f = get(kname);
+                let out_bytes = b_cnt * rows * 4;
+                let (yh, yd) = dev.raw_alloc_mapped(out_bytes).unwrap();
+                std::ptr::write_bytes(yh as *mut u8, 0, out_bytes);
+                let mut pw = w_dev; let mut px = x_dev; let mut py = yd;
+                let mut pc = cols as i32; let mut pr = rows as i32; let mut pb = b_cnt as i32; let mut pos = rows as i32;
+                let mut ps: [*mut core::ffi::c_void; 7] = [
+                    &mut pw as *mut _ as *mut _, &mut px as *mut _ as *mut _, &mut py as *mut _ as *mut _,
+                    &mut pc as *mut _ as *mut _, &mut pr as *mut _ as *mut _, &mut pb as *mut _ as *mut _, &mut pos as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(f, gx, gy, 1, bx, 1, 1, 0, &mut ps), 0, "launch {kname}");
+                dev.raw_stream_sync().unwrap();
+                let v = std::slice::from_raw_parts(yh as *const f32, b_cnt * rows).to_vec();
+                dev.raw_free_host(yh);
+                v
+            };
+
+            let (q5_cols, q5_rows) = (512usize, 133usize);
+            let w_q5 = make_sb(q5_rows, q5_cols, 176, true, &mut rng);
+            let w_q5_dev = dev.raw_alloc_dev(w_q5.len()).unwrap();
+            assert_eq!(dev.raw_h2d_async(w_q5_dev, w_q5.as_ptr() as *const _, w_q5.len()), 0);
+            for b in [1usize, 3, 4, 7, 13] {
+                let xq = make_q8_1(q5_cols, b, &mut rng);
+                let xq_dev = dev.raw_alloc_dev(xq.len()).unwrap();
+                assert_eq!(dev.raw_h2d_async(xq_dev, xq.as_ptr() as *const _, xq.len()), 0);
+                let r_ref = if b <= 4 {
+                    run_gemm("q4_gemm_q5_k", w_q5_dev, xq_dev, q5_cols, q5_rows, b, ((q5_rows + 3) / 4) as u32, ((b + 3) / 4) as u32, 128)
+                } else {
+                    run_gemm("q4_gemm_q5_k_b8", w_q5_dev, xq_dev, q5_cols, q5_rows, b, ((q5_rows + 3) / 4) as u32, ((b + 7) / 8) as u32, 128)
+                };
+                let cands: Vec<(&str, u32, u32, u32)> = match b {
+                    1 => vec![
+                        ("q4_gemm_q5_k_b1_lds", ((q5_rows + 7) / 8) as u32, 1, 256),
+                        ("q4_gemm_q5_k_row1", q5_rows as u32, 1, 128),
+                    ],
+                    3 | 4 => vec![
+                        ("q4_gemm_q5_k_row1", q5_rows as u32, 1, 128),
+                        ("q4_gemm_q5_k_b4_m16", ((q5_rows + 15) / 16) as u32, 1, 128),
+                        ("q4_gemm_q5_k_mmq_b4", ((q5_rows + 31) / 32) as u32, 1, 128),
+                    ],
+                    7 => vec![("q4_gemm_q5_k_b8_mmq", ((q5_rows + 63) / 64) as u32, 1, 128)],
+                    _ => vec![("q4_gemm_q5_k_b16_mmq", ((q5_rows + 63) / 64) as u32, 1, 128)],
+                };
+                for (kn, gx, gy, bx) in cands {
+                    let y = run_gemm(kn, w_q5_dev, xq_dev, q5_cols, q5_rows, b, gx, gy, bx);
+                    let (rr, ma) = rel_rms(&y, &r_ref);
+                    assert!(rr < 1e-6 && ma < 1e-3, "{kn} b={b} relRMS={rr:.3e} maxAbs={ma:.3e}");
+                }
+                dev.raw_free_dev(xq_dev);
+            }
+            dev.raw_free_dev(w_q5_dev);
+
+            // Q8_0 b4_lds / b4_lds_m8
+            let (q8_cols, q8_rows) = (512usize, 131usize);
+            let w_q8 = make_q8_0(q8_rows, q8_cols, &mut rng);
+            let w_q8_dev = dev.raw_alloc_dev(w_q8.len()).unwrap();
+            assert_eq!(dev.raw_h2d_async(w_q8_dev, w_q8.as_ptr() as *const _, w_q8.len()), 0);
+            for b in [1usize, 3, 4] {
+                let xq = make_q8_1(q8_cols, b, &mut rng);
+                let xq_dev = dev.raw_alloc_dev(xq.len()).unwrap();
+                assert_eq!(dev.raw_h2d_async(xq_dev, xq.as_ptr() as *const _, xq.len()), 0);
+                let y_ref = run_gemm("q4_gemm_q8_0", w_q8_dev, xq_dev, q8_cols, q8_rows, b, ((q8_rows + 3) / 4) as u32, 1, 128);
+                let y1 = run_gemm("q4_gemm_q8_0_b4_lds", w_q8_dev, xq_dev, q8_cols, q8_rows, b, ((q8_rows + 15) / 16) as u32, 1, 256);
+                let y2 = run_gemm("q4_gemm_q8_0_b4_lds_m8", w_q8_dev, xq_dev, q8_cols, q8_rows, b, ((q8_rows + 7) / 8) as u32, 1, 256);
+                for (tag, y) in [("q8_b4_lds", &y1), ("q8_b4_lds_m8", &y2)] {
+                    let (rr, ma) = rel_rms(y, &y_ref);
+                    assert!(rr < 1e-6 && ma < 1e-3, "{tag} b={b} relRMS={rr:.3e} maxAbs={ma:.3e}");
+                }
+                dev.raw_free_dev(xq_dev);
+            }
+            dev.raw_free_dev(w_q8_dev);
+
+            // F32 b4_lds
+            let (f_cols, f_rows) = (512usize, 130usize);
+            let wf: Vec<f32> = (0..f_rows * f_cols).map(|_| next_f_fn(&mut rng)).collect();
+            let wf_dev = dev.raw_alloc_dev(wf.len() * 4).unwrap();
+            assert_eq!(dev.raw_h2d_async(wf_dev, wf.as_ptr() as *const _, wf.len() * 4), 0);
+            for b in [1usize, 3, 4] {
+                let xf: Vec<f32> = (0..b * f_cols).map(|_| next_f_fn(&mut rng)).collect();
+                let xf_dev = dev.raw_alloc_dev(xf.len() * 4).unwrap();
+                assert_eq!(dev.raw_h2d_async(xf_dev, xf.as_ptr() as *const _, xf.len() * 4), 0);
+                let y_ref = run_gemm("q4_gemm_f32_row1", wf_dev, xf_dev, f_cols, f_rows, b, f_rows as u32, 1, 128);
+                let y_new = run_gemm("q4_gemm_f32_b4_lds", wf_dev, xf_dev, f_cols, f_rows, b, ((f_rows + 3) / 4) as u32, 1, 128);
+                let (rr, ma) = rel_rms(&y_new, &y_ref);
+                assert!(rr < 1e-6 && ma < 1e-3, "f32_b4_lds b={b} relRMS={rr:.3e} maxAbs={ma:.3e}");
+                dev.raw_free_dev(xf_dev);
+            }
+            dev.raw_free_dev(wf_dev);
+
+            // 2. Track B2 parity: hc_combine_rms_norm_q8_1_k + widened hc_post_down_q8_1_k / hc_apply_gate_q8_1_k
+            {
+                let (d, hc, b_cnt, lr) = (2048usize, 4usize, 3usize, 256usize);
+                let n_rhc = b_cnt * d * hc;
+                let rhc0: Vec<f32> = (0..n_rhc).map(|_| next_f_fn(&mut rng)).collect();
+                let bo: Vec<f32> = (0..b_cnt * d).map(|_| next_f_fn(&mut rng)).collect();
+                let inj: Vec<f32> = (0..b_cnt * hc).map(|_| next_f_fn(&mut rng)).collect();
+                let nw: Vec<f32> = (0..d * hc).map(|_| 0.8 + next_f_fn(&mut rng).abs()).collect();
+                let d_rhc_a = dev.raw_alloc_dev(n_rhc * 4).unwrap();
+                let d_rhc_b = dev.raw_alloc_dev(n_rhc * 4).unwrap();
+                let d_bo = dev.raw_alloc_dev(bo.len() * 4).unwrap();
+                let d_inj = dev.raw_alloc_dev(inj.len() * 4).unwrap();
+                let d_nw = dev.raw_alloc_dev(nw.len() * 4).unwrap();
+                let (h_xn_a, d_xn_a) = dev.raw_alloc_mapped(n_rhc * 4).unwrap();
+                let (h_xn_b, d_xn_b) = dev.raw_alloc_mapped(n_rhc * 4).unwrap();
+                let nb_all = b_cnt * hc * (d / 32);
+                let (h_xq_a, d_xq_a) = dev.raw_alloc_mapped(nb_all * 40).unwrap();
+                let (h_xq_b, d_xq_b) = dev.raw_alloc_mapped(nb_all * 40).unwrap();
+                assert_eq!(dev.raw_h2d_async(d_rhc_a, rhc0.as_ptr() as *const _, n_rhc * 4), 0);
+                assert_eq!(dev.raw_h2d_async(d_rhc_b, rhc0.as_ptr() as *const _, n_rhc * 4), 0);
+                assert_eq!(dev.raw_h2d_async(d_bo, bo.as_ptr() as *const _, bo.len() * 4), 0);
+                assert_eq!(dev.raw_h2d_async(d_inj, inj.as_ptr() as *const _, inj.len() * 4), 0);
+                assert_eq!(dev.raw_h2d_async(d_nw, nw.as_ptr() as *const _, nw.len() * 4), 0);
+                let mut di_i = d as i32; let mut hc_i = hc as i32; let mut bc_i = b_cnt as i32; let mut ep = 1e-6f32;
+                let mut pr = d_rhc_a; let mut pbo = d_bo; let mut pi = d_inj;
+                let mut p_c: [*mut core::ffi::c_void; 6] = [
+                    &mut pr as *mut _ as *mut _, &mut pbo as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                    &mut di_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("hc_combine_k"), ((d as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_c), 0);
+                let mut pnw = d_nw; let mut pxn = d_xn_a; let mut pxq = d_xq_a;
+                let mut p_n: [*mut core::ffi::c_void; 8] = [
+                    &mut pr as *mut _ as *mut _, &mut pnw as *mut _ as *mut _,
+                    &mut pxn as *mut _ as *mut _, &mut pxq as *mut _ as *mut _,
+                    &mut di_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _,
+                    &mut ep as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("grouped_rms_norm_q8_1_k"), hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_n), 0);
+                let mut prb = d_rhc_b; let mut pxnb = d_xn_b; let mut pxqb = d_xq_b;
+                let mut p_f: [*mut core::ffi::c_void; 10] = [
+                    &mut prb as *mut _ as *mut _, &mut pbo as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                    &mut pnw as *mut _ as *mut _, &mut pxnb as *mut _ as *mut _, &mut pxqb as *mut _ as *mut _,
+                    &mut di_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _,
+                    &mut ep as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("hc_combine_rms_norm_q8_1_k"), hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_f), 0);
+                dev.raw_stream_sync().unwrap();
+                let xa = std::slice::from_raw_parts(h_xn_a as *const f32, n_rhc);
+                let xb = std::slice::from_raw_parts(h_xn_b as *const f32, n_rhc);
+                let (rr, ma) = rel_rms(xb, xa);
+                assert!(rr < 1e-6 && ma < 1e-5, "hc_combine_rms_norm_q8_1_k relRMS={rr:.3e} maxAbs={ma:.3e}");
+                let qa = std::slice::from_raw_parts(h_xq_a as *const u8, nb_all * 40);
+                let qb = std::slice::from_raw_parts(h_xq_b as *const u8, nb_all * 40);
+                assert_eq!(qa, qb, "hc_combine_rms_norm_q8_1_k q8_1 bytes mismatch");
+
+                // Widened hc_post_down_q8_1_k (256 thr) and hc_apply_gate_q8_1_k (256 thr) vs scalar ref kernels
+                let tot_r = lr + hc;
+                let lo_inj: Vec<f32> = (0..b_cnt * tot_r).map(|_| next_f_fn(&mut rng)).collect();
+                let d_lo = dev.raw_alloc_dev(lo_inj.len() * 4).unwrap();
+                let (h_la_ref, d_la_ref) = dev.raw_alloc_mapped(b_cnt * lr * 4).unwrap();
+                let (h_la_q, d_la_q) = dev.raw_alloc_mapped(b_cnt * (lr / 32) * 40).unwrap();
+                let (h_inj_ref, d_inj_ref) = dev.raw_alloc_mapped(b_cnt * hc * 4).unwrap();
+                let (h_inj_w, d_inj_w) = dev.raw_alloc_mapped(b_cnt * hc * 4).unwrap();
+                assert_eq!(dev.raw_h2d_async(d_lo, lo_inj.as_ptr() as *const _, lo_inj.len() * 4), 0);
+                let mut plo = d_lo; let mut plar = d_la_ref; let mut pir = d_inj_ref;
+                let mut tr_i = tot_r as i32; let mut lr_i = lr as i32;
+                let mut p_pdr: [*mut core::ffi::c_void; 7] = [
+                    &mut plo as *mut _ as *mut _, &mut plar as *mut _ as *mut _, &mut pir as *mut _ as *mut _,
+                    &mut tr_i as *mut _ as *mut _, &mut lr_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("hc_post_down_k"), ((tot_r as u32) + 127) / 128, b_cnt as u32, 1, 128, 1, 1, 0, &mut p_pdr), 0);
+                let mut plaq = d_la_q; let mut piw = d_inj_w;
+                let mut p_pdq: [*mut core::ffi::c_void; 7] = [
+                    &mut plo as *mut _ as *mut _, &mut plaq as *mut _ as *mut _, &mut piw as *mut _ as *mut _,
+                    &mut tr_i as *mut _ as *mut _, &mut lr_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("hc_post_down_q8_1_k"), (((lr / 32) + 7) / 8) as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_pdq), 0);
+
+                let (h_ga_ref, d_ga_ref) = dev.raw_alloc_mapped(b_cnt * d * 4).unwrap();
+                let (h_ga_w, d_ga_w) = dev.raw_alloc_mapped(b_cnt * d * 4).unwrap();
+                let (h_ga_q, d_ga_q) = dev.raw_alloc_mapped(b_cnt * (d / 32) * 40).unwrap();
+                let mut pg = d_rhc_b; let mut pgr = d_ga_ref;
+                let mut p_gr: [*mut core::ffi::c_void; 6] = [
+                    &mut pxnb as *mut _ as *mut _, &mut pg as *mut _ as *mut _, &mut pgr as *mut _ as *mut _,
+                    &mut di_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("hc_apply_gate_k"), ((d as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_gr), 0);
+                let mut pgw = d_ga_w; let mut pgq = d_ga_q;
+                let mut p_gw: [*mut core::ffi::c_void; 7] = [
+                    &mut pxnb as *mut _ as *mut _, &mut pg as *mut _ as *mut _, &mut pgw as *mut _ as *mut _,
+                    &mut pgq as *mut _ as *mut _, &mut di_i as *mut _ as *mut _, &mut hc_i as *mut _ as *mut _, &mut bc_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("hc_apply_gate_q8_1_k"), (((d / 32) + 7) / 8) as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_gw), 0);
+                dev.raw_stream_sync().unwrap();
+                assert_eq!(std::slice::from_raw_parts(h_inj_ref as *const f32, b_cnt * hc), std::slice::from_raw_parts(h_inj_w as *const f32, b_cnt * hc));
+                let (rr_g, _) = rel_rms(std::slice::from_raw_parts(h_ga_w as *const f32, b_cnt * d), std::slice::from_raw_parts(h_ga_ref as *const f32, b_cnt * d));
+                assert!(rr_g < 1e-6, "hc_apply_gate_q8_1_k relRMS={rr_g:.3e}");
+                let _ = h_la_ref; let _ = h_la_q; let _ = h_ga_q;
+
+                // 3. Track B3 parity: moe_topk_softmax_unique_k + moe_down_grp_lds_* (q4_k, q5_k, iq4_xs, q6_k)
+                let (n_exp, top_k, b_m) = (64usize, 4usize, 3usize);
+                let router: Vec<f32> = (0..b_m * n_exp).map(|_| next_f_fn(&mut rng) * 5.0).collect();
+                let d_router = dev.raw_alloc_dev(router.len() * 4).unwrap();
+                assert_eq!(dev.raw_h2d_async(d_router, router.as_ptr() as *const _, router.len() * 4), 0);
+                let (h_e0, d_e0) = dev.raw_alloc_mapped(b_m * top_k * 4).unwrap();
+                let (h_w0, d_w0) = dev.raw_alloc_mapped(b_m * top_k * 4).unwrap();
+                let (h_ue0, d_ue0) = dev.raw_alloc_mapped(n_exp * 4).unwrap();
+                let (h_uo0, d_uo0) = dev.raw_alloc_mapped((n_exp + 1) * 4).unwrap();
+                let (h_up0, d_up0) = dev.raw_alloc_mapped(b_m * top_k * 4).unwrap();
+                let (h_uc0, d_uc0) = dev.raw_alloc_mapped(4).unwrap();
+                let (h_e1, d_e1) = dev.raw_alloc_mapped(b_m * top_k * 4).unwrap();
+                let (h_w1, d_w1) = dev.raw_alloc_mapped(b_m * top_k * 4).unwrap();
+                let (h_ue1, d_ue1) = dev.raw_alloc_mapped(n_exp * 4).unwrap();
+                let (h_uo1, d_uo1) = dev.raw_alloc_mapped((n_exp + 1) * 4).unwrap();
+                let (h_up1, d_up1) = dev.raw_alloc_mapped(b_m * top_k * 4).unwrap();
+                let (h_uc1, d_uc1) = dev.raw_alloc_mapped(4).unwrap();
+                let mut prt = d_router; let mut pe0 = d_e0; let mut pw0 = d_w0;
+                let mut ne_i = n_exp as i32; let mut tk_i = top_k as i32; let mut bm_i = b_m as i32; let mut tp_i = (b_m * top_k) as i32;
+                let mut null_p: *mut core::ffi::c_void = std::ptr::null_mut();
+                let mut p_tk: [*mut core::ffi::c_void; 7] = [
+                    &mut prt as *mut _ as *mut _, &mut pe0 as *mut _ as *mut _, &mut pw0 as *mut _ as *mut _,
+                    &mut ne_i as *mut _ as *mut _, &mut tk_i as *mut _ as *mut _, &mut bm_i as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("moe_topk_softmax"), b_m as u32, 1, 1, 32, 1, 1, 0, &mut p_tk), 0);
+                let mut pue0 = d_ue0; let mut puo0 = d_uo0; let mut pup0 = d_up0; let mut puc0 = d_uc0;
+                let mut p_bu: [*mut core::ffi::c_void; 7] = [
+                    &mut pe0 as *mut _ as *mut _, &mut pue0 as *mut _ as *mut _, &mut puo0 as *mut _ as *mut _,
+                    &mut pup0 as *mut _ as *mut _, &mut puc0 as *mut _ as *mut _, &mut ne_i as *mut _ as *mut _, &mut tp_i as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("moe_build_unique_k"), 1, 1, 1, 256, 1, 1, 0, &mut p_bu), 0);
+                let mut pe1 = d_e1; let mut pw1 = d_w1; let mut pue1 = d_ue1; let mut puo1 = d_uo1; let mut pup1 = d_up1; let mut puc1 = d_uc1;
+                let mut p_fu: [*mut core::ffi::c_void; 11] = [
+                    &mut prt as *mut _ as *mut _, &mut pe1 as *mut _ as *mut _, &mut pw1 as *mut _ as *mut _,
+                    &mut pue1 as *mut _ as *mut _, &mut puo1 as *mut _ as *mut _, &mut pup1 as *mut _ as *mut _,
+                    &mut puc1 as *mut _ as *mut _, &mut ne_i as *mut _ as *mut _, &mut tk_i as *mut _ as *mut _,
+                    &mut bm_i as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("moe_topk_softmax_unique_k"), 1, 1, 1, 256, 1, 1, 0, &mut p_fu), 0);
+                dev.raw_stream_sync().unwrap();
+                let uc0 = *(h_uc0 as *const i32) as usize;
+                let uc1 = *(h_uc1 as *const i32) as usize;
+                assert_eq!(uc0, uc1, "u_cnt mismatch");
+                assert_eq!(std::slice::from_raw_parts(h_e0 as *const i32, b_m * top_k), std::slice::from_raw_parts(h_e1 as *const i32, b_m * top_k));
+                assert_eq!(std::slice::from_raw_parts(h_ue0 as *const i32, uc0), std::slice::from_raw_parts(h_ue1 as *const i32, uc1));
+                assert_eq!(std::slice::from_raw_parts(h_uo0 as *const i32, uc0 + 1), std::slice::from_raw_parts(h_uo1 as *const i32, uc1 + 1));
+                let (rr_w, _) = rel_rms(std::slice::from_raw_parts(h_w1 as *const f32, b_m * top_k), std::slice::from_raw_parts(h_w0 as *const f32, b_m * top_k));
+                assert!(rr_w < 1e-6, "exp_w relRMS={rr_w:.3e}");
+
+                let (m_cols, m_rows) = (512usize, 133usize);
+                let hq = make_q8_1(m_cols, b_m * top_k, &mut rng);
+                let d_hq = dev.raw_alloc_dev(hq.len()).unwrap();
+                assert_eq!(dev.raw_h2d_async(d_hq, hq.as_ptr() as *const _, hq.len()), 0);
+                let (h_o0, d_o0) = dev.raw_alloc_mapped(b_m * top_k * m_rows * 4).unwrap();
+                let (h_o1, d_o1) = dev.raw_alloc_mapped(b_m * top_k * m_rows * 4).unwrap();
+                for (k_ref, k_new, bb, dm) in [
+                    ("moe_down_grp_q4_k", "moe_down_grp_lds_q4_k", 144usize, true),
+                    ("moe_down_grp_q5_k", "moe_down_grp_lds_q5_k", 176usize, true),
+                    ("moe_down_grp_iq4_xs", "moe_down_grp_lds_iq4_xs", 136usize, false),
+                    ("moe_down_grp_q6_k", "moe_down_grp_lds_q6_k", 210usize, false),
+                ] {
+                    let wm = make_sb(n_exp * m_rows, m_cols, bb, dm, &mut rng);
+                    let d_wm = dev.raw_alloc_dev(wm.len()).unwrap();
+                    assert_eq!(dev.raw_h2d_async(d_wm, wm.as_ptr() as *const _, wm.len()), 0);
+                    let mut pwd = d_wm; let mut phq = d_hq; let mut po0 = d_o0; let mut po1 = d_o1;
+                    let mut mc_i = m_cols as i32; let mut mr_i = m_rows as i32;
+                    let mut p0: [*mut core::ffi::c_void; 11] = [
+                        &mut pwd as *mut _ as *mut _, &mut null_p as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                        &mut phq as *mut _ as *mut _, &mut pue0 as *mut _ as *mut _, &mut puo0 as *mut _ as *mut _,
+                        &mut pup0 as *mut _ as *mut _, &mut puc0 as *mut _ as *mut _,
+                        &mut po0 as *mut _ as *mut _, &mut mc_i as *mut _ as *mut _, &mut mr_i as *mut _ as *mut _,
+                    ];
+                    let mut p1: [*mut core::ffi::c_void; 11] = [
+                        &mut pwd as *mut _ as *mut _, &mut null_p as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                        &mut phq as *mut _ as *mut _, &mut pue0 as *mut _ as *mut _, &mut puo0 as *mut _ as *mut _,
+                        &mut pup0 as *mut _ as *mut _, &mut puc0 as *mut _ as *mut _,
+                        &mut po1 as *mut _ as *mut _, &mut mc_i as *mut _ as *mut _, &mut mr_i as *mut _ as *mut _,
+                    ];
+                    assert_eq!(dev.raw_launch(get(k_ref), ((m_rows + 3) / 4) as u32, uc0 as u32, 1, 128, 1, 1, 0, &mut p0), 0);
+                    assert_eq!(dev.raw_launch(get(k_new), ((m_rows + 31) / 32) as u32, uc0 as u32, 1, 256, 1, 1, 0, &mut p1), 0);
+                    dev.raw_stream_sync().unwrap();
+                    let (rr, ma) = rel_rms(
+                        std::slice::from_raw_parts(h_o1 as *const f32, b_m * top_k * m_rows),
+                        std::slice::from_raw_parts(h_o0 as *const f32, b_m * top_k * m_rows),
+                    );
+                    assert!(rr < 1e-6 && ma < 1e-3, "{k_new} relRMS={rr:.3e} maxAbs={ma:.3e}");
+                    dev.raw_free_dev(d_wm);
+                }
+
+                // 4. Local RTX 3060 / CUDA event micro-benchmark (100 iters after 10 warmup iters).
+                if let (Some(ev0), Some(ev1)) = (dev.raw_event_create(), dev.raw_event_create()) {
+                    let bench = |name: &str, f: &mut dyn FnMut()| -> f32 {
+                        for _ in 0..10 { f(); }
+                        dev.raw_stream_sync().unwrap();
+                        dev.raw_event_record(ev0);
+                        for _ in 0..100 { f(); }
+                        dev.raw_event_record(ev1);
+                        let ms = dev.raw_event_elapsed_ms(ev0, ev1) / 100.0;
+                        eprintln!("  bench {name}: {ms:.4} ms");
+                        ms
+                    };
+                    // [2048, 12288] Q5_K b=3
+                    let (bc, br, bb) = (2048usize, 12288usize, 3usize);
+                    let wq5 = make_sb(br, bc, 176, true, &mut rng);
+                    let xq3 = make_q8_1(bc, bb, &mut rng);
+                    let dw = dev.raw_alloc_dev(wq5.len()).unwrap();
+                    let dx = dev.raw_alloc_dev(xq3.len()).unwrap();
+                    let dy = dev.raw_alloc_dev(bb * br * 4).unwrap();
+                    let _ = dev.raw_h2d_async(dw, wq5.as_ptr() as *const _, wq5.len());
+                    let _ = dev.raw_h2d_async(dx, xq3.as_ptr() as *const _, xq3.len());
+                    let (f_old, f_new) = (get("q4_gemm_q5_k"), get("q4_gemm_q5_k_mmq_b4"));
+                    let mut pw = dw; let mut px = dx; let mut py = dy;
+                    let mut pc = bc as i32; let mut pr_i = br as i32; let mut pb_i = bb as i32; let mut po_i = br as i32;
+                    let mut ps_g: [*mut core::ffi::c_void; 7] = [
+                        &mut pw as *mut _ as *mut _, &mut px as *mut _ as *mut _, &mut py as *mut _ as *mut _,
+                        &mut pc as *mut _ as *mut _, &mut pr_i as *mut _ as *mut _, &mut pb_i as *mut _ as *mut _, &mut po_i as *mut _ as *mut _,
+                    ];
+                    let t0 = bench("q5k_2048x12288_b3_old", &mut || { let _ = dev.raw_launch(f_old, ((br + 3) / 4) as u32, 1, 1, 128, 1, 1, 0, &mut ps_g); });
+                    let t1 = bench("q5k_2048x12288_b3_mmq", &mut || { let _ = dev.raw_launch(f_new, ((br + 31) / 32) as u32, 1, 1, 128, 1, 1, 0, &mut ps_g); });
+                    eprintln!("  => q5k speedup: {:.2}x", t0 / t1.max(1e-6));
+                    dev.raw_free_dev(dw); dev.raw_free_dev(dx); dev.raw_free_dev(dy);
+
+                    // [4096, 2048] Q8_0 b=3
+                    let (bc8, br8) = (4096usize, 2048usize);
+                    let wq8 = make_q8_0(br8, bc8, &mut rng);
+                    let xq8 = make_q8_1(bc8, bb, &mut rng);
+                    let dw8 = dev.raw_alloc_dev(wq8.len()).unwrap();
+                    let dx8 = dev.raw_alloc_dev(xq8.len()).unwrap();
+                    let dy8 = dev.raw_alloc_dev(bb * br8 * 4).unwrap();
+                    let _ = dev.raw_h2d_async(dw8, wq8.as_ptr() as *const _, wq8.len());
+                    let _ = dev.raw_h2d_async(dx8, xq8.as_ptr() as *const _, xq8.len());
+                    let (f8_old, f8_new) = (get("q4_gemm_q8_0"), get("q4_gemm_q8_0_b4_lds"));
+                    let mut pw8 = dw8; let mut px8 = dx8; let mut py8 = dy8;
+                    let mut pc8 = bc8 as i32; let mut pr8 = br8 as i32; let mut po8 = br8 as i32;
+                    let mut ps8: [*mut core::ffi::c_void; 7] = [
+                        &mut pw8 as *mut _ as *mut _, &mut px8 as *mut _ as *mut _, &mut py8 as *mut _ as *mut _,
+                        &mut pc8 as *mut _ as *mut _, &mut pr8 as *mut _ as *mut _, &mut pb_i as *mut _ as *mut _, &mut po8 as *mut _ as *mut _,
+                    ];
+                    let t80 = bench("q8_0_4096x2048_b3_old", &mut || { let _ = dev.raw_launch(f8_old, ((br8 + 3) / 4) as u32, 1, 1, 128, 1, 1, 0, &mut ps8); });
+                    let t81 = bench("q8_0_4096x2048_b3_lds", &mut || { let _ = dev.raw_launch(f8_new, ((br8 + 15) / 16) as u32, 1, 1, 256, 1, 1, 0, &mut ps8); });
+                    eprintln!("  => q8_0 speedup: {:.2}x", t80 / t81.max(1e-6));
+                    dev.raw_free_dev(dw8); dev.raw_free_dev(dx8); dev.raw_free_dev(dy8);
+
+                    // [2048, 256] F32 router b=3 (`row1` vs `b4_lds`)
+                    let (f3c, f3r) = (2048usize, 256usize);
+                    let wf3: Vec<f32> = (0..f3r * f3c).map(|_| next_f_fn(&mut rng) * 0.1).collect();
+                    let xf3: Vec<f32> = (0..bb * f3c).map(|_| next_f_fn(&mut rng)).collect();
+                    let dwf3 = dev.raw_alloc_dev(wf3.len() * 4).unwrap();
+                    let dxf3 = dev.raw_alloc_dev(xf3.len() * 4).unwrap();
+                    let dyf3 = dev.raw_alloc_dev(bb * f3r * 4).unwrap();
+                    let _ = dev.raw_h2d_async(dwf3, wf3.as_ptr() as *const _, wf3.len() * 4);
+                    let _ = dev.raw_h2d_async(dxf3, xf3.as_ptr() as *const _, xf3.len() * 4);
+                    let (ff3_old, ff3_new) = (get("q4_gemm_f32_row1"), get("q4_gemm_f32_b4_lds"));
+                    let mut pwf3 = dwf3; let mut pxf3 = dxf3; let mut pyf3 = dyf3;
+                    let mut pcf3 = f3c as i32; let mut prf3 = f3r as i32; let mut pof3 = f3r as i32;
+                    let mut psf3: [*mut core::ffi::c_void; 7] = [
+                        &mut pwf3 as *mut _ as *mut _, &mut pxf3 as *mut _ as *mut _, &mut pyf3 as *mut _ as *mut _,
+                        &mut pcf3 as *mut _ as *mut _, &mut prf3 as *mut _ as *mut _, &mut pb_i as *mut _ as *mut _, &mut pof3 as *mut _ as *mut _,
+                    ];
+                    let tf30 = bench("f32_2048x256_b3_row1", &mut || { let _ = dev.raw_launch(ff3_old, f3r as u32, 1, 1, 128, 1, 1, 0, &mut psf3); });
+                    let tf31 = bench("f32_2048x256_b3_lds", &mut || { let _ = dev.raw_launch(ff3_new, ((f3r + 3) / 4) as u32, 1, 1, 128, 1, 1, 0, &mut psf3); });
+                    eprintln!("  => f32 router speedup: {:.2}x", tf30 / tf31.max(1e-6));
+                    dev.raw_free_dev(dwf3); dev.raw_free_dev(dxf3); dev.raw_free_dev(dyf3);
+
+                    // [512, 2048] moe_down_grp Q4_K (16 unique experts, 24 pairs)
+                    let (m2c, m2r, ne2, tk2, bm2) = (512usize, 2048usize, 64usize, 8usize, 3usize);
+                    let wmd = make_sb(ne2 * m2r, m2c, 144, true, &mut rng);
+                    let hmd = make_q8_1(m2c, bm2 * tk2, &mut rng);
+                    let d_wmd = dev.raw_alloc_dev(wmd.len()).unwrap();
+                    let d_hmd = dev.raw_alloc_dev(hmd.len()).unwrap();
+                    let d_omd = dev.raw_alloc_dev(bm2 * tk2 * m2r * 4).unwrap();
+                    let _ = dev.raw_h2d_async(d_wmd, wmd.as_ptr() as *const _, wmd.len());
+                    let _ = dev.raw_h2d_async(d_hmd, hmd.as_ptr() as *const _, hmd.len());
+                    let eids_v: Vec<i32> = (0..16).collect();
+                    let offs_v: Vec<i32> = (0..=16).map(|i| (i * 24 / 16) as i32).collect();
+                    let pairs_v: Vec<i32> = (0..24).collect();
+                    let cnt_v = [16i32];
+                    let d_ue = dev.raw_alloc_dev(64).unwrap();
+                    let d_uo = dev.raw_alloc_dev(68).unwrap();
+                    let d_up = dev.raw_alloc_dev(96).unwrap();
+                    let d_uc = dev.raw_alloc_dev(4).unwrap();
+                    let _ = dev.raw_h2d_async(d_ue, eids_v.as_ptr() as *const _, 64);
+                    let _ = dev.raw_h2d_async(d_uo, offs_v.as_ptr() as *const _, 68);
+                    let _ = dev.raw_h2d_async(d_up, pairs_v.as_ptr() as *const _, 96);
+                    let _ = dev.raw_h2d_async(d_uc, cnt_v.as_ptr() as *const _, 4);
+                    let (fm_old, fm_new) = (get("moe_down_grp_q4_k"), get("moe_down_grp_lds_q4_k"));
+                    let mut pwd2 = d_wmd; let mut phq2 = d_hmd; let mut po2 = d_omd;
+                    let mut pue2 = d_ue; let mut puo2 = d_uo; let mut pup2 = d_up; let mut puc2 = d_uc;
+                    let mut mc2 = m2c as i32; let mut mr2 = m2r as i32;
+                    let mut psm: [*mut core::ffi::c_void; 11] = [
+                        &mut pwd2 as *mut _ as *mut _, &mut null_p as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                        &mut phq2 as *mut _ as *mut _, &mut pue2 as *mut _ as *mut _, &mut puo2 as *mut _ as *mut _,
+                        &mut pup2 as *mut _ as *mut _, &mut puc2 as *mut _ as *mut _,
+                        &mut po2 as *mut _ as *mut _, &mut mc2 as *mut _ as *mut _, &mut mr2 as *mut _ as *mut _,
+                    ];
+                    let tm0 = bench("moe_down_q4k_512x2048_16u_old", &mut || { let _ = dev.raw_launch(fm_old, ((m2r + 3) / 4) as u32, 16, 1, 128, 1, 1, 0, &mut psm); });
+                    let tm1 = bench("moe_down_q4k_512x2048_16u_lds", &mut || { let _ = dev.raw_launch(fm_new, ((m2r + 31) / 32) as u32, 16, 1, 256, 1, 1, 0, &mut psm); });
+                    eprintln!("  => moe_down speedup: {:.2}x", tm0 / tm1.max(1e-6));
+                    dev.raw_free_dev(d_wmd); dev.raw_free_dev(d_hmd); dev.raw_free_dev(d_omd);
+                    dev.raw_free_dev(d_ue); dev.raw_free_dev(d_uo); dev.raw_free_dev(d_up); dev.raw_free_dev(d_uc);
+
+                    // hc_combine + grouped_rms_norm_q8_1 vs fused (d=2048, hc=4, b=3)
+                    let (fc, fnq, ff) = (get("hc_combine_k"), get("grouped_rms_norm_q8_1_k"), get("hc_combine_rms_norm_q8_1_k"));
+                    let th0 = bench("hc_combine_plus_norm_old", &mut || {
+                        let _ = dev.raw_launch(fc, ((d as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_c);
+                        let _ = dev.raw_launch(fnq, hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_n);
+                    });
+                    let th1 = bench("hc_combine_norm_fused", &mut || {
+                        let _ = dev.raw_launch(ff, hc as u32, b_cnt as u32, 1, 256, 1, 1, 0, &mut p_f);
+                    });
+                    eprintln!("  => hc_combine+norm speedup: {:.2}x", th0 / th1.max(1e-6));
+                    dev.raw_event_destroy(ev0);
+                    dev.raw_event_destroy(ev1);
+                }
+
+                dev.raw_free_dev(d_router); dev.raw_free_dev(d_hq);
+                dev.raw_free_host(h_e0); dev.raw_free_host(h_w0); dev.raw_free_host(h_ue0); dev.raw_free_host(h_uo0); dev.raw_free_host(h_up0); dev.raw_free_host(h_uc0);
+                dev.raw_free_host(h_e1); dev.raw_free_host(h_w1); dev.raw_free_host(h_ue1); dev.raw_free_host(h_uo1); dev.raw_free_host(h_up1); dev.raw_free_host(h_uc1);
+                dev.raw_free_host(h_o0); dev.raw_free_host(h_o1);
+                dev.raw_free_dev(d_rhc_a); dev.raw_free_dev(d_rhc_b); dev.raw_free_dev(d_bo); dev.raw_free_dev(d_inj); dev.raw_free_dev(d_nw); dev.raw_free_dev(d_lo);
+                dev.raw_free_host(h_xn_a); dev.raw_free_host(h_xn_b); dev.raw_free_host(h_xq_a); dev.raw_free_host(h_xq_b);
+                dev.raw_free_host(h_la_ref); dev.raw_free_host(h_la_q); dev.raw_free_host(h_inj_ref); dev.raw_free_host(h_inj_w);
+                dev.raw_free_host(h_ga_ref); dev.raw_free_host(h_ga_w); dev.raw_free_host(h_ga_q);
+            }
+        }
+        dev.module_unload(module);
     }
 }

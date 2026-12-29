@@ -47,7 +47,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.15.3";
+pub const FERRUM_VERSION: &str = "0.15.4";
 
 fn print_help() {
     println!(
