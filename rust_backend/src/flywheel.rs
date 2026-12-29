@@ -1072,6 +1072,737 @@ pub fn export_dataset(dir: &Path, out_dir: &Path) -> Result<json::Val, String> {
     Ok(man_val)
 }
 
+/// Mix configuration for `ferrum flywheel mix` (unified multi-host PC + lab trajectory mixer).
+#[derive(Clone, Debug)]
+pub struct MixSource {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct MixConfig {
+    pub sources: Vec<MixSource>,
+    pub out_dir: PathBuf,
+    pub val_ratio: f64,
+    pub max_sft: Option<usize>,
+    pub max_domain_share: f64,
+    pub ko_min_ratio: f64,
+    pub tool_boost: f64,
+    pub seed: u64,
+}
+
+impl Default for MixConfig {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            out_dir: PathBuf::from("flywheel_mix"),
+            val_ratio: 0.10,
+            max_sft: None,
+            max_domain_share: 0.60,
+            ko_min_ratio: 0.15,
+            tool_boost: 1.5,
+            seed: 42,
+        }
+    }
+}
+
+pub fn parse_mix_source(raw: &str) -> MixSource {
+    let s = raw.trim();
+    if let Some((lbl, path_s)) = s.split_once('=') {
+        let lt = lbl.trim();
+        let pt = path_s.trim();
+        if !lt.is_empty()
+            && !pt.is_empty()
+            && lt.len() <= 32
+            && !lt.contains('/')
+            && !lt.contains('\\')
+            && !lt.contains(':')
+        {
+            return MixSource {
+                label: lt.to_string(),
+                path: PathBuf::from(pt),
+            };
+        }
+    }
+    let pb = PathBuf::from(s);
+    let label = pb
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .filter(|x| !x.is_empty())
+        .unwrap_or("src")
+        .to_string();
+    MixSource { label, path: pb }
+}
+
+#[derive(Clone, Debug)]
+struct MixedTurn {
+    source_label: String,
+    ts: u64,
+    pair_key: String,
+    resp_hash: String,
+    messages: Vec<json::Val>,
+    reasoning_content: String,
+    content: String,
+    tool_calls: Vec<json::Val>,
+    quality: String,
+    reject_reason: String,
+    model: String,
+    bucket: &'static str,
+}
+
+fn contains_hangul(s: &str) -> bool {
+    s.chars().any(|ch| {
+        let c = ch as u32;
+        (0xAC00..=0xD7A3).contains(&c)
+            || (0x3130..=0x318F).contains(&c)
+            || (0x1100..=0x11FF).contains(&c)
+    })
+}
+
+fn classify_domain_bucket(
+    messages: &[json::Val],
+    content: &str,
+    has_tools: bool,
+    tool_calls: &[json::Val],
+) -> &'static str {
+    if has_tools || !tool_calls.is_empty() {
+        return "tool_use";
+    }
+    if content.contains("<tool_call>") || content.contains("\"tool_calls\"") {
+        return "tool_use";
+    }
+    let mut all_user = String::new();
+    for m in messages {
+        if let Some(c) = m.get("content").and_then(|x| x.as_str()) {
+            all_user.push_str(c);
+            all_user.push('\n');
+        }
+    }
+    if contains_hangul(content) || contains_hangul(&all_user) {
+        return "korean";
+    }
+    let has_code = content.contains("```")
+        || ["fn ", "pub fn ", "impl ", "struct ", "def ", "class ", "#include", "SELECT "]
+            .iter()
+            .any(|k| content.contains(k));
+    if has_code {
+        return "code";
+    }
+    "general"
+}
+
+fn redact_json_val(v: &json::Val) -> json::Val {
+    match v {
+        json::Val::Str(s) => json::Val::Str(redact_flywheel_text(s)),
+        json::Val::Arr(arr) => json::Val::Arr(arr.iter().map(redact_json_val).collect()),
+        json::Val::Obj(obj) => {
+            let mut m = BTreeMap::new();
+            for (k, val) in obj {
+                m.insert(k.clone(), redact_json_val(val));
+            }
+            json::Val::Obj(m)
+        }
+        other => other.clone(),
+    }
+}
+
+fn parse_mixed_turn_from_json(v: &json::Val, source_label: &str, fallback_ts: u64) -> Option<MixedTurn> {
+    let ts = v
+        .get("ts")
+        .and_then(|x| x.as_f64())
+        .map(|x| x.max(0.0) as u64)
+        .unwrap_or(fallback_ts);
+    let model = v
+        .get("model")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let (mut messages, content_raw, reasoning_raw, tool_calls_raw, finish_opt, qual_opt, rej_opt, has_tools_flag, cph, ph) =
+        if v.get("messages").is_some() && (v.get("content").is_some() || v.get("quality").is_some() || v.get("schema").is_some()) {
+            // Schema 1: Flywheel v1 turn record
+            let msgs = v
+                .get("messages")
+                .and_then(|x| x.as_arr())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let c = v.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let r = v.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let tcs = v
+                .get("tool_calls")
+                .and_then(|x| x.as_arr())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let fr = v.get("finish_reason").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let q = v.get("quality").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let rr = v.get("reject_reason").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let ht = v.get("has_tools").and_then(|x| x.as_bool()).unwrap_or(!tcs.is_empty());
+            let cph = v.get("conv_prefix_hash").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let ph = v.get("prompt_hash").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            (msgs, c, r, tcs, fr, q, rr, ht, cph, ph)
+        } else if let Some(arr) = v.get("messages").and_then(|x| x.as_arr()) {
+            // Schema 2: Exported ChatML {"messages": [...]}
+            if arr.is_empty() {
+                return None;
+            }
+            let last = arr.last()?;
+            if last.get("role").and_then(|x| x.as_str()) == Some("assistant") {
+                let msgs = arr[..arr.len() - 1].to_vec();
+                let c = last.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let r = last.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let tcs = last
+                    .get("tool_calls")
+                    .and_then(|x| x.as_arr())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                let ht = !tcs.is_empty()
+                    || msgs.iter().any(|m| m.get("role").and_then(|x| x.as_str()) == Some("tool"));
+                let cph = v.get("conv_prefix_hash").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let ph = v.get("prompt_hash").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                (msgs, c, r, tcs, None, None, None, ht, cph, ph)
+            } else {
+                return None;
+            }
+        } else if let Some(conv) = v.get("conversations").and_then(|x| x.as_arr()) {
+            // Schema 3b: ShareGPT legacy {"conversations": [{"from"/"role", "value"/"content"}]}
+            let mut msgs = Vec::with_capacity(conv.len());
+            for item in conv {
+                let role_raw = item
+                    .get("role")
+                    .or_else(|| item.get("from"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("user");
+                let role = match role_raw {
+                    "human" => "user",
+                    "gpt" | "bot" | "model" => "assistant",
+                    other => other,
+                };
+                let text = item
+                    .get("content")
+                    .or_else(|| item.get("value"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let mut m = BTreeMap::new();
+                m.insert("role".to_string(), json::Val::Str(role.to_string()));
+                m.insert("content".to_string(), json::Val::Str(text.to_string()));
+                if let Some(tcs) = item.get("tool_calls") {
+                    m.insert("tool_calls".to_string(), tcs.clone());
+                }
+                msgs.push(json::Val::Obj(m));
+            }
+            if msgs.is_empty() || msgs.last()?.get("role").and_then(|x| x.as_str()) != Some("assistant") {
+                return None;
+            }
+            let last = msgs.pop()?;
+            let c = last.get("content").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let tcs = last
+                .get("tool_calls")
+                .and_then(|x| x.as_arr())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let ht = !tcs.is_empty()
+                || msgs.iter().any(|m| m.get("role").and_then(|x| x.as_str()) == Some("tool"));
+            (msgs, c, String::new(), tcs, None, None, None, ht, String::new(), String::new())
+        } else if v.get("prompt").is_some() || v.get("input").is_some() {
+            // Schema 3a: Legacy harness archive {"prompt"/"input", "response"/"output", "tool_calls"?}
+            let ptxt = v
+                .get("prompt")
+                .or_else(|| v.get("input"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let rtxt = v
+                .get("response")
+                .or_else(|| v.get("output"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let rcnt = v
+                .get("reasoning_content")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tcs = v
+                .get("tool_calls")
+                .and_then(|x| x.as_arr())
+                .map(|a| a.to_vec())
+                .unwrap_or_default();
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), json::Val::Str("user".to_string()));
+            um.insert("content".to_string(), json::Val::Str(ptxt.to_string()));
+            let msgs = vec![json::Val::Obj(um)];
+            let ht = v.get("has_tools").and_then(|x| x.as_bool()).unwrap_or(!tcs.is_empty());
+            let fr = v.get("finish_reason").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let q = v.get("quality").and_then(|x| x.as_str()).map(|s| s.to_string());
+            (msgs, rtxt.to_string(), rcnt, tcs, fr, q, None, ht, String::new(), String::new())
+        } else {
+            return None;
+        };
+
+    // Normalize & redact every string field.
+    for m in &mut messages {
+        *m = redact_json_val(m);
+    }
+    let content = redact_flywheel_text(&content_raw);
+    let reasoning_content = redact_flywheel_text(&reasoning_raw);
+    let tool_calls: Vec<json::Val> = tool_calls_raw.iter().map(redact_json_val).collect();
+    let tool_calls_json = if tool_calls.is_empty() {
+        "[]".to_string()
+    } else {
+        json::Val::Arr(tool_calls.clone()).to_json()
+    };
+    let finish_reason = finish_opt.unwrap_or_else(|| {
+        if !tool_calls.is_empty() {
+            "tool_calls".to_string()
+        } else {
+            "stop".to_string()
+        }
+    });
+    let eval_n = if content.trim().is_empty() && reasoning_content.trim().is_empty() && tool_calls.is_empty() {
+        0
+    } else {
+        1
+    };
+    let (cls_q, cls_r) = classify_turn_quality(
+        &content,
+        &reasoning_content,
+        eval_n,
+        &finish_reason,
+        &tool_calls_json,
+        false,
+        false,
+    );
+    let (quality, reject_reason) = if let Some(q) = qual_opt {
+        if cls_q == "rejected" {
+            ("rejected".to_string(), cls_r.to_string())
+        } else if q == "gold" || q == "rejected" {
+            (q, rej_opt.unwrap_or_default())
+        } else {
+            (cls_q.to_string(), cls_r.to_string())
+        }
+    } else {
+        (cls_q.to_string(), cls_r.to_string())
+    };
+    let prompt_json = json::Val::Arr(messages.clone()).to_json();
+    let pair_key = if !cph.is_empty() {
+        cph
+    } else if !ph.is_empty() {
+        ph
+    } else {
+        fnv1a_hex(&prompt_json)
+    };
+    let resp_hash = fnv1a_hex(&format!("{}\n{}\n{}", reasoning_content, content, tool_calls_json));
+    let bucket = classify_domain_bucket(&messages, &content, has_tools_flag, &tool_calls);
+
+    Some(MixedTurn {
+        source_label: source_label.to_string(),
+        ts,
+        pair_key,
+        resp_hash,
+        messages,
+        reasoning_content,
+        content,
+        tool_calls,
+        quality,
+        reject_reason,
+        model,
+        bucket,
+    })
+}
+
+fn turn_to_sft_jsonl(t: &MixedTurn) -> String {
+    let mut msgs = t.messages.clone();
+    let mut asst = BTreeMap::new();
+    asst.insert("role".to_string(), json::Val::Str("assistant".to_string()));
+    asst.insert("content".to_string(), json::Val::Str(t.content.clone()));
+    if !t.reasoning_content.is_empty() {
+        asst.insert("reasoning_content".to_string(), json::Val::Str(t.reasoning_content.clone()));
+    }
+    if !t.tool_calls.is_empty() {
+        asst.insert("tool_calls".to_string(), json::Val::Arr(t.tool_calls.clone()));
+    }
+    msgs.push(json::Val::Obj(asst));
+    let mut rec = BTreeMap::new();
+    rec.insert("messages".to_string(), json::Val::Arr(msgs));
+    rec.insert("source".to_string(), json::Val::Str(t.source_label.clone()));
+    rec.insert("bucket".to_string(), json::Val::Str(t.bucket.to_string()));
+    rec.insert("pair_key".to_string(), json::Val::Str(t.pair_key.clone()));
+    if !t.model.is_empty() {
+        rec.insert("model".to_string(), json::Val::Str(t.model.clone()));
+    }
+    json::Val::Obj(rec).to_json()
+}
+
+fn hash_unit_f64(s: &str) -> f64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    ((h >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+/// Mix multi-host Flywheel shard directories and legacy PC/lab harness JSONL files into a
+/// deduplicated, redacted, skew-rebalanced train/val dataset (`sft_train.jsonl`, `sft_val.jsonl`,
+/// `dpo_pairs.jsonl`, `vocab_freq_merged.txt`, `mtp_hardneg_merged.bin`, `mix_manifest.json`).
+pub fn mix_trajectories(cfg: &MixConfig) -> Result<json::Val, String> {
+    if cfg.sources.is_empty() {
+        return Err("mix requires at least one --source".to_string());
+    }
+    fs::create_dir_all(&cfg.out_dir)
+        .map_err(|e| format!("create_dir {}: {}", cfg.out_dir.display(), e))?;
+
+    let mut all_turns: Vec<MixedTurn> = Vec::new();
+    let mut per_source_in: BTreeMap<String, u64> = BTreeMap::new();
+    let mut vocab_merged: HashMap<u32, u64> = HashMap::new();
+    let mut hardneg_all: Vec<HardnegRecord> = Vec::new();
+    let mut fallback_ts = 1u64;
+
+    for src in &cfg.sources {
+        if src.path.is_dir() {
+            let mut traj_files: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = fs::read_dir(&src.path) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if let Some(nm) = p.file_name().and_then(|s| s.to_str()) {
+                        if nm.starts_with("trajectories") && nm.ends_with(".jsonl") && p.is_file() {
+                            traj_files.push(p);
+                        }
+                    }
+                }
+            }
+            traj_files.sort();
+            for tf in traj_files {
+                let Ok(f) = File::open(&tf) else { continue; };
+                for line in BufReader::new(f).lines().map_while(Result::ok) {
+                    let lt = line.trim();
+                    if lt.is_empty() { continue; }
+                    if let Ok(v) = json::parse(lt) {
+                        if let Some(t) = parse_mixed_turn_from_json(&v, &src.label, fallback_ts) {
+                            fallback_ts += 1;
+                            *per_source_in.entry(src.label.clone()).or_insert(0) += 1;
+                            all_turns.push(t);
+                        }
+                    }
+                }
+            }
+            if let Some(vf) = load_vocab_freq(&src.path.join("vocab_freq.txt")) {
+                for (id, c) in vf {
+                    *vocab_merged.entry(id).or_insert(0) += c;
+                }
+            }
+            if let Ok(hns) = read_hardneg_records(&src.path, 0) {
+                hardneg_all.extend(hns);
+            }
+        } else if src.path.is_file() {
+            let f = File::open(&src.path)
+                .map_err(|e| format!("open {}: {}", src.path.display(), e))?;
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                let lt = line.trim();
+                if lt.is_empty() { continue; }
+                if let Ok(v) = json::parse(lt) {
+                    if let Some(t) = parse_mixed_turn_from_json(&v, &src.label, fallback_ts) {
+                        fallback_ts += 1;
+                        *per_source_in.entry(src.label.clone()).or_insert(0) += 1;
+                        all_turns.push(t);
+                    }
+                }
+            }
+        } else {
+            return Err(format!("mix source not found: {}", src.path.display()));
+        }
+    }
+
+    all_turns.sort_by_key(|t| t.ts);
+
+    // 1. Cross-host deduplication & DPO pairing.
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut dedup_dropped = 0u64;
+    let mut gold_turns: Vec<MixedTurn> = Vec::new();
+    let mut rej_by_prefix: HashMap<String, Vec<MixedTurn>> = HashMap::new();
+    let mut dpo_pairs: Vec<String> = Vec::new();
+
+    for t in all_turns {
+        if !seen.insert((t.pair_key.clone(), t.resp_hash.clone())) {
+            dedup_dropped += 1;
+            continue;
+        }
+        if t.quality == "gold" {
+            if let Some(rejs) = rej_by_prefix.remove(&t.pair_key) {
+                for rv in rejs {
+                    let mut pair = BTreeMap::new();
+                    pair.insert("conv_prefix_hash".to_string(), json::Val::Str(t.pair_key.clone()));
+                    pair.insert("messages".to_string(), json::Val::Arr(t.messages.clone()));
+                    pair.insert("chosen".to_string(), json::Val::Str(t.content.clone()));
+                    pair.insert("rejected".to_string(), json::Val::Str(rv.content.clone()));
+                    pair.insert("chosen_source".to_string(), json::Val::Str(t.source_label.clone()));
+                    pair.insert("rejected_source".to_string(), json::Val::Str(rv.source_label.clone()));
+                    pair.insert("reject_reason".to_string(), json::Val::Str(rv.reject_reason.clone()));
+                    dpo_pairs.push(json::Val::Obj(pair).to_json());
+                }
+            }
+            gold_turns.push(t);
+        } else if t.quality == "rejected" && !t.pair_key.is_empty() {
+            rej_by_prefix.entry(t.pair_key.clone()).or_default().push(t);
+        }
+    }
+
+    // 2. Bucket & skew-rebalance gold turns.
+    let bucket_order = ["tool_use", "korean", "code", "general"];
+    let mut by_bucket: BTreeMap<&'static str, Vec<MixedTurn>> = BTreeMap::new();
+    let mut buckets_before: BTreeMap<String, u64> = BTreeMap::new();
+    for b in bucket_order {
+        by_bucket.insert(b, Vec::new());
+    }
+    for t in gold_turns {
+        *buckets_before.entry(t.bucket.to_string()).or_insert(0) += 1;
+        by_bucket.entry(t.bucket).or_default().push(t);
+    }
+    let total_gold_dedup: usize = by_bucket.values().map(|v| v.len()).sum();
+    for items in by_bucket.values_mut() {
+        items.sort_by(|a, b| {
+            let ha = fnv1a_hex(&format!("{}|{}|{}", cfg.seed, a.pair_key, a.resp_hash));
+            let hb = fnv1a_hex(&format!("{}|{}|{}", cfg.seed, b.pair_key, b.resp_hash));
+            ha.cmp(&hb)
+        });
+    }
+
+    let max_share = cfg.max_domain_share.clamp(0.25, 1.0);
+    if max_share < 0.9999 {
+        // Iteratively cap any bucket exceeding `max_share` of total when other buckets are non-empty.
+        for _ in 0..4 {
+            let tot: usize = by_bucket.values().map(|v| v.len()).sum();
+            let mut changed = false;
+            for &b in &bucket_order {
+                let len = by_bucket.get(b).map(|v| v.len()).unwrap_or(0);
+                let other = tot.saturating_sub(len);
+                if other == 0 || len == 0 {
+                    continue;
+                }
+                let cap = ((max_share * (other as f64)) / (1.0 - max_share)).floor().max(1.0) as usize;
+                if len > cap {
+                    if let Some(vec) = by_bucket.get_mut(b) {
+                        vec.truncate(cap);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    let mut selected: Vec<MixedTurn> = Vec::new();
+    let available_after_share: usize = by_bucket.values().map(|v| v.len()).sum();
+    if let Some(limit) = cfg.max_sft {
+        if limit < available_after_share && limit > 0 {
+            let mut taken: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let mut rem = limit;
+            // Reserve Korean floor first if available.
+            let ko_avail = by_bucket.get("korean").map(|v| v.len()).unwrap_or(0);
+            let ko_want = ((limit as f64) * cfg.ko_min_ratio.clamp(0.0, 1.0)).ceil() as usize;
+            let ko_take = ko_want.min(ko_avail).min(rem);
+            taken.insert("korean", ko_take);
+            rem -= ko_take;
+            // Distribute remaining budget weighted by `tool_boost` for tool_use.
+            while rem > 0 {
+                let mut progressed = false;
+                let weights: [(&str, f64); 4] = [
+                    ("tool_use", cfg.tool_boost.max(1.0)),
+                    ("korean", 1.0),
+                    ("code", 1.0),
+                    ("general", 1.0),
+                ];
+                let mut best_b: Option<&'static str> = None;
+                let mut best_score = f64::INFINITY;
+                for (b, w) in weights {
+                    let av = by_bucket.get(b).map(|v| v.len()).unwrap_or(0);
+                    let cur = *taken.get(b).unwrap_or(&0);
+                    if cur >= av {
+                        continue;
+                    }
+                    let max_b = ((limit as f64) * max_share).ceil().max(1.0) as usize;
+                    if max_share < 0.9999 && cur >= max_b && available_after_share > max_b {
+                        continue;
+                    }
+                    let sc = (cur as f64) / w;
+                    if sc < best_score {
+                        best_score = sc;
+                        best_b = Some(b);
+                    }
+                }
+                if let Some(b) = best_b {
+                    *taken.entry(b).or_insert(0) += 1;
+                    rem -= 1;
+                    progressed = true;
+                }
+                if !progressed {
+                    // Relax max_share cap if no bucket could absorb remaining slots.
+                    for &b in &bucket_order {
+                        let av = by_bucket.get(b).map(|v| v.len()).unwrap_or(0);
+                        let cur = *taken.get(b).unwrap_or(&0);
+                        if cur < av && rem > 0 {
+                            *taken.entry(b).or_insert(0) += 1;
+                            rem -= 1;
+                            progressed = true;
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            for &b in &bucket_order {
+                let take = *taken.get(b).unwrap_or(&0);
+                if let Some(mut vec) = by_bucket.remove(b) {
+                    vec.truncate(take);
+                    selected.extend(vec);
+                }
+            }
+        } else {
+            for &b in &bucket_order {
+                if let Some(vec) = by_bucket.remove(b) {
+                    selected.extend(vec);
+                }
+            }
+        }
+    } else {
+        for &b in &bucket_order {
+            if let Some(vec) = by_bucket.remove(b) {
+                selected.extend(vec);
+            }
+        }
+    }
+    let skew_capped = total_gold_dedup.saturating_sub(selected.len()) as u64;
+
+    let mut buckets_after: BTreeMap<String, u64> = BTreeMap::new();
+    let mut per_source_out: BTreeMap<String, u64> = BTreeMap::new();
+    for t in &selected {
+        *buckets_after.entry(t.bucket.to_string()).or_insert(0) += 1;
+        *per_source_out.entry(t.source_label.clone()).or_insert(0) += 1;
+    }
+
+    // 3. Leak-free deterministic prefix-grouped train/val split.
+    let mut groups: BTreeMap<String, Vec<MixedTurn>> = BTreeMap::new();
+    for t in selected {
+        groups.entry(t.pair_key.clone()).or_default().push(t);
+    }
+    let val_ratio = cfg.val_ratio.clamp(0.0, 0.5);
+    let mut train_groups: Vec<(f64, Vec<MixedTurn>)> = Vec::new();
+    let mut val_groups: Vec<(f64, Vec<MixedTurn>)> = Vec::new();
+    for (pk, items) in groups {
+        let u = hash_unit_f64(&format!("{}|split|{}", cfg.seed, pk));
+        if val_ratio > 0.0 && u < val_ratio {
+            val_groups.push((u, items));
+        } else {
+            train_groups.push((u, items));
+        }
+    }
+    if val_ratio > 0.0 && train_groups.len() + val_groups.len() >= 2 {
+        if val_groups.is_empty() {
+            train_groups.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some(g) = train_groups.drain(0..1).next() {
+                val_groups.push(g);
+            }
+        } else if train_groups.is_empty() {
+            val_groups.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some(g) = val_groups.drain(0..1).next() {
+                train_groups.push(g);
+            }
+        }
+    }
+
+    let train_path = cfg.out_dir.join("sft_train.jsonl");
+    let val_path = cfg.out_dir.join("sft_val.jsonl");
+    let mut train_w = BufWriter::new(File::create(&train_path).map_err(|e| e.to_string())?);
+    let mut val_w = BufWriter::new(File::create(&val_path).map_err(|e| e.to_string())?);
+    let mut sft_train_n = 0u64;
+    let mut sft_val_n = 0u64;
+    for (_, items) in train_groups {
+        for t in items {
+            let _ = writeln!(train_w, "{}", turn_to_sft_jsonl(&t));
+            sft_train_n += 1;
+        }
+    }
+    for (_, items) in val_groups {
+        for t in items {
+            let _ = writeln!(val_w, "{}", turn_to_sft_jsonl(&t));
+            sft_val_n += 1;
+        }
+    }
+    train_w.flush().map_err(|e| e.to_string())?;
+    val_w.flush().map_err(|e| e.to_string())?;
+
+    let dpo_path = cfg.out_dir.join("dpo_pairs.jsonl");
+    let mut dpo_w = BufWriter::new(File::create(&dpo_path).map_err(|e| e.to_string())?);
+    for line in &dpo_pairs {
+        let _ = writeln!(dpo_w, "{}", line);
+    }
+    dpo_w.flush().map_err(|e| e.to_string())?;
+
+    // 4. Merge vocab frequencies.
+    let mut vf_rows: Vec<(u32, u64)> = vocab_merged.into_iter().filter(|&(_, c)| c > 0).collect();
+    vf_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    vf_rows.truncate(VOCAB_TOP_K);
+    let vocab_path = cfg.out_dir.join("vocab_freq_merged.txt");
+    let mut vf_txt = String::with_capacity(vf_rows.len() * 14 + 64);
+    vf_txt.push_str("# ferrum vocab freq merged v1\n");
+    for (id, c) in &vf_rows {
+        vf_txt.push_str(&format!("{} {}\n", id, c));
+    }
+    fs::write(&vocab_path, vf_txt).map_err(|e| e.to_string())?;
+
+    // 5. Deduplicate & merge FRMF v1 hard-negatives.
+    hardneg_all.sort_by_key(|r| r.ts);
+    let mut hn_seen: std::collections::HashSet<(u64, u32, u8, Vec<u32>, Vec<u32>, Vec<u32>)> =
+        std::collections::HashSet::new();
+    let hn_path = cfg.out_dir.join("mtp_hardneg_merged.bin");
+    let mut hn_w = BufWriter::new(File::create(&hn_path).map_err(|e| e.to_string())?);
+    let mut hn_written = 0u64;
+    for r in hardneg_all {
+        let key = (r.ts, r.cur_tok, r.accepted, r.ctx_tail.clone(), r.drafts.clone(), r.verified.clone());
+        if hn_seen.insert(key) {
+            let enc = encode_hardneg_record(
+                r.ts, &r.ctx_tail, r.cur_tok, &r.drafts, &r.verified, r.accepted, r.d1_margin, r.d2_margin,
+            );
+            hn_w.write_all(&enc).map_err(|e| e.to_string())?;
+            hn_written += 1;
+        }
+    }
+    hn_w.flush().map_err(|e| e.to_string())?;
+
+    let to_obj = |m: &BTreeMap<String, u64>| -> json::Val {
+        let mut o = BTreeMap::new();
+        for (k, &v) in m {
+            o.insert(k.clone(), json::Val::Num(v as f64));
+        }
+        json::Val::Obj(o)
+    };
+    let mut man = BTreeMap::new();
+    man.insert("schema".to_string(), json::Val::Num(1.0));
+    man.insert("mixed_at".to_string(), json::Val::Num(unix_now() as f64));
+    man.insert("sources_in".to_string(), to_obj(&per_source_in));
+    man.insert("sources_out".to_string(), to_obj(&per_source_out));
+    man.insert("buckets_before".to_string(), to_obj(&buckets_before));
+    man.insert("buckets_after".to_string(), to_obj(&buckets_after));
+    man.insert("sft_train_count".to_string(), json::Val::Num(sft_train_n as f64));
+    man.insert("sft_val_count".to_string(), json::Val::Num(sft_val_n as f64));
+    man.insert("dpo_count".to_string(), json::Val::Num(dpo_pairs.len() as f64));
+    man.insert("hardneg_records".to_string(), json::Val::Num(hn_written as f64));
+    man.insert("vocab_unique".to_string(), json::Val::Num(vf_rows.len() as f64));
+    man.insert("dedup_dropped".to_string(), json::Val::Num(dedup_dropped as f64));
+    man.insert("skew_capped".to_string(), json::Val::Num(skew_capped as f64));
+    man.insert("sft_train_file".to_string(), json::Val::Str(train_path.to_string_lossy().into_owned()));
+    man.insert("sft_val_file".to_string(), json::Val::Str(val_path.to_string_lossy().into_owned()));
+    man.insert("dpo_file".to_string(), json::Val::Str(dpo_path.to_string_lossy().into_owned()));
+    man.insert("vocab_file".to_string(), json::Val::Str(vocab_path.to_string_lossy().into_owned()));
+    man.insert("hardneg_file".to_string(), json::Val::Str(hn_path.to_string_lossy().into_owned()));
+    let man_val = json::Val::Obj(man);
+    fs::write(cfg.out_dir.join("mix_manifest.json"), man_val.to_json())
+        .map_err(|e| e.to_string())?;
+    Ok(man_val)
+}
+
 fn post_flush_http(port: u16) -> Result<String, String> {
     let addr = format!("127.0.0.1:{}", port);
     let mut s = TcpStream::connect(&addr).map_err(|e| format!("connect {}: {}", addr, e))?;
@@ -1100,6 +1831,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(512);
+    let mut mix_cfg = MixConfig::default();
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -1107,9 +1839,46 @@ pub fn run_cli(args: &[String]) -> i32 {
                 i += 1;
                 dir = PathBuf::from(&args[i]);
             }
+            "--source" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.sources.push(parse_mix_source(&args[i]));
+            }
+            "--sources" if i + 1 < args.len() => {
+                i += 1;
+                for part in args[i].split(',') {
+                    if !part.trim().is_empty() {
+                        mix_cfg.sources.push(parse_mix_source(part));
+                    }
+                }
+            }
             "--out" | "-o" if i + 1 < args.len() => {
                 i += 1;
                 out_dir = PathBuf::from(&args[i]);
+                mix_cfg.out_dir = out_dir.clone();
+            }
+            "--val-ratio" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.val_ratio = args[i].parse().unwrap_or(mix_cfg.val_ratio);
+            }
+            "--max-sft" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.max_sft = args[i].parse().ok();
+            }
+            "--max-domain-share" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.max_domain_share = args[i].parse().unwrap_or(mix_cfg.max_domain_share);
+            }
+            "--ko-min-ratio" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.ko_min_ratio = args[i].parse().unwrap_or(mix_cfg.ko_min_ratio);
+            }
+            "--tool-boost" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.tool_boost = args[i].parse().unwrap_or(mix_cfg.tool_boost);
+            }
+            "--seed" if i + 1 < args.len() => {
+                i += 1;
+                mix_cfg.seed = args[i].parse().unwrap_or(mix_cfg.seed);
             }
             "--port" | "-p" if i + 1 < args.len() => {
                 i += 1;
@@ -1138,6 +1907,16 @@ pub fn run_cli(args: &[String]) -> i32 {
                 1
             }
         },
+        "mix" => match mix_trajectories(&mix_cfg) {
+            Ok(v) => {
+                println!("{}", v.to_json());
+                0
+            }
+            Err(e) => {
+                eprintln!("ferrum flywheel mix: {}", e);
+                1
+            }
+        },
         "flush" => {
             if let Some(p) = port {
                 match post_flush_http(p) {
@@ -1156,7 +1935,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("Usage: ferrum flywheel <status|export|flush> [--dir DIR] [--out OUT_DIR] [--port N]");
+            eprintln!(
+                "Usage: ferrum flywheel <status|export|flush|mix> [--dir DIR] [--source [label=]PATH] [--sources A,B] [--out OUT_DIR] [--port N]"
+            );
             2
         }
     }
@@ -1260,6 +2041,126 @@ mod tests {
         assert_eq!(st.get("draft_accepted").and_then(|x| x.as_usize()), Some(1));
 
         drop(fw);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v021_flywheel_multi_host_mixer_skew_cap_dpo_and_leak_free_split() {
+        let base = std::env::temp_dir().join(format!("ferrum_v021_mix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pc_dir = base.join("pc_fw");
+        let lab_dir = base.join("lab_fw");
+        let legacy_file = base.join("legacy.jsonl");
+        let out_dir = base.join("mixed");
+        fs::create_dir_all(&base).unwrap();
+
+        let mk_turn = |req_id: &str, cph: &str, ph: &str, msg: &str, content: &str, fr: &str, tc: &str, has_tools: bool| FlywheelTurnRecord {
+            req_id: req_id.to_string(),
+            model: "qwen4".to_string(),
+            arch: "qwen4exp".to_string(),
+            multi_gpu: "single".to_string(),
+            conv_prefix_hash: cph.to_string(),
+            prompt_hash: ph.to_string(),
+            messages_json: format!(r#"[{{"role":"user","content":"{}"}}]"#, msg),
+            has_tools,
+            prompt_tokens: 10,
+            completion_tokens: 8,
+            cache_tokens: 0,
+            reasoning_content: String::new(),
+            content: content.to_string(),
+            tool_calls_json: tc.to_string(),
+            finish_reason: fr.to_string(),
+            pp_tps: 200.0,
+            tg_tps: 90.0,
+            draft_proposed: 2,
+            draft_accepted: 1,
+            started_in_think: false,
+            rescued_tool_call: false,
+        };
+
+        // PC: 20 general turns (skew), 2 tool_use turns, 1 rejected turn (secret + U+FFFD)
+        let fw_pc = FlywheelCollector::start(FlywheelConfig { dir: pc_dir.clone(), max_mb: 8, vocab_size: 64 }).unwrap();
+        fw_pc.record_spec_stats(2, 1, &[5, 5, 9]);
+        fw_pc.try_record_spec_mismatch(vec![1, 2], 3, vec![4], vec![5], 0, 0.2, 0.0);
+        for i in 0..20 {
+            fw_pc.try_record_turn(mk_turn(&format!("g{}", i), &format!("pg{}", i), &format!("hg{}", i), "ok?", &format!("plain reply {} Bearer secretPC", i), "stop", "[]", false));
+        }
+        fw_pc.try_record_turn(mk_turn("t1", "pt1", "ht1", "list", "", "tool_calls", r#"[{"function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]"#, true));
+        fw_pc.try_record_turn(mk_turn("dpo_r", "shared_pref", "hr1", "fix", "broken\u{FFFD} answer", "stop", "[]", false));
+        fw_pc.flush();
+        drop(fw_pc);
+
+        // lab: duplicate of g0 (cross-host dedup), 2 korean turns, matching gold for shared_pref (cross-host DPO!)
+        let fw_lab = FlywheelCollector::start(FlywheelConfig { dir: lab_dir.clone(), max_mb: 8, vocab_size: 64 }).unwrap();
+        fw_lab.record_spec_stats(2, 1, &[5, 11]);
+        fw_lab.try_record_spec_mismatch(vec![1, 2], 3, vec![4], vec![5], 0, 0.2, 0.0); // dup hardneg
+        fw_lab.try_record_spec_mismatch(vec![2, 3], 4, vec![6], vec![7], 0, 0.3, 0.0);
+        fw_lab.try_record_turn(mk_turn("g0dup", "pg0", "hg0", "ok?", "plain reply 0 Bearer secretPC", "stop", "[]", false));
+        fw_lab.try_record_turn(mk_turn("ko1", "pko1", "hko1", "안녕", "안녕하세요 반갑습니다.", "stop", "[]", false));
+        fw_lab.try_record_turn(mk_turn("ko2", "pko2", "hko2", "설명해줘", "텐서 병렬화 설명입니다.", "stop", "[]", false));
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // ensure gold ts >= rejected ts for DPO ordering
+        fw_lab.try_record_turn(mk_turn("dpo_g", "shared_pref", "hr2", "fix", "fixed clean answer", "stop", "[]", false));
+        fw_lab.flush();
+        drop(fw_lab);
+
+        // Legacy PC/lab harness archive schema (missing quality/schema fields)
+        let fake_ip = format!("{}.{}.{}.{}", 100, 90, 1, 2);
+        let legacy_lines = format!(
+            "{{\"prompt\":\"legacy tool {}\",\"output\":\"\",\"tool_calls\":[{{\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"p\\\":\\\"a\\\"}}\"}}}}]}}\n\
+             {{\"conversations\":[{{\"from\":\"human\",\"value\":\"hello\"}},{{\"from\":\"gpt\",\"value\":\"fn main() {{}}\"}}]}}\n",
+            fake_ip
+        );
+        fs::write(&legacy_file, legacy_lines).unwrap();
+
+        let man = mix_trajectories(&MixConfig {
+            sources: vec![
+                MixSource { label: "pc".to_string(), path: pc_dir },
+                MixSource { label: "lab".to_string(), path: lab_dir },
+                MixSource { label: "legacy".to_string(), path: legacy_file },
+            ],
+            out_dir: out_dir.clone(),
+            val_ratio: 0.25,
+            max_sft: None,
+            max_domain_share: 0.60,
+            ko_min_ratio: 0.15,
+            tool_boost: 1.5,
+            seed: 42,
+        }).unwrap();
+
+        assert!(man.get("dedup_dropped").and_then(|x| x.as_usize()).unwrap_or(0) >= 1);
+        assert!(man.get("skew_capped").and_then(|x| x.as_usize()).unwrap_or(0) >= 1, "man={}", man.to_json());
+        assert_eq!(man.get("dpo_count").and_then(|x| x.as_usize()), Some(1), "expected cross-host DPO pair");
+        assert_eq!(man.get("hardneg_records").and_then(|x| x.as_usize()), Some(2), "expected deduped hardnegs");
+        let after = man.get("buckets_after").unwrap();
+        let tot_after = man.get("sft_train_count").and_then(|x| x.as_usize()).unwrap()
+            + man.get("sft_val_count").and_then(|x| x.as_usize()).unwrap();
+        let gen_after = after.get("general").and_then(|x| x.as_usize()).unwrap_or(0);
+        let tool_after = after.get("tool_use").and_then(|x| x.as_usize()).unwrap_or(0);
+        let ko_after = after.get("korean").and_then(|x| x.as_usize()).unwrap_or(0);
+        assert_eq!(tool_after, 2, "expected both flywheel + legacy tool_use kept");
+        assert_eq!(ko_after, 2, "expected both korean turns kept");
+        assert!((gen_after as f64) / (tot_after as f64) <= 0.65, "skew cap failed: {}/{}", gen_after, tot_after);
+
+        // Verify redaction and leak-free prefix split.
+        let train_txt = fs::read_to_string(out_dir.join("sft_train.jsonl")).unwrap();
+        let val_txt = fs::read_to_string(out_dir.join("sft_val.jsonl")).unwrap();
+        assert!(!train_txt.contains("secretPC") && !val_txt.contains("secretPC"));
+        assert!(!train_txt.contains(&fake_ip) && !val_txt.contains(&fake_ip));
+        let mut train_pks = std::collections::HashSet::new();
+        for ln in train_txt.lines().filter(|l| !l.trim().is_empty()) {
+            let v = json::parse(ln).unwrap();
+            train_pks.insert(v.get("pair_key").unwrap().as_str().unwrap().to_string());
+        }
+        for ln in val_txt.lines().filter(|l| !l.trim().is_empty()) {
+            let v = json::parse(ln).unwrap();
+            let pk = v.get("pair_key").unwrap().as_str().unwrap();
+            assert!(!train_pks.contains(pk), "prefix leak detected for {pk}");
+        }
+
+        // Verify merged vocab frequencies (token 5 summed 2+1=3).
+        let vf = load_vocab_freq(&out_dir.join("vocab_freq_merged.txt")).unwrap();
+        assert_eq!(vf[0], (5, 3));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

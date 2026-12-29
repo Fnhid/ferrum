@@ -537,6 +537,11 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 if let Some(ref fw) = state.flywheel {
                     root.insert("flywheel".to_string(), fw.status_json());
                 }
+                if let Some(ref lora) = state.model.gguf.lora {
+                    root.insert("lora_adapters".to_string(), lora.to_json_val());
+                } else {
+                    root.insert("lora_adapters".to_string(), json::Val::Arr(Vec::new()));
+                }
                 root.insert("ferrum_prefix_cache_hits".to_string(), json::Val::Num(state.prefix_cache_hits.load(Ordering::Relaxed) as f64));
                 root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
                 root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));

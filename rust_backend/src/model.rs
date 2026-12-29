@@ -171,6 +171,7 @@ pub struct LoadOptions {
     pub spec_ngram_fallback: bool,
     pub draft_model_path: Option<std::path::PathBuf>,
     pub mtp_patch_path: Option<std::path::PathBuf>,
+    pub lora_adapters: Vec<crate::lora::LoraSpec>,
     pub vram_reserve_mb: u64,
     pub preserve_thinking: bool,
 }
@@ -193,6 +194,7 @@ impl Default for LoadOptions {
             spec_ngram_fallback: false,
             draft_model_path: None,
             mtp_patch_path: None,
+            lora_adapters: Vec::new(),
             vram_reserve_mb: 512,
             preserve_thinking: true,
         }
@@ -1027,9 +1029,27 @@ impl Model {
                 opts.spec_type = SpecType::DraftMtp;
             }
         }
+        let tok = Tokenizer::from_gguf(&gguf_raw);
+        let cfg = ModelConfig::from_gguf(&gguf_raw, tok.vocab_size());
+        let mut lora_specs = opts.lora_adapters.clone();
+        if lora_specs.is_empty() {
+            if let Ok(env_l) = std::env::var("FERRUM_LORA") {
+                if !env_l.trim().is_empty() {
+                    lora_specs = crate::lora::parse_lora_env(&env_l)?;
+                }
+            }
+        }
+        if !lora_specs.is_empty() {
+            let ls = crate::lora::LoraSet::load(&lora_specs, &gguf_raw, &cfg)?;
+            eprintln!(
+                "ferrum: loaded {} LoRA adapter(s) ({} paired base target(s), fp={})",
+                ls.adapters.len(),
+                ls.cpu_pairs.len(),
+                ls.fingerprint
+            );
+            gguf_raw.lora = Some(Arc::new(ls));
+        }
         let gguf = Arc::new(gguf_raw);
-        let tok = Tokenizer::from_gguf(&gguf);
-        let cfg = ModelConfig::from_gguf(&gguf, tok.vocab_size());
         let model_alias = alias
             .or_else(|| gguf.get_str("general.name").map(|s| s.to_string()))
             .unwrap_or_else(|| {
@@ -1463,6 +1483,9 @@ impl Model {
         let raw = self.gguf.tensor_bytes(ti);
         let gbuf = self.gpu_bufs.get(name);
         self.engine.linear_forward(ti.qtype, raw, gbuf, cols, rows, &x[..cols], &mut out[..rows], None);
+        if let Some(ref lora) = self.gguf.lora {
+            lora.apply_cpu(name, &x[..cols], &mut out[..rows]);
+        }
         true
     }
 
@@ -1765,8 +1788,12 @@ impl Model {
         let kv_row_bytes = crate::kv_cache::kv_row_bytes(kv_mode, self.cfg.n_kv_heads, self.cfg.head_dim);
         crate::ram_cache::RamFingerprint {
             model_tag: format!(
-                "{}:{}:{}:{}",
-                self.cfg.arch_str, self.model_alias, self.cfg.vocab_size, self.cfg.n_embd
+                "{}:{}:{}:{}:{}",
+                self.cfg.arch_str,
+                self.model_alias,
+                self.cfg.vocab_size,
+                self.cfg.n_embd,
+                self.gguf.lora.as_ref().map(|l| l.fingerprint.as_str()).unwrap_or("")
             ),
             n_layers: total_layers,
             n_kv_heads: self.cfg.n_kv_heads,
@@ -4426,6 +4453,9 @@ impl Model {
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
         if !self.linear("output.weight", xn, &mut logits) {
             self.linear("token_embd.weight", xn, &mut logits);
+            if let Some(ref lora) = self.gguf.lora {
+                lora.apply_cpu("output.weight", xn, &mut logits);
+            }
         }
         let scale = self.cfg.logit_scale;
         let cap = self.cfg.final_logit_softcap;
@@ -6164,5 +6194,478 @@ pub mod tests {
         let res_den = std::panic::catch_unwind(|| v020_check_cpu_single_tp2_pp2(&p_den, &[3, 1, 7, 2, 5]));
         let _ = std::fs::remove_file(&p_den);
         res_den.unwrap();
+    }
+
+    fn v021_merge_delta(w: &mut [f32], cols: usize, rows: usize, a: &[f32], b: &[f32], rank: usize, scale: f32) {
+        for r in 0..rows {
+            for c in 0..cols {
+                let mut acc = 0.0f32;
+                for k in 0..rank {
+                    acc += b[r * rank + k] * a[k * cols + c];
+                }
+                w[r * cols + c] += scale * acc;
+            }
+        }
+    }
+
+    fn v021_check_lora_parity(
+        base_path: &Path,
+        merged_path: &Path,
+        specs: Vec<crate::lora::LoraSpec>,
+        seq: &[u32],
+    ) {
+        assert!(seq.len() >= 5);
+        // 1. Analytically merged CPU baseline
+        let m_merged = Model::load(merged_path, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+        let mut pool_mg = m_merged.new_kv_pool();
+        let (sm, _, _) = pool_mg.acquire_slot(seq).unwrap();
+        let mg_pre = m_merged.eval_tokens(&mut pool_mg.slots[sm], &seq[..4]);
+        let mg_dec = m_merged.forward_token(&mut pool_mg.slots[sm], seq[4], 4);
+
+        // 2. Base + LoRA on CPU
+        let mut cpu_opts = LoadOptions::default();
+        cpu_opts.lora_adapters = specs.clone();
+        let m_cpu = Model::load(base_path, HybridEngine::init(BackendChoice::Cpu, None, 1, None), cpu_opts, None).unwrap();
+        let mut pool_c = m_cpu.new_kv_pool();
+        let (sc, _, _) = pool_c.acquire_slot(seq).unwrap();
+        let c_pre = m_cpu.eval_tokens(&mut pool_c.slots[sc], &seq[..4]);
+        let c_dec = m_cpu.forward_token(&mut pool_c.slots[sc], seq[4], 4);
+
+        let d_mc_p = mg_pre.iter().zip(c_pre.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_mc_d = mg_dec.iter().zip(c_dec.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(d_mc_p < 1e-4, "merged vs CPU+LoRA prefill diff={d_mc_p} arch={:?}", m_cpu.cfg.arch);
+        assert!(d_mc_d < 1e-4, "merged vs CPU+LoRA decode diff={d_mc_d} arch={:?}", m_cpu.cfg.arch);
+
+        // 3. Single-GPU, PP=2, TP=2
+        let eng_gpu = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+        if eng_gpu.gpu.is_none() {
+            return;
+        }
+        let mut gpu_opts = LoadOptions::default();
+        gpu_opts.n_slots = 1;
+        gpu_opts.unified_kv = true;
+        gpu_opts.n_ctx = 128;
+        gpu_opts.lora_adapters = specs;
+        let m_gpu = Model::load(base_path, eng_gpu, gpu_opts, None).unwrap();
+        assert!(m_gpu.has_gpu_stream(), "expected gpu_stream for {:?}", m_gpu.cfg.arch);
+        let mut pool_g = m_gpu.new_kv_pool();
+        let (sg, r0, _) = pool_g.acquire_slot(seq).unwrap();
+        m_gpu.notify_slot_acquired(sg, r0);
+        let g_pre = m_gpu.eval_tokens(&mut pool_g.slots[sg], &seq[..4]);
+        let g_dec = m_gpu.forward_token(&mut pool_g.slots[sg], seq[4], 4);
+        let d_gp = c_pre.iter().zip(g_pre.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let d_gd = c_dec.iter().zip(g_dec.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let cpu_gpu_tol = 1e-3;
+        assert!(d_gp < cpu_gpu_tol, "single-GPU+LoRA prefill diff={d_gp} tol={cpu_gpu_tol}");
+        assert!(d_gd < cpu_gpu_tol, "single-GPU+LoRA decode diff={d_gd} tol={cpu_gpu_tol}");
+
+        let d = m_cpu.cfg.n_embd;
+        let mut emb4 = vec![0.0f32; 4 * d];
+        for (i, &t) in seq[..4].iter().enumerate() {
+            m_cpu.embed_row(t, &mut emb4[i * d..(i + 1) * d]);
+        }
+        let mut emb1 = vec![0.0f32; d];
+        m_cpu.embed_row(seq[4], &mut emb1);
+
+        let eng_dual = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+        let dev0 = eng_dual.gpu.as_ref().unwrap().as_stream_device().unwrap();
+        let dev1 = eng_dual.gpu_peer.as_ref().unwrap_or(eng_dual.gpu.as_ref().unwrap()).as_stream_device().unwrap();
+        for (label, mode) in [("PP=2", MultiGpuMode::Pp), ("TP=2", MultiGpuMode::Tp)] {
+            let mut dual = DualStreamPlan::try_build_with_split(
+                dev0, dev1, &m_cpu.gguf, &m_cpu.cfg,
+                1, 128, 128, true, KvQuant::F16, KvQuant::F16, 64, 0, mode, None,
+            ).unwrap_or_else(|e| panic!("{label}+LoRA build failed for {:?}: {e}", m_cpu.cfg.arch));
+            dual.on_slot_acquired(0, 0);
+            let out_pre = dual.forward_trunk_batch(dev0, dev1, 0, 0, 4, &emb4, &[], -1, -1, false, LogitMode::Full, true, false, true).unwrap();
+            let out_dec = dual.forward_trunk_batch(dev0, dev1, 0, 4, 1, &emb1, &[], -1, -1, false, LogitMode::Full, true, false, true).unwrap();
+            let dg_pre = g_pre.iter().zip(out_pre.logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let dg_dec = g_dec.iter().zip(out_dec.logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d_pre = c_pre.iter().zip(out_pre.logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d_dec = c_dec.iter().zip(out_dec.logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            dual.free_all(dev0, dev1);
+            if mode == MultiGpuMode::Pp {
+                assert!(dg_pre < 1e-4, "{label}+LoRA vs single-GPU prefill diff={dg_pre}");
+                assert!(dg_dec < 1e-4, "{label}+LoRA vs single-GPU decode diff={dg_dec}");
+                assert!(d_pre < cpu_gpu_tol, "{label}+LoRA vs CPU prefill diff={d_pre}");
+                assert!(d_dec < cpu_gpu_tol, "{label}+LoRA vs CPU decode diff={d_dec}");
+            } else {
+                let tp_tol = 4e-3;
+                assert!(dg_pre < tp_tol, "{label}+LoRA vs single-GPU prefill diff={dg_pre} tol={tp_tol}");
+                assert!(dg_dec < tp_tol, "{label}+LoRA vs single-GPU decode diff={dg_dec} tol={tp_tol}");
+                assert!(d_pre < tp_tol, "{label}+LoRA vs CPU prefill diff={d_pre} tol={tp_tol}");
+                assert!(d_dec < tp_tol, "{label}+LoRA vs CPU decode diff={d_dec} tol={tp_tol}");
+            }
+        }
+    }
+
+    #[test]
+    fn v021_lora_multi_adapter_cpu_gpu_pp2_tp2_and_merged_parity() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v021_lora_std_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (vocab, embd, ff, n_heads, n_kv, hd) = (16usize, 64usize, 64usize, 4usize, 2usize, 16usize);
+        let q_d = n_heads * hd;
+        let kv_d = n_kv * hd;
+        let mut rng = 0x2121_5566u32;
+        let mut rf = |sc: f32| -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * sc
+        };
+        let ones = vec![1.0f32; embd];
+        let tok_emb: Vec<f32> = (0..vocab * embd).map(|_| rf(0.2)).collect();
+        let w_out: Vec<f32> = (0..vocab * embd).map(|_| rf(0.15)).collect();
+        let qkv0: Vec<f32> = (0..(q_d + 2 * kv_d) * embd).map(|_| rf(0.08)).collect();
+        let wo0: Vec<f32> = (0..embd * q_d).map(|_| rf(0.08)).collect();
+        let fg0: Vec<f32> = (0..ff * embd).map(|_| rf(0.08)).collect();
+        let fu0: Vec<f32> = (0..ff * embd).map(|_| rf(0.08)).collect();
+        let fd0: Vec<f32> = (0..embd * ff).map(|_| rf(0.08)).collect();
+        let q1: Vec<f32> = (0..q_d * embd).map(|_| rf(0.08)).collect();
+        let k1: Vec<f32> = (0..kv_d * embd).map(|_| rf(0.08)).collect();
+        let v1: Vec<f32> = (0..kv_d * embd).map(|_| rf(0.08)).collect();
+        let wo1: Vec<f32> = (0..embd * q_d).map(|_| rf(0.08)).collect();
+        let fg1: Vec<f32> = (0..ff * embd).map(|_| rf(0.08)).collect();
+        let fu1: Vec<f32> = (0..ff * embd).map(|_| rf(0.08)).collect();
+        let fd1: Vec<f32> = (0..embd * ff).map(|_| rf(0.08)).collect();
+
+        // Adapter 1 (alpha=4.0, rank=2 => eff_scale=2.0)
+        let r1 = 2usize;
+        let s1 = 4.0f32 / r1 as f32;
+        let a1_q0: Vec<f32> = (0..r1 * embd).map(|_| rf(0.25)).collect();
+        let b1_q0: Vec<f32> = (0..q_d * r1).map(|_| rf(0.25)).collect();
+        let a1_o0: Vec<f32> = (0..r1 * q_d).map(|_| rf(0.25)).collect();
+        let b1_o0: Vec<f32> = (0..embd * r1).map(|_| rf(0.25)).collect();
+        let a1_g1: Vec<f32> = (0..r1 * embd).map(|_| rf(0.25)).collect();
+        let b1_g1: Vec<f32> = (0..ff * r1).map(|_| rf(0.25)).collect();
+        let a1_d1: Vec<f32> = (0..r1 * ff).map(|_| rf(0.25)).collect();
+        let b1_d1: Vec<f32> = (0..embd * r1).map(|_| rf(0.25)).collect();
+        let a1_out: Vec<f32> = (0..r1 * embd).map(|_| rf(0.25)).collect();
+        let b1_out: Vec<f32> = (0..vocab * r1).map(|_| rf(0.25)).collect();
+
+        // Adapter 2 (ferrum.lora.scale=1.0, rank=3, scale_override=0.5 => eff_scale=0.5)
+        let r2 = 3usize;
+        let s2 = 0.5f32;
+        let a2_q0: Vec<f32> = (0..r2 * embd).map(|_| rf(0.25)).collect();
+        let b2_q0: Vec<f32> = (0..q_d * r2).map(|_| rf(0.25)).collect();
+        let a2_k0: Vec<f32> = (0..r2 * embd).map(|_| rf(0.25)).collect();
+        let b2_k0: Vec<f32> = (0..kv_d * r2).map(|_| rf(0.25)).collect();
+        let a2_u1: Vec<f32> = (0..r2 * embd).map(|_| rf(0.25)).collect();
+        let b2_u1: Vec<f32> = (0..ff * r2).map(|_| rf(0.25)).collect();
+        let a2_out: Vec<f32> = (0..r2 * embd).map(|_| rf(0.25)).collect();
+        let b2_out: Vec<f32> = (0..vocab * r2).map(|_| rf(0.25)).collect();
+
+        let mk_glm4 = |qkv0: &[f32], wo0: &[f32], fg1: &[f32], fu1: &[f32], fd1: &[f32], w_out: &[f32]| -> Vec<u8> {
+            let toks: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("t{i}"))).collect();
+            GgufBuilder::new()
+                .kv_str("general.architecture", "glm4")
+                .kv_str("general.name", "mini-glm4-lora-v021")
+                .kv_u32("glm4.embedding_length", embd as u32)
+                .kv_u32("glm4.block_count", 2)
+                .kv_u32("glm4.attention.head_count", n_heads as u32)
+                .kv_u32("glm4.attention.head_count_kv", n_kv as u32)
+                .kv_u32("glm4.attention.key_length", hd as u32)
+                .kv_u32("glm4.feed_forward_length", ff as u32)
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", toks)
+                .kv_u32("tokenizer.ggml.eos_token_id", 1)
+                .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+                .tensor_f32("output_norm.weight", vec![embd], &ones)
+                .tensor_f32("output.weight", vec![embd, vocab], w_out)
+                .tensor_f32("blk.0.attn_norm.weight", vec![embd], &ones)
+                .tensor_f32("blk.0.attn_qkv.weight", vec![embd, q_d + 2 * kv_d], qkv0)
+                .tensor_f32("blk.0.attn_output.weight", vec![q_d, embd], wo0)
+                .tensor_f32("blk.0.ffn_norm.weight", vec![embd], &ones)
+                .tensor_f32("blk.0.ffn_gate.weight", vec![embd, ff], &fg0)
+                .tensor_f32("blk.0.ffn_up.weight", vec![embd, ff], &fu0)
+                .tensor_f32("blk.0.ffn_down.weight", vec![ff, embd], &fd0)
+                .tensor_f32("blk.1.attn_norm.weight", vec![embd], &ones)
+                .tensor_f32("blk.1.attn_q.weight", vec![embd, q_d], &q1)
+                .tensor_f32("blk.1.attn_k.weight", vec![embd, kv_d], &k1)
+                .tensor_f32("blk.1.attn_v.weight", vec![embd, kv_d], &v1)
+                .tensor_f32("blk.1.attn_output.weight", vec![q_d, embd], &wo1)
+                .tensor_f32("blk.1.ffn_norm.weight", vec![embd], &ones)
+                .tensor_f32("blk.1.ffn_gate.weight", vec![embd, ff], fg1)
+                .tensor_f32("blk.1.ffn_up.weight", vec![embd, ff], fu1)
+                .tensor_f32("blk.1.ffn_down.weight", vec![ff, embd], fd1)
+                .build()
+        };
+
+        let mut qkv0_m = qkv0.clone();
+        v021_merge_delta(&mut qkv0_m[0..q_d * embd], embd, q_d, &a1_q0, &b1_q0, r1, s1);
+        v021_merge_delta(&mut qkv0_m[0..q_d * embd], embd, q_d, &a2_q0, &b2_q0, r2, s2);
+        v021_merge_delta(&mut qkv0_m[q_d * embd..(q_d + kv_d) * embd], embd, kv_d, &a2_k0, &b2_k0, r2, s2);
+        let mut wo0_m = wo0.clone();
+        v021_merge_delta(&mut wo0_m, q_d, embd, &a1_o0, &b1_o0, r1, s1);
+        let mut fg1_m = fg1.clone();
+        v021_merge_delta(&mut fg1_m, embd, ff, &a1_g1, &b1_g1, r1, s1);
+        let mut fu1_m = fu1.clone();
+        v021_merge_delta(&mut fu1_m, embd, ff, &a2_u1, &b2_u1, r2, s2);
+        let mut fd1_m = fd1.clone();
+        v021_merge_delta(&mut fd1_m, ff, embd, &a1_d1, &b1_d1, r1, s1);
+        let mut w_out_m = w_out.clone();
+        v021_merge_delta(&mut w_out_m, embd, vocab, &a1_out, &b1_out, r1, s1);
+        v021_merge_delta(&mut w_out_m, embd, vocab, &a2_out, &b2_out, r2, s2);
+
+        let base_p = dir.join("base.gguf");
+        let merged_p = dir.join("merged.gguf");
+        let l1_p = dir.join("lora1.gguf");
+        let l2_p = dir.join("lora2.gguf");
+        std::fs::write(&base_p, mk_glm4(&qkv0, &wo0, &fg1, &fu1, &fd1, &w_out)).unwrap();
+        std::fs::write(&merged_p, mk_glm4(&qkv0_m, &wo0_m, &fg1_m, &fu1_m, &fd1_m, &w_out_m)).unwrap();
+        std::fs::write(
+            &l1_p,
+            GgufBuilder::new()
+                .kv_str("general.type", "adapter")
+                .kv_f32("adapter.lora.alpha", 4.0)
+                .tensor_f32("blk.0.attn_q.lora_a", vec![embd, r1], &a1_q0)
+                .tensor_f32("blk.0.attn_q.lora_b", vec![r1, q_d], &b1_q0)
+                .tensor_f32("blk.0.attn_output.weight.lora_a", vec![q_d, r1], &a1_o0)
+                .tensor_f32("blk.0.attn_output.weight.lora_b", vec![r1, embd], &b1_o0)
+                .tensor_f32("blk.1.ffn_gate.lora_A.weight", vec![embd, r1], &a1_g1)
+                .tensor_f32("blk.1.ffn_gate.lora_B.weight", vec![r1, ff], &b1_g1)
+                .tensor_f32("blk.1.ffn_down.weight.lora_a.weight", vec![ff, r1], &a1_d1)
+                .tensor_f32("blk.1.ffn_down.weight.lora_b.weight", vec![r1, embd], &b1_d1)
+                .tensor_f32("output.weight.lora_a", vec![embd, r1], &a1_out)
+                .tensor_f32("output.weight.lora_b", vec![r1, vocab], &b1_out)
+                .build(),
+        ).unwrap();
+        std::fs::write(
+            &l2_p,
+            GgufBuilder::new()
+                .kv_str("general.type", "adapter")
+                .kv_f32("ferrum.lora.scale", 1.0)
+                .tensor_f32("blk.0.attn_q.lora_a", vec![embd, r2], &a2_q0)
+                .tensor_f32("blk.0.attn_q.lora_b", vec![r2, q_d], &b2_q0)
+                .tensor_f32("blk.0.attn_k.lora_a", vec![embd, r2], &a2_k0)
+                .tensor_f32("blk.0.attn_k.lora_b", vec![r2, kv_d], &b2_k0)
+                .tensor_f32("blk.1.ffn_up.lora_a", vec![embd, r2], &a2_u1)
+                .tensor_f32("blk.1.ffn_up.lora_b", vec![r2, ff], &b2_u1)
+                .tensor_f32("output.weight.lora_a", vec![embd, r2], &a2_out)
+                .tensor_f32("output.weight.lora_b", vec![r2, vocab], &b2_out)
+                .build(),
+        ).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            v021_check_lora_parity(
+                &base_p,
+                &merged_p,
+                vec![
+                    crate::lora::LoraSpec { path: l1_p, scale_override: None },
+                    crate::lora::LoraSpec { path: l2_p, scale_override: Some(0.5) },
+                ],
+                &[2, 5, 1, 7, 3],
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn v021_qwen4_lora_deltanet_attn_shexp_parity() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v021_lora_q4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (vocab, embd, hc, lr, n_heads, n_kv, head_dim, nk, nv, hd_s, n_exp, top_k, ff, ff_sh) =
+            (16usize, 64usize, 2usize, 16usize, 4usize, 2usize, 16usize, 4usize, 8usize, 128usize, 4usize, 2usize, 32usize, 32usize);
+        let qk_dim = nk * hd_s;
+        let v_dim = nv * hd_s;
+        let conv_dim = 2 * qk_dim + v_dim;
+        let mixed_rows = conv_dim + v_dim;
+        let q_d = n_heads * head_dim;
+        let q1_rows = q_d * 2;
+        let kv_d = n_kv * head_dim;
+        let mut rng = 0x4040_7788u32;
+        let mut rf = |sc: f32| -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * sc
+        };
+        let ones = |n: usize| vec![1.0f32; n];
+        let tok_emb: Vec<f32> = (0..vocab * embd).map(|_| rf(0.2)).collect();
+        let w_out: Vec<f32> = (0..vocab * embd).map(|_| rf(0.12)).collect();
+        let di_w: Vec<f32> = (0..embd * hc * (lr + hc)).map(|_| rf(0.08)).collect();
+        let out_hc_d: Vec<f32> = (0..embd * hc * lr).map(|_| rf(0.08)).collect();
+        let up_w: Vec<f32> = (0..lr * embd * hc).map(|_| rf(0.08)).collect();
+        let dn_qkvg: Vec<f32> = (0..mixed_rows * embd).map(|_| rf(0.08)).collect();
+        let dn_ba: Vec<f32> = (0..(nv * 2) * embd).map(|_| rf(0.08)).collect();
+        let dn_conv: Vec<f32> = (0..conv_dim * 4).map(|_| rf(0.08)).collect();
+        let dn_out: Vec<f32> = (0..embd * v_dim).map(|_| rf(0.08)).collect();
+        let ssm_a = vec![-0.5f32; nv];
+        let ssm_dt = vec![0.1f32; nv];
+        let router: Vec<f32> = (0..n_exp * embd).map(|_| rf(0.08)).collect();
+        let exps_gu: Vec<f32> = (0..n_exp * ff * embd).map(|_| rf(0.08)).collect();
+        let exps_d: Vec<f32> = (0..n_exp * embd * ff).map(|_| rf(0.08)).collect();
+        let sh_g: Vec<f32> = (0..ff_sh * embd).map(|_| rf(0.08)).collect();
+        let sh_u: Vec<f32> = (0..ff_sh * embd).map(|_| rf(0.08)).collect();
+        let sh_d: Vec<f32> = (0..embd * ff_sh).map(|_| rf(0.08)).collect();
+        let sh_ginp: Vec<f32> = (0..embd).map(|_| rf(0.08)).collect();
+        let q1: Vec<f32> = (0..q1_rows * embd).map(|_| rf(0.08)).collect();
+        let k1: Vec<f32> = (0..kv_d * embd).map(|_| rf(0.08)).collect();
+        let v1: Vec<f32> = (0..kv_d * embd).map(|_| rf(0.08)).collect();
+        let wo1: Vec<f32> = (0..embd * q_d).map(|_| rf(0.08)).collect();
+
+        let r = 2usize;
+        let alpha = 2.0f32;
+        let sc = alpha / r as f32;
+        let a_qkvg: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_qkvg: Vec<f32> = (0..mixed_rows * r).map(|_| rf(0.2)).collect();
+        let a_ba: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_ba: Vec<f32> = (0..(nv * 2) * r).map(|_| rf(0.2)).collect();
+        let a_dno: Vec<f32> = (0..r * v_dim).map(|_| rf(0.2)).collect();
+        let b_dno: Vec<f32> = (0..embd * r).map(|_| rf(0.2)).collect();
+        let a_rt: Vec<f32> = (0..r * embd).map(|_| rf(0.05)).collect();
+        let b_rt: Vec<f32> = (0..n_exp * r).map(|_| rf(0.05)).collect();
+        let a_shg: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_shg: Vec<f32> = (0..ff_sh * r).map(|_| rf(0.2)).collect();
+        let a_shu: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_shu: Vec<f32> = (0..ff_sh * r).map(|_| rf(0.2)).collect();
+        let a_shd: Vec<f32> = (0..r * ff_sh).map(|_| rf(0.2)).collect();
+        let b_shd: Vec<f32> = (0..embd * r).map(|_| rf(0.2)).collect();
+        let a_q1: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_q1: Vec<f32> = (0..q1_rows * r).map(|_| rf(0.2)).collect();
+        let a_k1: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_k1: Vec<f32> = (0..kv_d * r).map(|_| rf(0.2)).collect();
+        let a_v1: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_v1: Vec<f32> = (0..kv_d * r).map(|_| rf(0.2)).collect();
+        let a_o1: Vec<f32> = (0..r * q_d).map(|_| rf(0.2)).collect();
+        let b_o1: Vec<f32> = (0..embd * r).map(|_| rf(0.2)).collect();
+        let a_out: Vec<f32> = (0..r * embd).map(|_| rf(0.2)).collect();
+        let b_out: Vec<f32> = (0..vocab * r).map(|_| rf(0.2)).collect();
+
+        #[allow(clippy::too_many_arguments)]
+        let mk_q4 = |dn_qkvg: &[f32], dn_ba: &[f32], dn_out: &[f32], router0: &[f32], sh_g: &[f32], sh_u: &[f32], sh_d: &[f32], q1: &[f32], k1: &[f32], v1: &[f32], wo1: &[f32], w_out: &[f32]| -> Vec<u8> {
+            let toks: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("q{i}"))).collect();
+            GgufBuilder::new()
+                .kv_str("general.architecture", "qwen4exp")
+                .kv_str("general.name", "mini-qwen4-lora-v021")
+                .kv_u32("qwen4exp.embedding_length", embd as u32)
+                .kv_u32("qwen4exp.block_count", 2)
+                .kv_u32("qwen4exp.full_attention_interval", 2)
+                .kv_arr("qwen4exp.attention.recurrent_layers", vec![GgufValue::Bool(true), GgufValue::Bool(false)])
+                .kv_u32("qwen4exp.hyper_connection.count", hc as u32)
+                .kv_u32("qwen4exp.hyper_connection.low_rank", lr as u32)
+                .kv_u32("qwen4exp.attention.head_count", n_heads as u32)
+                .kv_u32("qwen4exp.attention.head_count_kv", n_kv as u32)
+                .kv_u32("qwen4exp.attention.key_length", head_dim as u32)
+                .kv_u32("qwen4exp.rope.dimension_count", head_dim as u32)
+                .kv_u32("qwen4exp.ssm.conv_kernel", 4)
+                .kv_u32("qwen4exp.ssm.state_size", hd_s as u32)
+                .kv_u32("qwen4exp.ssm.group_count", nk as u32)
+                .kv_u32("qwen4exp.ssm.time_step_rank", nv as u32)
+                .kv_u32("qwen4exp.ssm.inner_size", v_dim as u32)
+                .kv_u32("qwen4exp.expert_count", n_exp as u32)
+                .kv_u32("qwen4exp.expert_used_count", top_k as u32)
+                .kv_u32("qwen4exp.expert_feed_forward_length", ff as u32)
+                .kv_u32("qwen4exp.expert_shared_feed_forward_length", ff_sh as u32)
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", toks)
+                .kv_u32("tokenizer.ggml.eos_token_id", 0)
+                .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+                .tensor_f32("output_hc_norm.weight", vec![embd * hc], &ones(embd * hc))
+                .tensor_f32("output_hc_down.weight", vec![embd * hc, lr], &out_hc_d)
+                .tensor_f32("output_hc_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("output.weight", vec![embd, vocab], w_out)
+                // Layer 0: Gated DeltaNet + MoE + shared expert
+                .tensor_f32("blk.0.hc_attn_norm.weight", vec![embd * hc], &ones(embd * hc))
+                .tensor_f32("blk.0.hc_attn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.0.hc_attn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.0.attn_qkv_gate.weight", vec![embd, mixed_rows], dn_qkvg)
+                .tensor_f32("blk.0.ssm_beta_alpha.weight", vec![embd, nv * 2], dn_ba)
+                .tensor_f32("blk.0.ssm_conv1d.weight", vec![4, conv_dim], &dn_conv)
+                .tensor_f32("blk.0.ssm_a", vec![nv], &ssm_a)
+                .tensor_f32("blk.0.ssm_dt.bias", vec![nv], &ssm_dt)
+                .tensor_f32("blk.0.ssm_norm.weight", vec![hd_s], &ones(hd_s))
+                .tensor_f32("blk.0.ssm_out.weight", vec![v_dim, embd], dn_out)
+                .tensor_f32("blk.0.hc_ffn_norm.weight", vec![embd * hc], &ones(embd * hc))
+                .tensor_f32("blk.0.hc_ffn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.0.hc_ffn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.0.ffn_gate_inp.weight", vec![embd, n_exp], router0)
+                .tensor_f32("blk.0.ffn_gate_exps.weight", vec![embd, ff, n_exp], &exps_gu)
+                .tensor_f32("blk.0.ffn_up_exps.weight", vec![embd, ff, n_exp], &exps_gu)
+                .tensor_f32("blk.0.ffn_down_exps.weight", vec![ff, embd, n_exp], &exps_d)
+                .tensor_f32("blk.0.ffn_gate_shexp.weight", vec![embd, ff_sh], sh_g)
+                .tensor_f32("blk.0.ffn_up_shexp.weight", vec![embd, ff_sh], sh_u)
+                .tensor_f32("blk.0.ffn_down_shexp.weight", vec![ff_sh, embd], sh_d)
+                .tensor_f32("blk.0.ffn_gate_inp_shexp.weight", vec![embd], &sh_ginp)
+                // Layer 1: Full Attn + MoE
+                .tensor_f32("blk.1.hc_attn_norm.weight", vec![embd * hc], &ones(embd * hc))
+                .tensor_f32("blk.1.hc_attn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.1.hc_attn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.1.attn_q.weight", vec![embd, q1_rows], q1)
+                .tensor_f32("blk.1.attn_k.weight", vec![embd, kv_d], k1)
+                .tensor_f32("blk.1.attn_v.weight", vec![embd, kv_d], v1)
+                .tensor_f32("blk.1.attn_output.weight", vec![q_d, embd], wo1)
+                .tensor_f32("blk.1.attn_q_norm.weight", vec![head_dim], &ones(head_dim))
+                .tensor_f32("blk.1.attn_k_norm.weight", vec![head_dim], &ones(head_dim))
+                .tensor_f32("blk.1.hc_ffn_norm.weight", vec![embd * hc], &ones(embd * hc))
+                .tensor_f32("blk.1.hc_ffn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.1.hc_ffn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.1.ffn_gate_inp.weight", vec![embd, n_exp], &router)
+                .tensor_f32("blk.1.ffn_gate_exps.weight", vec![embd, ff, n_exp], &exps_gu)
+                .tensor_f32("blk.1.ffn_up_exps.weight", vec![embd, ff, n_exp], &exps_gu)
+                .tensor_f32("blk.1.ffn_down_exps.weight", vec![ff, embd, n_exp], &exps_d)
+                .build()
+        };
+
+        let mut dn_qkvg_m = dn_qkvg.clone(); v021_merge_delta(&mut dn_qkvg_m, embd, mixed_rows, &a_qkvg, &b_qkvg, r, sc);
+        let mut dn_ba_m = dn_ba.clone(); v021_merge_delta(&mut dn_ba_m, embd, nv * 2, &a_ba, &b_ba, r, sc);
+        let mut dn_out_m = dn_out.clone(); v021_merge_delta(&mut dn_out_m, v_dim, embd, &a_dno, &b_dno, r, sc);
+        let mut rt_m = router.clone(); v021_merge_delta(&mut rt_m, embd, n_exp, &a_rt, &b_rt, r, sc);
+        let mut shg_m = sh_g.clone(); v021_merge_delta(&mut shg_m, embd, ff_sh, &a_shg, &b_shg, r, sc);
+        let mut shu_m = sh_u.clone(); v021_merge_delta(&mut shu_m, embd, ff_sh, &a_shu, &b_shu, r, sc);
+        let mut shd_m = sh_d.clone(); v021_merge_delta(&mut shd_m, ff_sh, embd, &a_shd, &b_shd, r, sc);
+        let mut q1_m = q1.clone(); v021_merge_delta(&mut q1_m, embd, q1_rows, &a_q1, &b_q1, r, sc);
+        let mut k1_m = k1.clone(); v021_merge_delta(&mut k1_m, embd, kv_d, &a_k1, &b_k1, r, sc);
+        let mut v1_m = v1.clone(); v021_merge_delta(&mut v1_m, embd, kv_d, &a_v1, &b_v1, r, sc);
+        let mut wo1_m = wo1.clone(); v021_merge_delta(&mut wo1_m, q_d, embd, &a_o1, &b_o1, r, sc);
+        let mut wo_m = w_out.clone(); v021_merge_delta(&mut wo_m, embd, vocab, &a_out, &b_out, r, sc);
+
+        let base_p = dir.join("base_q4.gguf");
+        let merged_p = dir.join("merged_q4.gguf");
+        let lora_p = dir.join("lora_q4.gguf");
+        std::fs::write(&base_p, mk_q4(&dn_qkvg, &dn_ba, &dn_out, &router, &sh_g, &sh_u, &sh_d, &q1, &k1, &v1, &wo1, &w_out)).unwrap();
+        std::fs::write(&merged_p, mk_q4(&dn_qkvg_m, &dn_ba_m, &dn_out_m, &rt_m, &shg_m, &shu_m, &shd_m, &q1_m, &k1_m, &v1_m, &wo1_m, &wo_m)).unwrap();
+        std::fs::write(
+            &lora_p,
+            GgufBuilder::new()
+                .kv_str("general.type", "adapter")
+                .kv_f32("adapter.lora.alpha", alpha)
+                .tensor_f32("blk.0.attn_qkv_gate.lora_a", vec![embd, r], &a_qkvg)
+                .tensor_f32("blk.0.attn_qkv_gate.lora_b", vec![r, mixed_rows], &b_qkvg)
+                .tensor_f32("blk.0.ssm_beta_alpha.lora_a", vec![embd, r], &a_ba)
+                .tensor_f32("blk.0.ssm_beta_alpha.lora_b", vec![r, nv * 2], &b_ba)
+                .tensor_f32("blk.0.ssm_out.lora_a", vec![v_dim, r], &a_dno)
+                .tensor_f32("blk.0.ssm_out.lora_b", vec![r, embd], &b_dno)
+                .tensor_f32("blk.0.ffn_gate_inp.lora_a", vec![embd, r], &a_rt)
+                .tensor_f32("blk.0.ffn_gate_inp.lora_b", vec![r, n_exp], &b_rt)
+                .tensor_f32("blk.0.ffn_gate_shexp.lora_a", vec![embd, r], &a_shg)
+                .tensor_f32("blk.0.ffn_gate_shexp.lora_b", vec![r, ff_sh], &b_shg)
+                .tensor_f32("blk.0.ffn_up_shexp.lora_a", vec![embd, r], &a_shu)
+                .tensor_f32("blk.0.ffn_up_shexp.lora_b", vec![r, ff_sh], &b_shu)
+                .tensor_f32("blk.0.ffn_down_shexp.lora_a", vec![ff_sh, r], &a_shd)
+                .tensor_f32("blk.0.ffn_down_shexp.lora_b", vec![r, embd], &b_shd)
+                .tensor_f32("blk.1.attn_q.lora_a", vec![embd, r], &a_q1)
+                .tensor_f32("blk.1.attn_q.lora_b", vec![r, q1_rows], &b_q1)
+                .tensor_f32("blk.1.attn_k.lora_a", vec![embd, r], &a_k1)
+                .tensor_f32("blk.1.attn_k.lora_b", vec![r, kv_d], &b_k1)
+                .tensor_f32("blk.1.attn_v.lora_a", vec![embd, r], &a_v1)
+                .tensor_f32("blk.1.attn_v.lora_b", vec![r, kv_d], &b_v1)
+                .tensor_f32("blk.1.attn_output.lora_a", vec![q_d, r], &a_o1)
+                .tensor_f32("blk.1.attn_output.lora_b", vec![r, embd], &b_o1)
+                .tensor_f32("output.weight.lora_a", vec![embd, r], &a_out)
+                .tensor_f32("output.weight.lora_b", vec![r, vocab], &b_out)
+                .build(),
+        ).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            v021_check_lora_parity(
+                &base_p,
+                &merged_p,
+                vec![crate::lora::LoraSpec { path: lora_p, scale_override: None }],
+                &[1, 3, 2, 6, 4],
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
     }
 }

@@ -8211,6 +8211,59 @@ extern "C" __global__ void vec_scale_scalar_k(
     if (i < n && scale_ptr) x[i] *= scale_ptr[0];
 }
 
+extern "C" __global__ void lora_down_f32_k(
+    const float* __restrict__ a_w,
+    const float* __restrict__ x,
+    float* __restrict__ h,
+    int cols, int rank, int b_cnt
+) {
+    int k = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
+    int b = (int)blockIdx.y;
+    if (k >= rank || b >= b_cnt) return;
+    int lane = (int)threadIdx.x & 31;
+    const float* ar = a_w + (size_t)k * cols;
+    const float* xr = x + (size_t)b * cols;
+    float acc = 0.0f;
+    for (int i = lane; i < cols; i += 32) {
+        acc += ar[i] * xr[i];
+    }
+    acc = warp_sum_all(acc);
+    if (lane == 0) {
+        h[(size_t)b * rank + k] = acc;
+    }
+}
+
+extern "C" __global__ void lora_up_add_f32_k(
+    const float* __restrict__ b_w,
+    const float* __restrict__ h,
+    float* __restrict__ y,
+    int rank, int rows, int out_stride, int b_cnt
+) {
+    int b = (int)blockIdx.y;
+    if (b >= b_cnt) return;
+    int row = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    __shared__ float hs[256];
+    float acc = 0.0f;
+    const float* hb = h + (size_t)b * rank;
+    const float* br = (row < rows) ? (b_w + (size_t)row * rank) : nullptr;
+    for (int k0 = 0; k0 < rank; k0 += 256) {
+        int k = k0 + (int)threadIdx.x;
+        if (k < rank) hs[threadIdx.x] = hb[k];
+        __syncthreads();
+        if (br) {
+            int lim = rank - k0;
+            if (lim > 256) lim = 256;
+            for (int j = 0; j < lim; ++j) {
+                acc += br[k0 + j] * hs[j];
+            }
+        }
+        __syncthreads();
+    }
+    if (row < rows) {
+        y[(size_t)b * out_stride + row] += acc;
+    }
+}
+
 extern "C" __global__ void gemma4_router_prep_q8_1_k(
     const float* __restrict__ x,
     const float* __restrict__ scale_w,
@@ -10091,6 +10144,8 @@ struct Kernels {
     topk_stage2: *mut core::ffi::c_void,
     vec_add_f32: *mut core::ffi::c_void,
     vec_scale_scalar: *mut core::ffi::c_void,
+    lora_down_f32: *mut core::ffi::c_void,
+    lora_up_add_f32: *mut core::ffi::c_void,
     gemma4_router_prep_q8_1: *mut core::ffi::c_void,
     moe_remap_ep: *mut core::ffi::c_void,
     pack_f32_to_bf16: *mut core::ffi::c_void,
@@ -10265,6 +10320,15 @@ enum ShardSpec {
 }
 
 #[derive(Clone, Copy)]
+struct GpuLoraPair {
+    a_ptr: *mut core::ffi::c_void,
+    b_ptr: *mut core::ffi::c_void,
+    cols: usize,
+    rank: usize,
+    rows: usize,
+}
+
+#[derive(Clone, Copy)]
 struct ResolvedLayer {
     ple_key: Option<GpuWeight>,
     ple_val: Option<GpuWeight>,
@@ -10316,6 +10380,22 @@ struct ResolvedLayer {
     nextn_hc_head_norm: *mut core::ffi::c_void,
     nextn_hc_head_di: Option<GpuWeight>,
     nextn_hc_head_up: Option<GpuWeight>,
+    lora_attn_q: Option<GpuLoraPair>,
+    lora_attn_k: Option<GpuLoraPair>,
+    lora_attn_v: Option<GpuLoraPair>,
+    lora_attn_gate: Option<GpuLoraPair>,
+    lora_attn_out: Option<GpuLoraPair>,
+    lora_dn_qkvg: Option<GpuLoraPair>,
+    lora_dn_ba: Option<GpuLoraPair>,
+    lora_dn_out: Option<GpuLoraPair>,
+    lora_ffn_gate: Option<GpuLoraPair>,
+    lora_ffn_up: Option<GpuLoraPair>,
+    lora_ffn_gate_up: Option<GpuLoraPair>,
+    lora_ffn_down: Option<GpuLoraPair>,
+    lora_moe_router: Option<GpuLoraPair>,
+    lora_shexp_gate: Option<GpuLoraPair>,
+    lora_shexp_up: Option<GpuLoraPair>,
+    lora_shexp_down: Option<GpuLoraPair>,
 }
 
 unsafe impl Send for ResolvedLayer {}
@@ -10331,6 +10411,8 @@ pub struct GpuStreamPlan {
     w_out_hc_norm: *mut core::ffi::c_void,
     w_out_hc_di: Option<GpuWeight>,
     w_out_hc_up: Option<GpuWeight>,
+    w_output_lora: Option<GpuLoraPair>,
+    lora_h: *mut core::ffi::c_void,
     owned_bufs: Vec<StreamWeightBuf>,
     shared_layers: Vec<SharedLayerPool>,
     slots: Vec<GpuSlot>,
@@ -10755,6 +10837,8 @@ impl GpuStreamPlan {
             topk_stage2: get_k("topk_stage2_k")?,
             vec_add_f32: get_k("vec_add_f32_k")?,
             vec_scale_scalar: get_k("vec_scale_scalar_k")?,
+            lora_down_f32: get_k("lora_down_f32_k")?,
+            lora_up_add_f32: get_k("lora_up_add_f32_k")?,
             gemma4_router_prep_q8_1: get_k("gemma4_router_prep_q8_1_k")?,
             moe_remap_ep: get_k("moe_remap_ep_k")?,
             pack_f32_to_bf16: get_k("pack_f32_to_bf16_k")?,
@@ -11436,7 +11520,65 @@ impl GpuStreamPlan {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.30);
+        let mut gpu_lora: HashMap<String, GpuLoraPair> = HashMap::new();
+        let mut max_lora_rank: usize = 0;
+        if let Some(ref lora_set) = gguf.lora {
+            let expanded = lora_set.gpu_pairs_expanded(gguf, full_cfg);
+            let mut lkeys: Vec<String> = expanded.keys().cloned().collect();
+            lkeys.sort();
+            for lname in lkeys {
+                if !tensor_needed_for_lora_shard(&lname, full_cfg.n_layers, shard) {
+                    continue;
+                }
+                let base_qt = gguf
+                    .tensors
+                    .get(&lname)
+                    .or_else(|| {
+                        if lname == "output.weight" {
+                            gguf.tensors.get("token_embd.weight")
+                        } else {
+                            None
+                        }
+                    })
+                    .map(|t| t.qtype)
+                    .unwrap_or(GgmlType::F32);
+                let Some(sp) = shard_lora_pair(&lname, &expanded[&lname], base_qt, full_cfg, shard) else {
+                    continue;
+                };
+                if sp.rank == 0 || sp.cols == 0 || sp.rows == 0 {
+                    continue;
+                }
+                let a_bytes: Vec<u8> = sp.a.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let b_bytes: Vec<u8> = sp.b.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let abuf = rocm.upload_weight_auto(&a_bytes, true, &mut vram_rem)?;
+                let bbuf = rocm.upload_weight_auto(&b_bytes, true, &mut vram_rem)?;
+                if abuf.is_mapped { mapped_used_bytes += abuf.len as u64; } else { vram_used_bytes += abuf.len as u64; }
+                if bbuf.is_mapped { mapped_used_bytes += bbuf.len as u64; } else { vram_used_bytes += bbuf.len as u64; }
+                max_lora_rank = max_lora_rank.max(sp.rank);
+                gpu_lora.insert(lname, GpuLoraPair {
+                    a_ptr: abuf.ptr,
+                    b_ptr: bbuf.ptr,
+                    cols: sp.cols,
+                    rank: sp.rank,
+                    rows: sp.rows,
+                });
+                owned_bufs.push(abuf);
+                owned_bufs.push(bbuf);
+            }
+        }
+        let has_lora = !gpu_lora.is_empty();
+        let w_output_lora = gpu_lora.get("output.weight").copied();
+        let lora_h = if max_lora_rank > 0 {
+            let sz = (mb * max_lora_rank * 4).max(16);
+            let p = rocm.raw_alloc_dev(sz)?;
+            vram_used_bytes += sz as u64;
+            p
+        } else {
+            std::ptr::null_mut()
+        };
+
         let (mtp_shortlist_dev, mtp_shortlist_len) = if matches!(shard, ShardSpec::Full)
+            && w_output_lora.is_none()
             && full_cfg.n_nextn_layers > 0
             && weights
                 .get("output.weight")
@@ -11512,7 +11654,7 @@ impl GpuStreamPlan {
         }
         vram_used_bytes += desc_bytes as u64;
 
-        let std_needs_f32_block_in = if cfg.arch.is_qwen4() || cfg.n_experts > 0 || d % 32 != 0 {
+        let std_needs_f32_block_in = if has_lora || cfg.arch.is_qwen4() || cfg.n_experts > 0 || d % 32 != 0 {
             true
         } else {
             let mut need_f32 = false;
@@ -11558,6 +11700,7 @@ impl GpuStreamPlan {
 
         let gw = |name: &str| weights.get(name).copied();
         let gp = |name: &str| weights.get(name).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let gl = |name: &str| gpu_lora.get(name).copied();
         let resolved_layers: Vec<ResolvedLayer> = (0..(full_cfg.n_layers + full_cfg.n_nextn_layers))
             .map(|l| {
                 let pre = format!("blk.{}", l);
@@ -11634,6 +11777,25 @@ impl GpuStreamPlan {
                     nextn_hc_head_norm: gp(&format!("{}.nextn.hc_head_norm.weight", pre)),
                     nextn_hc_head_di: gw(&format!("{}.nextn.hc_head_down.weight", pre)),
                     nextn_hc_head_up: gw(&format!("{}.nextn.hc_head_up.weight", pre)),
+                    lora_attn_q: gl(&format!("{}.attn_q.weight", pre)),
+                    lora_attn_k: gl(&format!("{}.attn_k.weight", pre)),
+                    lora_attn_v: gl(&format!("{}.attn_v.weight", pre)),
+                    lora_attn_gate: gl(&format!("{}.attn_gate.weight", pre)),
+                    lora_attn_out: gl(&format!("{}.attn_output.weight", pre))
+                        .or_else(|| gl(&format!("{}.attn_out.weight", pre))),
+                    lora_dn_qkvg: gl(&format!("{}.attn_qkv_gate.weight", pre))
+                        .or_else(|| gl(&format!("{}.attn_qkv_z.weight", pre))),
+                    lora_dn_ba: gl(&format!("{}.ssm_beta_alpha.weight", pre))
+                        .or_else(|| gl(&format!("{}.ssm_ba.weight", pre))),
+                    lora_dn_out: gl(&format!("{}.ssm_out.weight", pre)),
+                    lora_ffn_gate: gl(&format!("{}.ffn_gate.weight", pre)),
+                    lora_ffn_up: gl(&format!("{}.ffn_up.weight", pre)),
+                    lora_ffn_gate_up: gl(&format!("{}.ffn_gate_up.weight", pre)),
+                    lora_ffn_down: gl(&format!("{}.ffn_down.weight", pre)),
+                    lora_moe_router: gl(&format!("{}.ffn_gate_inp.weight", pre)),
+                    lora_shexp_gate: gl(&format!("{}.ffn_gate_shexp.weight", pre)),
+                    lora_shexp_up: gl(&format!("{}.ffn_up_shexp.weight", pre)),
+                    lora_shexp_down: gl(&format!("{}.ffn_down_shexp.weight", pre)),
                 }
             })
             .collect();
@@ -11659,6 +11821,7 @@ impl GpuStreamPlan {
         let plan = Self {
             module, k, weights, resolved_layers,
             w_token_embd, w_output, w_out_hc_norm, w_out_hc_di, w_out_hc_up,
+            w_output_lora, lora_h,
             owned_bufs, shared_layers, slots,
             page_alloc: Mutex::new(PageAllocState::new(ns, total_pages, max_pages_per_slot)),
             snap_bufs,
@@ -12642,6 +12805,78 @@ impl GpuStreamPlan {
     }
 
     #[inline]
+    unsafe fn launch_lora_opt(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        lp_opt: Option<GpuLoraPair>,
+        x_f32: *mut core::ffi::c_void,
+        y: *mut core::ffi::c_void,
+        b_cnt: usize,
+        out_stride: usize,
+    ) {
+        let Some(lp) = lp_opt else { return };
+        if b_cnt == 0 || lp.rank == 0 || self.lora_h.is_null() || x_f32.is_null() || y.is_null() {
+            return;
+        }
+        {
+            let mut ap = lp.a_ptr;
+            let mut xp = x_f32;
+            let mut hp = self.lora_h;
+            let mut ci = lp.cols as i32;
+            let mut rk = lp.rank as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut ap as *mut _ as *mut _,
+                &mut xp as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _,
+                &mut ci as *mut _ as *mut _,
+                &mut rk as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(
+                self.k.lora_down_f32,
+                ((lp.rank as u32) + 3) / 4,
+                b_cnt as u32,
+                1,
+                128,
+                1,
+                1,
+                0,
+                &mut ps,
+            );
+        }
+        {
+            let mut bp = lp.b_ptr;
+            let mut hp = self.lora_h;
+            let mut yp = y;
+            let mut rk = lp.rank as i32;
+            let mut ri = lp.rows as i32;
+            let mut os = out_stride as i32;
+            let mut bc = b_cnt as i32;
+            let mut ps: [*mut core::ffi::c_void; 7] = [
+                &mut bp as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _,
+                &mut yp as *mut _ as *mut _,
+                &mut rk as *mut _ as *mut _,
+                &mut ri as *mut _ as *mut _,
+                &mut os as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(
+                self.k.lora_up_add_f32,
+                ((lp.rows as u32) + 255) / 256,
+                b_cnt as u32,
+                1,
+                256,
+                1,
+                1,
+                0,
+                &mut ps,
+            );
+        }
+    }
+
+    #[inline]
     unsafe fn launch_gemm(
         &self,
         rocm: &dyn StreamGpuDevice,
@@ -13442,12 +13677,15 @@ impl GpuStreamPlan {
         let q_has_gate = if !kv_only {
             let Some(wq) = rl.attn_q else { return };
             self.launch_gemm(rocm, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, b_cnt, wq.rows);
+            self.launch_lora_opt(rocm, rl.lora_attn_q, self.sc.block_in, self.sc.fa_qg, b_cnt, wq.rows);
             if wq.rows == q_dim * 2 { 1i32 } else { 0i32 }
         } else {
             0i32
         };
         self.launch_gemm(rocm, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, b_cnt, kv_dim);
+        self.launch_lora_opt(rocm, rl.lora_attn_k, self.sc.block_in, self.sc.fa_k, b_cnt, kv_dim);
         self.launch_gemm(rocm, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, b_cnt, kv_dim);
+        self.launch_lora_opt(rocm, rl.lora_attn_v, self.sc.block_in, self.sc.fa_v, b_cnt, kv_dim);
         let qnw = rl.attn_q_norm;
         let knw = rl.attn_k_norm;
         {
@@ -13709,6 +13947,7 @@ impl GpuStreamPlan {
             self.launch_quant(rocm, self.sc.fa_out, self.sc.fa_out_q, b_cnt * q_dim);
         }
         self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
+        self.launch_lora_opt(rocm, rl.lora_attn_out, self.sc.fa_out, self.sc.block_out, b_cnt, cfg.n_embd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13879,6 +14118,18 @@ impl GpuStreamPlan {
                 }
             }
         }
+        if let Some(rl) = self.resolved_layers.get(layer_idx) {
+            self.launch_lora_opt(rocm, rl.lora_attn_q, self.sc.block_in, self.sc.fa_qg, b_cnt, q_dim);
+            if has_own_kv {
+                self.launch_lora_opt(rocm, rl.lora_attn_k, self.sc.block_in, self.sc.fa_k, b_cnt, kv_dim);
+                if wv_opt.is_some() {
+                    self.launch_lora_opt(rocm, rl.lora_attn_v, self.sc.block_in, self.sc.fa_v, b_cnt, kv_dim);
+                }
+            }
+            if wg_opt.is_some() {
+                self.launch_lora_opt(rocm, rl.lora_attn_gate, self.sc.block_in, self.sc.fa_gate, b_cnt, q_dim);
+            }
+        }
 
         let qb = self.weights.get(&format!("{}.attn_q.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let kb = if has_own_kv { self.weights.get(&format!("{}.attn_k.bias", pre)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut()) } else { std::ptr::null_mut() };
@@ -14040,6 +14291,9 @@ impl GpuStreamPlan {
             self.launch_quant(rocm, self.sc.fa_out, self.sc.fa_out_q, b_cnt * q_dim);
         }
         self.launch_gemm(rocm, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, b_cnt, cfg.n_embd);
+        if let Some(rl) = self.resolved_layers.get(layer_idx) {
+            self.launch_lora_opt(rocm, rl.lora_attn_out, self.sc.fa_out, self.sc.block_out, b_cnt, cfg.n_embd);
+        }
     }
 
     fn std_post_attn_norm_ptr(&self, pre: &str) -> *mut core::ffi::c_void {
@@ -14300,6 +14554,12 @@ impl GpuStreamPlan {
             return false;
         };
         let is_gelu = i32::from(cfg.ffn_use_gelu);
+        let rl_opt = Self::parse_blk_layer_idx(pre).and_then(|i| self.resolved_layers.get(i));
+        let has_gu_lora = rl_opt
+            .map(|rl| rl.lora_ffn_gate.is_some() || rl.lora_ffn_up.is_some())
+            .unwrap_or(false);
+        let has_dn_lora = rl_opt.map(|rl| rl.lora_ffn_down.is_some()).unwrap_or(false);
+        let skip_fused_ffn = has_gu_lora || has_dn_lora;
         let (g_ptr, u_ptr, ff, is_pcie) = if let (Some(&wg), Some(&wu)) = (
             self.weights.get(&format!("{}.ffn_gate.weight", pre)),
             self.weights.get(&format!("{}.ffn_up.weight", pre)),
@@ -14314,7 +14574,8 @@ impl GpuStreamPlan {
             let zm_b16_mode = zm_ffn_b16_mode();
             let zm_min_b = if zm_wmma_b8() { 5 } else { 9 };
             let zm_wmma_split = b_cnt >= zm_min_b && wmode == WmmaMode::Iu8;
-            if !cfg.ffn_use_gelu
+            if !skip_fused_ffn
+                && !cfg.ffn_use_gelu
                 && zm_b16_mode == ZmFfnB16Mode::Gu2
                 && (zm_min_b..=16).contains(&b_cnt)
                 && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
@@ -14331,7 +14592,8 @@ impl GpuStreamPlan {
                     return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
                 }
             }
-            if !cfg.ffn_use_gelu
+            if !skip_fused_ffn
+                && !cfg.ffn_use_gelu
                 && (9..=16).contains(&b_cnt)
                 && zm_b16_mode != ZmFfnB16Mode::Gu2
                 && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
@@ -14366,7 +14628,8 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
                 return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
             }
-            if !cfg.ffn_use_gelu
+            if !skip_fused_ffn
+                && !cfg.ffn_use_gelu
                 && (2..=8).contains(&b_cnt)
                 && !zm_wmma_split
                 && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
@@ -14396,7 +14659,8 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
                 return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
             }
-            if !cfg.ffn_use_gelu
+            if !skip_fused_ffn
+                && !cfg.ffn_use_gelu
                 && b_cnt <= 16
                 && !zm_wmma_split
                 && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
@@ -14443,7 +14707,8 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
                 return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
             }
-            if !cfg.ffn_use_gelu
+            if !skip_fused_ffn
+                && !cfg.ffn_use_gelu
                 && b_cnt == 1
                 && wg.qtype == GgmlType::Q4K
                 && wu.qtype == GgmlType::Q4K
@@ -14478,7 +14743,8 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, 1, cfg.n_embd);
                 return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
             }
-            if !cfg.ffn_use_gelu
+            if !skip_fused_ffn
+                && !cfg.ffn_use_gelu
                 && (5..=8).contains(&b_cnt)
                 && wg.qtype == GgmlType::Q4K
                 && wu.qtype == GgmlType::Q4K
@@ -14523,18 +14789,25 @@ impl GpuStreamPlan {
                 self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, ff);
                 self.launch_gemm(rocm, wu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, ff);
             }
+            if let Some(rl) = rl_opt {
+                self.launch_lora_opt(rocm, rl.lora_ffn_gate, self.sc.block_in, self.sc.sh_g, b_cnt, ff);
+                self.launch_lora_opt(rocm, rl.lora_ffn_up, self.sc.block_in, self.sc.sh_u, b_cnt, ff);
+            }
             (self.sc.sh_g, self.sc.sh_u, ff, wg.is_mapped || wu.is_mapped || wdn.is_mapped)
         } else if let Some(&wgu) = self.weights.get(&format!("{}.ffn_gate_up.weight", pre)) {
             let ff = wgu.rows / 2;
             // `sh_g` through `sh_h` spans `2 * b_sh >= 2 * mb * max_ff * 4` contiguous bytes.
             self.launch_gemm(rocm, wgu, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, 2 * ff);
+            if let Some(rl) = rl_opt {
+                self.launch_lora_opt(rocm, rl.lora_ffn_gate_up, self.sc.block_in, self.sc.sh_g, b_cnt, 2 * ff);
+            }
             (self.sc.sh_g, std::ptr::null_mut(), ff, wgu.is_mapped || wdn.is_mapped)
         } else {
             let _ = rocm.raw_memset_async(self.sc.block_out, 0, b_cnt * cfg.n_embd * 4);
             return false;
         };
         if ff > 0 && ff % 32 == 0 {
-            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
             let mut gp = g_ptr;
             let mut up = u_ptr;
             let mut hp = if need_f32_h { self.sc.sh_h } else { std::ptr::null_mut() };
@@ -14564,6 +14837,9 @@ impl GpuStreamPlan {
             self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * ff);
         }
         self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+        if let Some(rl) = rl_opt {
+            self.launch_lora_opt(rocm, rl.lora_ffn_down, self.sc.sh_h, self.sc.block_out, b_cnt, cfg.n_embd);
+        }
         is_pcie
     }
 
@@ -14715,11 +14991,13 @@ impl GpuStreamPlan {
             );
             if let Some(wout) = self.w_output {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
+                self.launch_lora_opt(rocm, self.w_output_lora, self.sc.block_in, self.sc.logits, head_b, cfg.vocab_size);
             }
         } else {
             self.launch_std_rms_norm(rocm, cfg, "output_norm.weight", res_head_src, self.sc.block_in, self.sc.block_in_q, head_b);
             if let Some(wout) = self.w_output.or(self.w_token_embd) {
                 self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, head_b, cfg.vocab_size);
+                self.launch_lora_opt(rocm, self.w_output_lora, self.sc.block_in, self.sc.logits, head_b, cfg.vocab_size);
             }
         }
         if apply_scale_softcap {
@@ -14780,7 +15058,9 @@ impl GpuStreamPlan {
         let mixed_stride = conv_dim + v_dim;
 
         self.launch_gemm(rocm, wqkvg, self.sc.block_in, self.sc.block_in_q, self.sc.dn_mixed, b_cnt, mixed_stride);
+        self.launch_lora_opt(rocm, rl.lora_dn_qkvg, self.sc.block_in, self.sc.dn_mixed, b_cnt, mixed_stride);
         self.launch_gemm(rocm, wba, self.sc.block_in, self.sc.block_in_q, self.sc.dn_ba, b_cnt, nv * 2);
+        self.launch_lora_opt(rocm, rl.lora_dn_ba, self.sc.block_in, self.sc.dn_ba, b_cnt, nv * 2);
 
         let s0_c = if !snap0.is_null() { (snap0 as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { std::ptr::null_mut() };
         let s1_c = if !snap1.is_null() { (snap1 as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { std::ptr::null_mut() };
@@ -14960,6 +15240,7 @@ impl GpuStreamPlan {
             self.launch_quant(rocm, self.sc.dn_norm, self.sc.dn_norm_q, b_cnt * v_dim);
         }
         self.launch_gemm(rocm, wout, self.sc.dn_norm, self.sc.dn_norm_q, self.sc.block_out, b_cnt, cfg.n_embd);
+        self.launch_lora_opt(rocm, rl.lora_dn_out, self.sc.dn_norm, self.sc.block_out, b_cnt, cfg.n_embd);
     }
 
     unsafe fn launch_moe_layer(&self, rocm: &dyn StreamGpuDevice, cfg: &ModelConfig, pre: &str, b_cnt: usize) -> bool {
@@ -15008,6 +15289,7 @@ impl GpuStreamPlan {
             && cfg.n_experts <= 256;
 
         self.launch_gemm(rocm, wrouter, router_x, router_xq, self.sc.router, b_cnt, cfg.n_experts);
+        self.launch_lora_opt(rocm, rl.lora_moe_router, router_x, self.sc.router, b_cnt, cfg.n_experts);
         if use_fused_topk_uniq {
             let mut rp = self.sc.router;
             let mut ip = self.sc.exp_ids;
@@ -15291,7 +15573,8 @@ impl GpuStreamPlan {
             if let (Some(sg), Some(su), Some(sd)) = (rl.shexp_gate, rl.shexp_up, rl.shexp_down) {
                 let sff = sg.rows;
                 let ginp = rl.shexp_gate_inp;
-                if !cfg.ffn_use_gelu && sg.qtype == GgmlType::Q8_0 && su.qtype == GgmlType::Q8_0 && sg.cols % 32 == 0 {
+                let has_sh_gu_lora = rl.lora_shexp_gate.is_some() || rl.lora_shexp_up.is_some();
+                if !has_sh_gu_lora && !cfg.ffn_use_gelu && sg.qtype == GgmlType::Q8_0 && su.qtype == GgmlType::Q8_0 && sg.cols % 32 == 0 {
                     let mut gp = sg.ptr;
                     let mut up = su.ptr;
                     let mut xq = self.sc.block_in_q;
@@ -15315,7 +15598,9 @@ impl GpuStreamPlan {
                     }
                 } else {
                     self.launch_gemm(rocm, sg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, sff);
+                    self.launch_lora_opt(rocm, rl.lora_shexp_gate, self.sc.block_in, self.sc.sh_g, b_cnt, sff);
                     self.launch_gemm(rocm, su, self.sc.block_in, self.sc.block_in_q, self.sc.sh_u, b_cnt, sff);
+                    self.launch_lora_opt(rocm, rl.lora_shexp_up, self.sc.block_in, self.sc.sh_u, b_cnt, sff);
                     if !ginp.is_null() && !cfg.ffn_use_gelu {
                         let mut gp = self.sc.sh_g;
                         let mut up = self.sc.sh_u;
@@ -15350,6 +15635,7 @@ impl GpuStreamPlan {
                 }
                 self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * sff);
                 self.launch_gemm(rocm, sd, self.sc.sh_h, self.sc.sh_hq, self.sc.sh_out, b_cnt, cfg.n_embd);
+                self.launch_lora_opt(rocm, rl.lora_shexp_down, self.sc.sh_h, self.sc.sh_out, b_cnt, cfg.n_embd);
                 sh_out_ptr = self.sc.sh_out;
             }
         }
@@ -16195,7 +16481,8 @@ impl GpuStreamPlan {
                 last_res, self.sc.block_in, self.sc.block_in_q, 1, fuse_head,
             );
             if let Some(wout) = self.w_output {
-                if !self.mtp_shortlist_dev.is_null()
+                if self.w_output_lora.is_none()
+                    && !self.mtp_shortlist_dev.is_null()
                     && self.mtp_shortlist_len > 0
                     && wout.qtype == GgmlType::Q6K
                     && wout.cols <= 2048
@@ -16247,6 +16534,7 @@ impl GpuStreamPlan {
                     let _ = rocm.raw_launch(self.k.argmax_stage2_remap, 1, 1, 1, 32, 1, 1, 0, &mut ps2);
                 } else {
                     self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, 1, cfg.vocab_size);
+                    self.launch_lora_opt(rocm, self.w_output_lora, self.sc.block_in, self.sc.logits, 1, cfg.vocab_size);
                     self.launch_argmax_with_margin(
                         rocm, cfg.vocab_size, 1, cfg.logit_scale, cfg.final_logit_softcap, tok_out_dev, margin_out_dev,
                     );
@@ -16287,6 +16575,10 @@ impl GpuStreamPlan {
         }
         if !self.mtp_shortlist_dev.is_null() {
             rocm.raw_free_dev(self.mtp_shortlist_dev);
+        }
+        if !self.lora_h.is_null() {
+            rocm.raw_free_dev(self.lora_h);
+            self.lora_h = std::ptr::null_mut();
         }
         {
             let mut sg = self.snap_ring_buf.lock().unwrap();
@@ -16631,6 +16923,181 @@ fn merge_deltanet_conv_state(
     pull_ch(qk_dim + rank * nk_h * hd, nk_h * hd);
     for (start, len) in deltanet_rank_hv_ranges(nk, nv, rank) {
         pull_ch(2 * qk_dim + start * hd, len * hd);
+    }
+}
+
+fn tensor_needed_for_lora_shard(name: &str, n_layers: usize, shard: ShardSpec) -> bool {
+    match shard {
+        ShardSpec::Full => true,
+        ShardSpec::TpRank { shared_enabled, .. } => {
+            if !shared_enabled && name.contains("shexp") {
+                return false;
+            }
+            true
+        }
+        ShardSpec::PpStage { layer_start, layer_end, has_mtp, has_head } => {
+            if let Some(rest) = name.strip_prefix("blk.") {
+                if let Some(dot) = rest.find('.') {
+                    if let Ok(idx) = rest[..dot].parse::<usize>() {
+                        if idx >= n_layers {
+                            return has_mtp;
+                        }
+                        return idx >= layer_start && idx < layer_end;
+                    }
+                }
+            }
+            if name == "output.weight" {
+                return has_head;
+            }
+            has_head
+        }
+    }
+}
+
+fn slice_lora_a_cols(a: &[f32], cols: usize, rank: usize, ranges: &[(usize, usize)]) -> (Vec<f32>, usize) {
+    let new_cols: usize = ranges.iter().map(|&(_, l)| l).sum();
+    let mut out = Vec::with_capacity(rank * new_cols);
+    for k in 0..rank {
+        let row = &a[k * cols..(k + 1) * cols];
+        for &(s, l) in ranges {
+            out.extend_from_slice(&row[s..s + l]);
+        }
+    }
+    (out, new_cols)
+}
+
+fn slice_lora_b_rows(b: &[f32], rank: usize, ranges: &[(usize, usize)]) -> (Vec<f32>, usize) {
+    let new_rows: usize = ranges.iter().map(|&(_, l)| l).sum();
+    let mut out = Vec::with_capacity(new_rows * rank);
+    for &(s, l) in ranges {
+        out.extend_from_slice(&b[s * rank..(s + l) * rank]);
+    }
+    (out, new_rows)
+}
+
+fn shard_lora_pair(
+    name: &str,
+    src: &crate::lora::LoraPair,
+    base_qt: GgmlType,
+    full_cfg: &ModelConfig,
+    shard: ShardSpec,
+) -> Option<crate::lora::LoraPair> {
+    let ShardSpec::TpRank {
+        rank,
+        kv_replicated,
+        shared_enabled,
+        shared_split,
+        vocab_offset,
+        vocab_local,
+        ..
+    } = shard else {
+        return Some(src.clone());
+    };
+    let cols = src.cols;
+    let rows = src.rows;
+    let lr = src.rank;
+    if name == "output.weight" {
+        let (nb, nr) = slice_lora_b_rows(&src.b, lr, &[(vocab_offset, vocab_local)]);
+        return Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb });
+    }
+    if !name.starts_with("blk.") {
+        return Some(src.clone());
+    }
+    let suffix = name.split_once('.').and_then(|(_, r)| r.split_once('.')).map(|(_, s)| s).unwrap_or("");
+    let nk = full_cfg.ssm_group_count;
+    let nv = full_cfg.ssm_time_step_rank;
+    let hd_s = full_cfg.ssm_state_size;
+    let qk_dim = nk * hd_s;
+    let v_dim = nv * hd_s;
+    let conv_dim = 2 * qk_dim + v_dim;
+    match suffix {
+        "attn_q.weight" | "attn_gate.weight" | "ffn_gate.weight" | "ffn_up.weight" => {
+            let half = rows / 2;
+            let (nb, nr) = slice_lora_b_rows(&src.b, lr, &[(rank * half, half)]);
+            Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb })
+        }
+        "attn_k.weight" | "attn_v.weight" => {
+            if kv_replicated {
+                Some(src.clone())
+            } else {
+                let half = rows / 2;
+                let (nb, nr) = slice_lora_b_rows(&src.b, lr, &[(rank * half, half)]);
+                Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb })
+            }
+        }
+        "attn_output.weight" | "attn_out.weight" | "ffn_down.weight" => {
+            let half = cols / 2;
+            let (na, nc) = slice_lora_a_cols(&src.a, cols, lr, &[(rank * half, half)]);
+            Some(crate::lora::LoraPair { cols: nc, rank: lr, rows, a: na, b: src.b.clone() })
+        }
+        "ffn_gate_up.weight" => {
+            let full_ff = rows / 2;
+            let half_ff = full_ff / 2;
+            let (nb, nr) = slice_lora_b_rows(
+                &src.b,
+                lr,
+                &[(rank * half_ff, half_ff), (full_ff + rank * half_ff, half_ff)],
+            );
+            Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb })
+        }
+        "attn_qkv_gate.weight" | "attn_qkv_z.weight" => {
+            let nk_h = nk / 2;
+            let mut ranges = Vec::with_capacity(2 + 2 * (nv / nk));
+            ranges.push((rank * nk_h * hd_s, nk_h * hd_s));
+            ranges.push((qk_dim + rank * nk_h * hd_s, nk_h * hd_s));
+            let hv_rs = deltanet_rank_hv_ranges(nk, nv, rank);
+            for &(s, l) in &hv_rs {
+                ranges.push((2 * qk_dim + s * hd_s, l * hd_s));
+            }
+            for &(s, l) in &hv_rs {
+                ranges.push((conv_dim + s * hd_s, l * hd_s));
+            }
+            let (nb, nr) = slice_lora_b_rows(&src.b, lr, &ranges);
+            Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb })
+        }
+        "ssm_beta_alpha.weight" | "ssm_ba.weight" => {
+            let hv_rs = deltanet_rank_hv_ranges(nk, nv, rank);
+            let mut ranges = Vec::with_capacity(2 * hv_rs.len());
+            for &(s, l) in &hv_rs {
+                ranges.push((s, l));
+            }
+            for &(s, l) in &hv_rs {
+                ranges.push((nv + s, l));
+            }
+            let (nb, nr) = slice_lora_b_rows(&src.b, lr, &ranges);
+            Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb })
+        }
+        "ssm_out.weight" => {
+            let col_rs: Vec<(usize, usize)> = deltanet_rank_hv_ranges(nk, nv, rank)
+                .into_iter()
+                .map(|(s, l)| (s * hd_s, l * hd_s))
+                .collect();
+            let (na, nc) = slice_lora_a_cols(&src.a, cols, lr, &col_rs);
+            Some(crate::lora::LoraPair { cols: nc, rank: lr, rows, a: na, b: src.b.clone() })
+        }
+        "ffn_gate_shexp.weight" | "ffn_up_shexp.weight" => {
+            if !shared_enabled {
+                None
+            } else if shared_split && rows >= 2 && rows % 2 == 0 {
+                let half_ff = rows / 2;
+                let (nb, nr) = slice_lora_b_rows(&src.b, lr, &[(rank * half_ff, half_ff)]);
+                Some(crate::lora::LoraPair { cols, rank: lr, rows: nr, a: src.a.clone(), b: nb })
+            } else {
+                Some(src.clone())
+            }
+        }
+        "ffn_down_shexp.weight" => {
+            if !shared_enabled {
+                None
+            } else if shared_split && cols >= 2 && cols % 2 == 0 && (cols / 2) % quant_col_split_align(base_qt) == 0 {
+                let half_ff = cols / 2;
+                let (na, nc) = slice_lora_a_cols(&src.a, cols, lr, &[(rank * half_ff, half_ff)]);
+                Some(crate::lora::LoraPair { cols: nc, rank: lr, rows, a: na, b: src.b.clone() })
+            } else {
+                Some(src.clone())
+            }
+        }
+        _ => Some(src.clone()),
     }
 }
 
@@ -17984,6 +18451,8 @@ impl Tp2StreamPlan {
         let mut sl_vram_bytes = 0u64;
         let (mtp_sl_r0_d0, mtp_sl_r0_len, mtp_sl_r1_local_d1, mtp_sl_r1_global_d0, mtp_sl_r1_len) =
             if cfg.n_nextn_layers > 0
+                && r0.w_output_lora.is_none()
+                && r1.w_output_lora.is_none()
                 && r0
                     .w_output
                     .map(|w| w.qtype == GgmlType::Q6K && w.cols <= 2048 && w.cols % 256 == 0)
@@ -18815,7 +19284,7 @@ impl Tp2StreamPlan {
     ) -> u32 {
         let r = &self.ranks[idx];
         let Some(wout) = r.w_output.or(r.w_token_embd) else { return 256; };
-        let (n_blk, vi) = if use_sl && b_cnt == 1 {
+        let (n_blk, vi) = if use_sl && b_cnt == 1 && r.w_output_lora.is_none() {
             let (sl_ptr, sl_len) = if idx == 0 {
                 (self.mtp_sl_r0_d0, self.mtp_sl_r0_len)
             } else {
@@ -18840,6 +19309,7 @@ impl Tp2StreamPlan {
             ((((sl_len as u32) + 255) / 256).clamp(1, 256), sl_len as i32)
         } else {
             r.launch_gemm(dev, wout, r.sc.block_in, r.sc.block_in_q, r.sc.logits, b_cnt, r.local_cfg.vocab_size);
+            r.launch_lora_opt(dev, r.w_output_lora, r.sc.block_in, r.sc.logits, b_cnt, r.local_cfg.vocab_size);
             (256u32, r.local_cfg.vocab_size as i32)
         };
         self.rank_launch_argmax_stage1(idx, dev, b_cnt, n_blk, vi, logit_slot, lseq);
@@ -24807,7 +25277,7 @@ mod tests {
             "mtp_concat_eh_k",
             "argmax_stage1_k", "argmax_stage2_k", "argmax_stage2_remap_k", "argmax_stage2_dual_k", "argmax_stage2_dual_remap_k",
             "topk_stage1_k", "topk_stage2_k",
-            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "tp_ar_hc_combine_rms_norm_q8_1_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k", "vec_scale_scalar_k", "gemma4_router_prep_q8_1_k",
+            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "tp_ar_hc_combine_rms_norm_q8_1_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k", "vec_scale_scalar_k", "lora_down_f32_k", "lora_up_add_f32_k", "gemma4_router_prep_q8_1_k",
         ] {
             let f = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing kernel {}: {}", kname, e));
             assert!(!f.is_null(), "null kernel {}", kname);
