@@ -194,6 +194,7 @@ pub struct GgufModelFile {
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: HashMap<String, TensorInfo>,
     pub total_bytes: u64,
+    pub lora: Option<std::sync::Arc<crate::lora::LoraSet>>,
 }
 
 impl GgufModelFile {
@@ -232,6 +233,7 @@ impl GgufModelFile {
             metadata,
             tensors,
             total_bytes,
+            lora: None,
         })
     }
 

@@ -299,6 +299,7 @@ pub struct OtaConfig {
     pub flywheel: bool,
     pub flywheel_max_mb: u64,
     pub mtp_patch: Option<String>,
+    pub lora: Vec<String>,
     pub auto_tune: bool,
     pub auto_tune_on_start: bool,
     pub auto_tune_tokens: usize,
@@ -351,6 +352,7 @@ impl OtaConfig {
             flywheel: true,
             flywheel_max_mb: 512,
             mtp_patch: None,
+            lora: Vec::new(),
             auto_tune: true,
             auto_tune_on_start: true,
             auto_tune_tokens: 192,
@@ -518,6 +520,16 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
         c.flywheel_max_mb = x.max(8.0) as u64;
     }
     c.mtp_patch = s("mtp_patch").filter(|x| !x.trim().is_empty());
+    c.lora = if let Some(arr) = v.get("lora").and_then(|x| x.as_arr()) {
+        arr.iter()
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if let Some(ls) = s("lora").filter(|x| !x.trim().is_empty()) {
+        vec![ls.trim().to_string()]
+    } else {
+        Vec::new()
+    };
     if let Some(x) = b("auto_tune") {
         c.auto_tune = x;
     }
@@ -2248,6 +2260,12 @@ pub fn tune_fingerprint(version: &str, cfg: &OtaConfig) -> String {
         buf.push('\x1f');
     }
     buf.push('\n');
+    for lp in &cfg.lora {
+        buf.push_str("lora=");
+        buf.push_str(lp);
+        buf.push('\n');
+    }
+    buf.push('\n');
     for (k, v) in &cfg.backend_env {
         buf.push_str(k);
         buf.push('=');
@@ -2800,6 +2818,7 @@ fn backend_command_fw(
     let mut i = 0usize;
     let mut has_fw_arg = false;
     let mut has_mtp_patch_arg = false;
+    let mut has_lora_arg = false;
     while i < args.len() {
         if args[i] == "--port" || args[i] == "--host" {
             i += 2;
@@ -2811,6 +2830,9 @@ fn backend_command_fw(
         if args[i] == "--mtp-patch" {
             has_mtp_patch_arg = true;
         }
+        if args[i] == "--lora" || args[i] == "--lora-scaled" {
+            has_lora_arg = true;
+        }
         a.push(args[i].clone());
         i += 1;
     }
@@ -2819,6 +2841,13 @@ fn backend_command_fw(
         if let Some(ref mp) = cfg.mtp_patch {
             if !mp.trim().is_empty() {
                 a.extend(["--mtp-patch".to_string(), mp.trim().to_string()]);
+            }
+        }
+    }
+    if !has_lora_arg && !cfg.lora.is_empty() {
+        for lp in &cfg.lora {
+            if !lp.trim().is_empty() {
+                a.extend(["--lora".to_string(), lp.trim().to_string()]);
             }
         }
     }

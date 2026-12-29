@@ -17,6 +17,8 @@ mod hybrid;
 mod installer;
 mod kv_cache;
 mod llm_shell;
+mod lora;
+mod lora_gate;
 mod model;
 mod mtp_distill;
 mod os;
@@ -49,7 +51,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.20.0";
+pub const FERRUM_VERSION: &str = "0.21.0";
 
 fn print_help() {
     println!(
@@ -66,8 +68,9 @@ fn print_help() {
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
-           ferrum flywheel status|export|flush [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
+           ferrum flywheel status|export|flush|mix [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
            ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> [--steps N]\n\
+           ferrum lora-gate -m <base.gguf> --lora <cand.gguf> [--val sft_val.jsonl] [--promote-ota ota.json]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -101,6 +104,8 @@ fn print_help() {
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
            -md, --model-draft PATH   DFlash2 draft GGUF or distilled MTP patch GGUF\n\
            --mtp-patch PATH          Overlay distilled MTP nextn.* GGUF patch on base model\n\
+           --lora PATH               Attach native GGUF LoRA adapter (repeatable, stacked)\n\
+           --lora-scaled PATH SCALE  Attach scaled GGUF LoRA adapter (PATH SCALE or PATH:SCALE)\n\
            -ngld, --n-gpu-layers-draft N  Draft GPU layers (accepted for compatibility)\n\
            --spec-type T             none | ngram | draft-mtp | draft-dflash[,ngram-mod] (default: none)\n\
            --spec-draft-n-max N      Max speculative draft tokens (default: 0; 15 with -md)\n\
@@ -163,6 +168,9 @@ fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("mtp-distill") {
         std::process::exit(mtp_distill::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("lora-gate") {
+        std::process::exit(lora_gate::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("dflash-extract") {
         std::process::exit(dflash_extract::run_cli(&args[1..]));
@@ -334,6 +342,21 @@ fn main() {
                 if let Some(fm) = v.get("flywheel_max_mb").and_then(|x| x.as_usize()) {
                     flywheel_max_mb = fm as u64;
                 }
+                if let Some(larr) = v.get("lora").and_then(|x| x.as_arr()) {
+                    for it in larr {
+                        if let Some(ls) = it.as_str().filter(|s| !s.trim().is_empty()) {
+                            opts.lora_adapters.push(lora::LoraSpec {
+                                path: PathBuf::from(ls.trim()),
+                                scale_override: None,
+                            });
+                        }
+                    }
+                } else if let Some(ls) = v.get("lora").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                    opts.lora_adapters.push(lora::LoraSpec {
+                        path: PathBuf::from(ls.trim()),
+                        scale_override: None,
+                    });
+                }
             }
         }
     }
@@ -425,6 +448,31 @@ fn main() {
                 let p = next(&mut i);
                 if !p.is_empty() {
                     opts.mtp_patch_path = Some(PathBuf::from(p));
+                }
+            }
+            "--lora" => {
+                let p = next(&mut i);
+                if !p.is_empty() {
+                    opts.lora_adapters.push(lora::LoraSpec {
+                        path: PathBuf::from(p),
+                        scale_override: None,
+                    });
+                }
+            }
+            "--lora-scaled" => {
+                let v = next(&mut i);
+                let nxt = args.get(i + 1).map(|s| s.as_str());
+                match lora::parse_lora_scaled_args(&v, nxt) {
+                    Ok((spec, consumed)) => {
+                        if consumed {
+                            i += 1;
+                        }
+                        opts.lora_adapters.push(spec);
+                    }
+                    Err(e) => {
+                        eprintln!("ferrum: {}", e);
+                        std::process::exit(2);
+                    }
                 }
             }
             "--spec-draft-p-min" | "--draft-p-min" => {
