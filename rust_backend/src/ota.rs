@@ -2307,8 +2307,40 @@ pub fn default_tune_axes(cfg: &OtaConfig) -> Vec<TuneAxis> {
         .unwrap_or(2048);
     let is_multi_gpu = matches!(multi_gpu, Some("tp") | Some("pp"))
         || devices.map(|d| d.contains(',')).unwrap_or(false);
+    let is_tp_multi_gpu = matches!(multi_gpu, Some("tp") | Some("tp2"))
+        || (multi_gpu != Some("pp")
+            && multi_gpu != Some("pp2")
+            && multi_gpu != Some("off")
+            && devices.map(|d| d.split(',').count() == 2).unwrap_or(false));
 
     let mut axes = Vec::new();
+    if is_tp_multi_gpu {
+        let cur_ar = cfg
+            .backend_env
+            .get("FERRUM_TP_AR")
+            .map(|s| s.as_str())
+            .unwrap_or("bf16");
+        axes.push(TuneAxis {
+            name: "tp_ar".to_string(),
+            knob: TuneKnob::Env("FERRUM_TP_AR".to_string()),
+            values: order_current_first(
+                vec!["bf16".to_string(), "q8".to_string(), "fp32".to_string()],
+                cur_ar,
+            ),
+            companion_env: Vec::new(),
+        });
+        let cur_tp_moe = cfg
+            .backend_env
+            .get("FERRUM_TP_MOE")
+            .map(|s| s.as_str())
+            .unwrap_or("tp");
+        axes.push(TuneAxis {
+            name: "tp_moe".to_string(),
+            knob: TuneKnob::Env("FERRUM_TP_MOE".to_string()),
+            values: order_current_first(vec!["tp".to_string(), "ep".to_string()], cur_tp_moe),
+            companion_env: Vec::new(),
+        });
+    }
     if spec_type == Some("draft-mtp") {
         let cur_sl = cfg
             .backend_env
@@ -4161,8 +4193,11 @@ mod tests {
         ].into_iter().map(String::from).collect();
         tp2.backend_env.insert("FERRUM_PHASE_B_MOE".into(), "1".into());
         let ta = default_tune_axes(&tp2);
-        assert_eq!(ta.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["mtp_shortlist", "phase_b_moe", "mtp_draft_n_max"]);
-        assert_eq!(ta[1].values, vec!["1", "0"], "current env value must be ordered first");
+        assert_eq!(
+            ta.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            vec!["tp_ar", "tp_moe", "mtp_shortlist", "phase_b_moe", "mtp_draft_n_max"]
+        );
+        assert_eq!(ta[3].values, vec!["1", "0"], "current env value must be ordered first");
 
         let mut df = OtaConfig::defaults(&d);
         df.backend_args = vec!["serve", "--spec-type", "draft-dflash", "--spec-draft-n-max", "7"]
@@ -4249,6 +4284,20 @@ mod tests {
         let sum = profile_summary_val(&loaded).to_json();
         assert!(sum.contains("\"winner_label\":\"phase_b_moe=1\""));
         assert!(sum.contains("\"gain_pct\":4.14"));
+
+        // Verify v0.17.0 multi-GPU autotune axes appear for TP=2 and omit for single-GPU / PP.
+        let names_single: Vec<String> = default_tune_axes(&cfg).into_iter().map(|a| a.name).collect();
+        assert!(!names_single.contains(&"tp_ar".into()) && !names_single.contains(&"tp_moe".into()));
+        let mut tp_cfg = cfg.clone();
+        tp_cfg.backend_args = vec!["serve", "--multi-gpu", "tp", "--devices", "0,1", "--spec-type", "draft-mtp"]
+            .into_iter().map(String::from).collect();
+        let names_tp: Vec<String> = default_tune_axes(&tp_cfg).into_iter().map(|a| a.name).collect();
+        assert!(names_tp.contains(&"tp_ar".into()) && names_tp.contains(&"tp_moe".into()));
+        let mut pp_cfg = cfg.clone();
+        pp_cfg.backend_args = vec!["serve", "--multi-gpu", "pp", "--devices", "0,1"]
+            .into_iter().map(String::from).collect();
+        let names_pp: Vec<String> = default_tune_axes(&pp_cfg).into_iter().map(|a| a.name).collect();
+        assert!(!names_pp.contains(&"tp_ar".into()) && !names_pp.contains(&"tp_moe".into()));
         let _ = fs::remove_dir_all(&d);
     }
 }

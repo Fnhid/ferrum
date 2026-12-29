@@ -39,7 +39,7 @@ use std::time::Instant;
 use crate::backend_cpu::benchmark_cpu_gemv_gbps;
 use crate::chat::json;
 use crate::hybrid::{
-    parse_tensor_split, print_all_devices, BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode,
+    parse_tensor_split, parse_tensor_split_weights, print_all_devices, BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode,
 };
 use crate::kv_cache::KvQuant;
 use crate::model::{LoadOptions, Model, PlacementRule, SpecType};
@@ -47,7 +47,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.16.0";
+pub const FERRUM_VERSION: &str = "0.17.0";
 
 fn print_help() {
     println!(
@@ -200,6 +200,7 @@ fn main() {
         .map(|s| MultiGpuMode::parse(&s))
         .unwrap_or(MultiGpuMode::Auto);
     let mut tensor_split: Option<f32> = None;
+    let mut tensor_split_weights: Option<Vec<f32>> = None;
     let mut hybrid_auto = false;
     let mut gpu_ratio: Option<f32> = None;
     let mut n_threads = os::cpu_threads();
@@ -263,6 +264,7 @@ fn main() {
                 }
                 if let Some(ts) = v.get("tensor_split").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     tensor_split = parse_tensor_split(ts);
+                    tensor_split_weights = parse_tensor_split_weights(ts);
                 }
                 if let Some(ngl) = v.get("n_gpu_layers").and_then(|x| x.as_usize()) {
                     opts.n_gpu_layers = ngl;
@@ -341,7 +343,11 @@ fn main() {
                 }
             }
             "--multi-gpu" => multi_gpu_mode = MultiGpuMode::parse(&next(&mut i)),
-            "--tensor-split" => tensor_split = parse_tensor_split(&next(&mut i)),
+            "--tensor-split" => {
+                let raw_ts = next(&mut i);
+                tensor_split = parse_tensor_split(&raw_ts);
+                tensor_split_weights = parse_tensor_split_weights(&raw_ts);
+            }
             "--hybrid-auto" => hybrid_auto = true,
             "--cpu-gpu-split" => gpu_ratio = next(&mut i).parse().ok(),
             "-ngl" | "--n-gpu-layers" => opts.n_gpu_layers = next(&mut i).parse().unwrap_or(999),
@@ -419,6 +425,10 @@ fn main() {
         n_threads,
         gpu_ratio,
     );
+    if let Some(ws) = tensor_split_weights {
+        engine.stage_splits = ws;
+        engine.explicit_tensor_split = true;
+    }
 
 
     if auto && cmd != "bench" {

@@ -63,11 +63,12 @@ impl MultiGpuMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceSpec {
     Auto,
     Single(usize),
     Pair(usize, usize),
+    List(Vec<usize>),
 }
 
 impl DeviceSpec {
@@ -76,10 +77,17 @@ impl DeviceSpec {
         if t.is_empty() || t.eq_ignore_ascii_case("auto") {
             return Some(Self::Auto);
         }
-        if let Some((a, b)) = t.split_once(',') {
-            let da = a.trim().parse::<usize>().ok()?;
-            let db = b.trim().parse::<usize>().ok()?;
-            return Some(Self::Pair(da, db));
+        if t.contains(',') {
+            let mut idxs = Vec::new();
+            for p in t.split(',') {
+                idxs.push(p.trim().parse::<usize>().ok()?);
+            }
+            return match idxs.len() {
+                0 => None,
+                1 => Some(Self::Single(idxs[0])),
+                2 => Some(Self::Pair(idxs[0], idxs[1])),
+                _ => Some(Self::List(idxs)),
+            };
         }
         t.parse::<usize>().ok().map(Self::Single)
     }
@@ -107,22 +115,42 @@ pub fn pick_homogeneous_pair_indices(devs: &[(usize, String, u64, bool)]) -> Opt
     None
 }
 
-pub fn parse_tensor_split(s: &str) -> Option<f32> {
+pub fn parse_tensor_split_weights(s: &str) -> Option<Vec<f32>> {
     let t = s.trim();
-    if let Some((a, b)) = t.split_once(',') {
-        let wa = a.trim().parse::<f32>().ok()?;
-        let wb = b.trim().parse::<f32>().ok()?;
-        let sum = wa + wb;
-        if wa.is_finite() && wb.is_finite() && wa > 0.0 && wb > 0.0 && sum > 0.0 {
-            return Some((wa / sum).clamp(0.25, 0.75));
+    if t.contains(',') {
+        let mut ws = Vec::new();
+        let mut sum = 0.0f32;
+        for p in t.split(',') {
+            let w = p.trim().parse::<f32>().ok()?;
+            if !w.is_finite() || w <= 0.0 {
+                return None;
+            }
+            ws.push(w);
+            sum += w;
+        }
+        if ws.len() >= 2 && sum > 0.0 {
+            for w in &mut ws {
+                *w /= sum;
+            }
+            return Some(ws);
         }
         return None;
     }
     let f = t.parse::<f32>().ok()?;
     if f.is_finite() && f > 0.0 && f < 1.0 {
-        Some(f.clamp(0.25, 0.75))
+        let w0 = f.clamp(0.10, 0.90);
+        Some(vec![w0, 1.0 - w0])
     } else {
         None
+    }
+}
+
+pub fn parse_tensor_split(s: &str) -> Option<f32> {
+    let ws = parse_tensor_split_weights(s)?;
+    if ws.len() == 2 {
+        Some(ws[0].clamp(0.10, 0.90))
+    } else {
+        Some(ws[0].clamp(0.10, 0.90))
     }
 }
 
@@ -263,8 +291,11 @@ impl GpuBackend {
 pub struct HybridEngine {
     pub gpu: Option<GpuBackend>,
     pub gpu_peer: Option<GpuBackend>,
+    pub gpu_extra: Vec<GpuBackend>,
     pub multi_gpu_mode: MultiGpuMode,
     pub peer_split: f32,
+    pub explicit_tensor_split: bool,
+    pub stage_splits: Vec<f32>,
     pub cpu: CpuPool,
     pub gpu_ratio: f32, // fraction [0..1] of rows computed on GPU during explicit split
     pub explicit_split: bool, // true ONLY when user explicitly passed --cpu-gpu-split F
@@ -328,17 +359,50 @@ impl HybridEngine {
             pick_homogeneous_pair_indices(&devs)
         };
 
-        let explicit_pair = match dev_spec {
-            DeviceSpec::Pair(a, b) if multi_mode != MultiGpuMode::Off => Some((a, b)),
+        let explicit_list: Option<Vec<usize>> = match &dev_spec {
+            DeviceSpec::List(v) if multi_mode != MultiGpuMode::Off && v.len() >= 3 => Some(v.clone()),
             _ => None,
         };
-        let single_idx = match dev_spec {
-            DeviceSpec::Single(i) => Some(i),
-            DeviceSpec::Pair(a, _) => Some(a),
+        let explicit_pair = match &dev_spec {
+            DeviceSpec::Pair(a, b) if multi_mode != MultiGpuMode::Off => Some((*a, *b)),
+            _ => None,
+        };
+        let single_idx = match &dev_spec {
+            DeviceSpec::Single(i) => Some(*i),
+            DeviceSpec::Pair(a, _) => Some(*a),
+            DeviceSpec::List(v) => v.first().copied(),
             DeviceSpec::Auto => None,
         };
 
-        let pair_opt: Option<(GpuBackend, GpuBackend)> = if multi_mode == MultiGpuMode::Off {
+        let init_one = |idx: usize| -> Option<GpuBackend> {
+            match choice {
+                BackendChoice::Cpu => None,
+                BackendChoice::Cuda => CudaBackend::new(idx as i32).ok().map(GpuBackend::Cuda),
+                BackendChoice::Rocm => RocmBackend::new(idx as i32).ok().map(GpuBackend::Rocm),
+                BackendChoice::Vulkan => VulkanBackend::new(Some(idx)).ok().map(GpuBackend::Vulkan),
+                BackendChoice::Auto => CudaBackend::new(idx as i32)
+                    .ok()
+                    .map(GpuBackend::Cuda)
+                    .or_else(|| RocmBackend::new(idx as i32).ok().map(GpuBackend::Rocm))
+                    .or_else(|| VulkanBackend::new(Some(idx)).ok().map(GpuBackend::Vulkan)),
+            }
+        };
+
+        let mut gpu_extra: Vec<GpuBackend> = Vec::new();
+        let multi_list_opt = explicit_list.and_then(|idxs| {
+            let mut initialized = Vec::with_capacity(idxs.len());
+            for idx in idxs {
+                initialized.push(init_one(idx)?);
+            }
+            Some(initialized)
+        });
+
+        let pair_opt: Option<(GpuBackend, GpuBackend)> = if let Some(mut list) = multi_list_opt {
+            let g0 = list.remove(0);
+            let g1 = list.remove(0);
+            gpu_extra = list;
+            Some((g0, g1))
+        } else if multi_mode == MultiGpuMode::Off {
             None
         } else if let Some((a, b)) = explicit_pair {
             match choice {
@@ -351,7 +415,7 @@ impl HybridEngine {
                     .or_else(|| init_pair_vk(a, b)),
             }
         } else {
-            match (choice, dev_spec) {
+            match (choice, &dev_spec) {
                 (BackendChoice::Cuda, DeviceSpec::Auto) => find_cuda_pair().and_then(|(a, b)| init_pair_cuda(a, b)),
                 (BackendChoice::Rocm, DeviceSpec::Auto) => find_rocm_pair().and_then(|(a, b)| init_pair_rocm(a, b)),
                 (BackendChoice::Vulkan, DeviceSpec::Auto) => find_vk_pair().and_then(|(a, b)| init_pair_vk(a, b)),
@@ -410,12 +474,29 @@ impl HybridEngine {
             };
             (g0, None)
         };
-        let eff_mode = if gpu_peer.is_some() { multi_mode } else { MultiGpuMode::Off };
+        let eff_mode = if !gpu_extra.is_empty() {
+            MultiGpuMode::Pp
+        } else if gpu_peer.is_some() {
+            multi_mode
+        } else {
+            MultiGpuMode::Off
+        };
+        let eff_split = tensor_split.unwrap_or(0.50).clamp(0.10, 0.90);
+        let stage_splits = if !gpu_extra.is_empty() {
+            Vec::new()
+        } else if gpu_peer.is_some() && tensor_split.is_some() {
+            vec![eff_split, 1.0 - eff_split]
+        } else {
+            Vec::new()
+        };
         let mut eng = Self {
             gpu,
             gpu_peer,
+            gpu_extra,
             multi_gpu_mode: eff_mode,
-            peer_split: tensor_split.unwrap_or(0.50).clamp(0.25, 0.75),
+            peer_split: eff_split,
+            explicit_tensor_split: tensor_split.is_some(),
+            stage_splits,
             cpu,
             gpu_ratio: gpu_ratio.unwrap_or(1.0).clamp(0.0, 1.0),
             explicit_split: gpu_ratio.is_some(),

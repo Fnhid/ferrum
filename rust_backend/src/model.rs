@@ -17,7 +17,7 @@ use crate::gguf::{GgufModelFile, TensorInfo};
 use crate::hybrid::{GpuTensorBuf, HybridEngine, MultiGpuMode};
 use crate::kv_cache::{KvPool, KvQuant, Slot};
 use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
-use crate::gpu_stream::{DFlash2Engine, DualStreamPlan, LogitMode, GpuStreamPlan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
+use crate::gpu_stream::{DFlash2Engine, DualStreamPlan, PpNStreamPlan, LogitMode, GpuStreamPlan, StreamGpuDevice, MAX_BATCH, MAX_GPU_TOPK, MAX_LOGIT_B};
 use crate::tokenizer::Tokenizer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -681,6 +681,7 @@ pub struct Model {
     ple_cache: Option<PleRowCache>,
     gpu_stream: Option<GpuStreamPlan>,
     dual_stream: Option<DualStreamPlan>,
+    ppn_stream: Option<PpNStreamPlan>,
     dflash: Option<DFlash2Engine>,
     dual_step_mu: std::sync::Mutex<()>,
     ram_cache: std::sync::Mutex<Option<crate::ram_cache::RamKvCache>>,
@@ -701,6 +702,9 @@ impl Drop for Model {
                 _ => None,
             };
             df.free_all(t_single, t_dual);
+        }
+        if let (Some(mut ppn), Some(devs)) = (self.ppn_stream.take(), self.stream_gpu_list()) {
+            ppn.free_all(&devs);
         }
         if let (Some(mut dual), Some(dev0), Some(dev1)) = (self.dual_stream.take(), dev0_opt, dev1_opt) {
             dual.free_all(dev0, dev1);
@@ -811,6 +815,7 @@ impl Model {
             .and_then(|ti| PleRowCache::new(ti.cols(), ple_cache_mb.saturating_mul(1024 * 1024)));
         let mut gpu_stream: Option<GpuStreamPlan> = None;
         let mut dual_stream: Option<DualStreamPlan> = None;
+        let mut ppn_stream: Option<PpNStreamPlan> = None;
 
         // Fast path: 100% GPU-resident single- or dual-stream CUDA / ROCm engine for `qwen4exp` & `muse-glimmer`.
         let stream_dev0 = engine.gpu.as_ref().and_then(|g| g.as_stream_device());
@@ -828,9 +833,52 @@ impl Model {
             } else {
                 (opts.n_ctx / opts.n_slots.max(1)).max(64)
             };
+            if !engine.gpu_extra.is_empty() && engine.multi_gpu_mode != MultiGpuMode::Off {
+                if let (Some(d0), Some(d1)) = (stream_dev0, stream_dev1) {
+                    let mut all_devs: Vec<&dyn StreamGpuDevice> = vec![d0, d1];
+                    let mut ok_all = true;
+                    for g in &engine.gpu_extra {
+                        if let Some(sd) = g.as_stream_device() {
+                            all_devs.push(sd);
+                        } else {
+                            ok_all = false;
+                            break;
+                        }
+                    }
+                    if ok_all {
+                        let explicit_splits = if engine.explicit_tensor_split && engine.stage_splits.len() == all_devs.len() {
+                            Some(engine.stage_splits.as_slice())
+                        } else {
+                            None
+                        };
+                        match PpNStreamPlan::try_build(
+                            &all_devs, &gguf, &cfg, opts.n_slots.max(1), slot_ctx, opts.n_ctx,
+                            opts.unified_kv, opts.ctk, opts.ctv, eff_vram_reserve_mb, opts.n_cpu_moe,
+                            explicit_splits,
+                        ) {
+                            Ok(plan) => {
+                                gpu_bytes_uploaded = plan.vram_used_bytes;
+                                cpu_bytes_resident = plan.mapped_used_bytes;
+                                n_gpu_tensors = gguf.tensors.len().saturating_sub(cpu_ple_count);
+                                n_cpu_tensors = cpu_ple_count;
+                                ppn_stream = Some(plan);
+                            }
+                            Err(e) => {
+                                eprintln!("ferrum-multi-gpu: PP={} skipped ({}), falling back", all_devs.len(), e);
+                            }
+                        }
+                    }
+                }
+            }
+            if ppn_stream.is_none() {
             if let (Some(dev0), Some(dev1)) = (stream_dev0, stream_dev1) {
                 if engine.multi_gpu_mode != MultiGpuMode::Off {
-                    match DualStreamPlan::try_build(
+                    let explicit_splits = if engine.explicit_tensor_split && engine.stage_splits.len() == 2 {
+                        Some(engine.stage_splits.as_slice())
+                    } else {
+                        None
+                    };
+                    match DualStreamPlan::try_build_with_split(
                         dev0,
                         dev1,
                         &gguf,
@@ -844,6 +892,7 @@ impl Model {
                         eff_vram_reserve_mb,
                         opts.n_cpu_moe,
                         engine.multi_gpu_mode,
+                        explicit_splits,
                     ) {
                         Ok(plan) => {
                             eprintln!(
@@ -871,7 +920,7 @@ impl Model {
                     }
                 }
             }
-            if dual_stream.is_none() {
+            if ppn_stream.is_none() && dual_stream.is_none() {
                 if let Some(dev) = stream_dev0 {
                     match GpuStreamPlan::try_build(
                         dev,
@@ -904,9 +953,10 @@ impl Model {
                     }
                 }
             }
+            }
         }
 
-        if gpu_stream.is_none() && dual_stream.is_none() {
+        if gpu_stream.is_none() && dual_stream.is_none() && ppn_stream.is_none() {
             let vram_budget = engine.total_gpu_vram_free(reserve);
 
             let mut names: Vec<(u8, usize, String)> = gguf
@@ -1024,7 +1074,7 @@ impl Model {
         // Release clean read-once GGUF mmap pages for weights already copied to GPU/pinned buffers,
         // then trim the Windows working set and re-warm small hot DFlash2 CPU selector tables.
         {
-            let all_stream = gpu_stream.is_some() || dual_stream.is_some();
+            let all_stream = gpu_stream.is_some() || dual_stream.is_some() || ppn_stream.is_some();
             let cold: Vec<&TensorInfo> = gguf
                 .tensors
                 .iter()
@@ -1055,6 +1105,7 @@ impl Model {
             ple_cache,
             gpu_stream,
             dual_stream,
+            ppn_stream,
             dflash,
             dual_step_mu: std::sync::Mutex::new(()),
             ram_cache: std::sync::Mutex::new(None),
@@ -1166,8 +1217,23 @@ impl Model {
         ))
     }
 
+    #[inline]
+    fn stream_gpu_list(&self) -> Option<Vec<&dyn StreamGpuDevice>> {
+        let d0 = self.stream_gpu()?;
+        let d1 = self.engine.gpu_peer.as_ref()?.as_stream_device()?;
+        let mut v = Vec::with_capacity(2 + self.engine.gpu_extra.len());
+        v.push(d0);
+        v.push(d1);
+        for g in &self.engine.gpu_extra {
+            v.push(g.as_stream_device()?);
+        }
+        Some(v)
+    }
+
     pub fn multi_gpu_mode_tag(&self) -> &'static str {
-        if let Some(dual) = &self.dual_stream {
+        if self.ppn_stream.is_some() {
+            "ppn"
+        } else if let Some(dual) = &self.dual_stream {
             dual.mode_tag()
         } else if self.engine.gpu_peer.is_some() {
             "hybrid_sharded2"
@@ -1177,7 +1243,7 @@ impl Model {
     }
 
     pub fn has_gpu_stream(&self) -> bool {
-        self.gpu_stream.is_some() || self.dual_stream.is_some()
+        self.gpu_stream.is_some() || self.dual_stream.is_some() || self.ppn_stream.is_some()
     }
 
     pub fn has_gpu_dflash(&self) -> bool {
@@ -1359,7 +1425,11 @@ impl Model {
     }
 
     pub fn sync_kv_pool_before_acquire(&self, pool: &mut KvPool) {
-        if let Some(dual) = &self.dual_stream {
+        if let Some(ppn) = &self.ppn_stream {
+            for (sid, cap) in ppn.take_evicted_caps() {
+                pool.apply_token_cap(sid, cap);
+            }
+        } else if let Some(dual) = &self.dual_stream {
             for (sid, cap) in dual.take_evicted_caps() {
                 pool.apply_token_cap(sid, cap);
             }
@@ -1525,7 +1595,9 @@ impl Model {
     }
 
     pub fn notify_slot_acquired(&self, slot_id: usize, reuse_n: usize) {
-        if let Some(dual) = &self.dual_stream {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.on_slot_acquired(slot_id, reuse_n);
+        } else if let Some(dual) = &self.dual_stream {
             dual.on_slot_acquired(slot_id, reuse_n);
         } else if let Some(plan) = &self.gpu_stream {
             plan.on_slot_acquired(slot_id, reuse_n);
@@ -1538,7 +1610,9 @@ impl Model {
     /// actually shared; without a GPU stream the CPU KV copy already done by
     /// `KvPool` is authoritative, so report the full reuse.
     pub fn notify_slot_forked(&self, fork: crate::kv_cache::ForkInfo) -> usize {
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.fork_slot_prefix(&devs, fork.target, fork.donor, fork.reuse)
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             dual.fork_slot_prefix(dev0, dev1, fork.target, fork.donor, fork.reuse)
         } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             plan.fork_slot_prefix(rocm, fork.target, fork.donor, fork.reuse)
@@ -1548,7 +1622,9 @@ impl Model {
     }
 
     pub fn notify_slot_released(&self, slot_id: usize) {
-        if let Some(dual) = &self.dual_stream {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.on_slot_released(slot_id);
+        } else if let Some(dual) = &self.dual_stream {
             dual.on_slot_released(slot_id);
         } else if let Some(plan) = &self.gpu_stream {
             plan.on_slot_released(slot_id);
@@ -1556,7 +1632,14 @@ impl Model {
     }
 
     pub fn sync_gpu_slot_after_acquire(&self, slot: &Slot, reuse_n: usize) {
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            if reuse_n == 0 {
+                ppn.reset_slot_state(&devs, slot.id);
+                ppn.on_slot_acquired(slot.id, 0);
+            } else if slot.has_recurrent {
+                ppn.restore_slot_recurrent_from_host(&devs, slot);
+            }
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             if reuse_n == 0 {
                 dual.reset_slot_state(dev0, dev1, slot.id);
                 dual.on_slot_acquired(slot.id, 0);
@@ -1605,7 +1688,9 @@ impl Model {
     }
 
     pub fn save_slot_checkpoint_gpu(&self, slot: &mut Slot) {
-        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.save_slot_recurrent_to_host(&devs, slot);
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             dual.save_slot_recurrent_to_host(dev0, dev1, slot);
         } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
             plan.save_slot_recurrent_to_host(rocm, slot);
@@ -1614,7 +1699,9 @@ impl Model {
     }
 
     pub fn save_prefill_checkpoint_from_mapped(&self, slot: &mut Slot) {
-        if let Some(dual) = &self.dual_stream {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.take_prefill_snap_to_slot(slot);
+        } else if let Some(dual) = &self.dual_stream {
             dual.take_prefill_snap_to_slot(slot);
         } else if let Some(plan) = &self.gpu_stream {
             plan.take_prefill_snap_to_slot(slot);
@@ -1647,10 +1734,13 @@ impl Model {
         if tokens.is_empty() {
             return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
         }
+        let has_ppn = self.ppn_stream.is_some() && self.stream_gpu_list().is_some();
         let has_dual = self.dual_stream.is_some() && self.stream_gpu_pair().is_some();
         let has_single = self.gpu_stream.is_some() && self.stream_gpu().is_some();
-        if has_dual || has_single {
-            if let Some(dual) = &self.dual_stream {
+        if has_ppn || has_dual || has_single {
+            if let Some(ppn) = &self.ppn_stream {
+                ppn.clear_prefill_snap(slot.id);
+            } else if let Some(dual) = &self.dual_stream {
                 dual.clear_prefill_snap(slot.id);
             } else if let Some(plan) = &self.gpu_stream {
                 plan.clear_prefill_snap(slot.id);
@@ -1658,7 +1748,9 @@ impl Model {
             let d = self.cfg.n_embd;
             let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
             let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
-            let swa_lim = if let Some(dual) = &self.dual_stream {
+            let swa_lim = if let Some(ppn) = &self.ppn_stream {
+                ppn.min_swa_chunk_limit()
+            } else if let Some(dual) = &self.dual_stream {
                 dual.min_swa_chunk_limit()
             } else if let Some(plan) = &self.gpu_stream {
                 plan.min_swa_chunk_limit()
@@ -1676,7 +1768,9 @@ impl Model {
             let mut offset = 0usize;
             while offset < tokens.len() && slot.n_past < slot.n_ctx {
                 if offset > 0 {
-                    if let Some(dual) = &self.dual_stream {
+                    if let Some(ppn) = &self.ppn_stream {
+                        ppn.yield_to_decode_waiters();
+                    } else if let Some(dual) = &self.dual_stream {
                         dual.yield_to_decode_waiters();
                     } else if let Some(plan) = &self.gpu_stream {
                         plan.yield_to_decode_waiters();
@@ -1780,7 +1874,44 @@ impl Model {
                 let t1 = std::time::Instant::now();
                 let trunk_ms: f64;
                 let mtp_kv_ms: f64;
-                let trunk_out = if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+                let trunk_out = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                    let _dg = if snap0_b >= 0 { Some(self.dual_step_mu.lock().unwrap()) } else { None };
+                    let res = ppn.forward_trunk_batch(
+                        &devs, slot.id, pos0, chunk,
+                        &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
+                        logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                    );
+                    let out = match res {
+                        Ok(o) => o,
+                        Err(e) => {
+                            drop(_dg);
+                            slot.ple_token_hist.truncate(hist_base);
+                            slot.tokens.truncate(tok_base);
+                            eprintln!("ferrum-ppn-stream prefill error: {}", e);
+                            return (None, Vec::new(), vec![0.0f32; self.cfg.vocab_size]);
+                        }
+                    };
+                    trunk_ms = t1.elapsed().as_secs_f64() * 1000.0;
+                    let t2 = std::time::Instant::now();
+                    if do_mtp_chunk {
+                        if has_next_tok {
+                            let mut mtp_embs = Vec::with_capacity(chunk * d);
+                            mtp_embs.extend_from_slice(&emb_batch[d..chunk * d]);
+                            let mut next_e = vec![0.0f32; d];
+                            self.embed_row(tokens[offset + chunk], &mut next_e);
+                            mtp_embs.extend_from_slice(&next_e);
+                            let _ = ppn.mtp_prefill_kv(&devs, slot.id, &mtp_embs, pos0, chunk);
+                        } else {
+                            let _ = ppn.mtp_prefill_kv(&devs, slot.id, &emb_batch[d..chunk * d], pos0, chunk - 1);
+                        }
+                    }
+                    drop(_dg);
+                    if !is_last && snap0_b >= 0 {
+                        ppn.take_prefill_snap_to_slot(slot);
+                    }
+                    mtp_kv_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                    out
+                } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
                     let _dg = if snap0_b >= 0 || do_dflash_chunk {
                         Some(self.dual_step_mu.lock().unwrap())
                     } else {
@@ -1939,6 +2070,8 @@ impl Model {
             plan.moe_mapped_frac()
         } else if let Some(dual) = &self.dual_stream {
             dual.moe_mapped_frac()
+        } else if let Some(ppn) = &self.ppn_stream {
+            ppn.moe_mapped_frac()
         } else {
             0.0
         };
@@ -1975,9 +2108,11 @@ impl Model {
         history: &[u32],
         params: &crate::sampler::SamplingParams,
     ) -> Result<(usize, usize, Vec<u32>), String> {
+        let ppn_devs = self.stream_gpu_list();
+        let ppn_ctx = self.ppn_stream.as_ref().zip(ppn_devs.as_deref());
         let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
         let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
-        if dual_ctx.is_none() && single_ctx.is_none() {
+        if ppn_ctx.is_none() && dual_ctx.is_none() && single_ctx.is_none() {
             return Err("gpu_stream unavailable".to_string());
         }
         let d = self.cfg.n_embd;
@@ -1987,13 +2122,16 @@ impl Model {
         if pos == 0 || pos >= slot.n_ctx {
             return Err("invalid slot pos for mtp step".to_string());
         }
-        let max_single_draft = if single_ctx.map(|(p, _)| p.can_draft3()).unwrap_or(false) { 3 } else { 2 };
-        let mut eff_draft = if dual_ctx.is_some() {
-            n_draft.min(2)
+        let max_draft = if let Some((ppn, _)) = ppn_ctx {
+            if ppn.can_draft3() { 3 } else { 2 }
+        } else if let Some((dual, _)) = dual_ctx {
+            if dual.can_draft3() { 3 } else { 2 }
+        } else if single_ctx.map(|(p, _)| p.can_draft3()).unwrap_or(false) {
+            3
         } else {
-            n_draft.min(max_single_draft)
-        }
-        .min(slot.n_ctx.saturating_sub(pos + 1));
+            2
+        };
+        let mut eff_draft = n_draft.min(max_draft).min(slot.n_ctx.saturating_sub(pos + 1));
         if crate::spec_adapt::spec_adapt_enabled() && eff_draft > 0 {
             eff_draft = slot
                 .spec_adapt
@@ -2002,8 +2140,12 @@ impl Model {
 
         // 1. Hold ONE atomic GPU step guard across draft -> trunk verify -> snap rollback so
         //    concurrent slots never interleave mid-step or starve decode behind prefill chunks!
-        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
-        let step_guard = if dual_ctx.is_none() {
+        let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+            Some(self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
             single_ctx.map(|(plan, _)| plan.lock_decode_step())
         } else {
             None
@@ -2030,7 +2172,18 @@ impl Model {
         let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
         let ple_hist_for_overlap = &slot.ple_token_hist;
         let mut drafts = if eff_draft > 0 {
-            let draft_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
+            let draft_res = if let Some((ppn, devs)) = ppn_ctx {
+                ppn.mtp_refresh_and_draft(
+                    devs, slot.id,
+                    &r_embs, &r_h_idx, r_pos0,
+                    &cur_emb, pos - 1, eff_draft,
+                    || {
+                        if has_ple {
+                            self.gather_ple_row(ple_hist_for_overlap, &mut cur_ple);
+                        }
+                    },
+                )
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
                 dual.mtp_refresh_and_draft(
                     dev0, dev1, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
@@ -2068,7 +2221,9 @@ impl Model {
             // Confidence-gated adaptive draft depth: when Draft 1 or Draft 2 has low logit margin
             // against competing vocab blocks, truncating before the 40-layer trunk avoids wasted
             // verification work with zero extra syncs.
-            let (d2_min, d3_min) = if let Some((dual, _)) = dual_ctx {
+            let (d2_min, d3_min) = if let Some((ppn, _)) = ppn_ctx {
+                (ppn.mtp_d2_margin(), ppn.mtp_d3_margin())
+            } else if let Some((dual, _)) = dual_ctx {
                 (dual.mtp_d2_margin(), dual.mtp_d3_margin())
             } else if let Some((plan, _)) = single_ctx {
                 (plan.mtp_d2_margin(), plan.mtp_d3_margin())
@@ -2131,7 +2286,13 @@ impl Model {
         } else {
             LogitMode::Full
         };
-        let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
+        let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
+            ppn.forward_trunk_batch(
+                devs, slot.id, pos, b_cnt,
+                &emb_batch, &ple_batch, snap0_b, snap1_b, false,
+                logit_mode, false, b_cnt >= 2, true,
+            )
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
             dual.forward_trunk_batch(
                 dev0, dev1, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
@@ -2158,7 +2319,10 @@ impl Model {
 
         // Helper closure for snap rollback + last_h update across dual vs single GPU.
         let rollback_to = |snap_idx: usize, batch_idx: usize| {
-            if let Some((dual, (dev0, dev1))) = dual_ctx {
+            if let Some((ppn, devs)) = ppn_ctx {
+                ppn.restore_gpu_snap(devs, slot.id, snap_idx);
+                ppn.set_last_h_from_batch(devs, slot.id, batch_idx);
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
                 dual.restore_gpu_snap(dev0, dev1, slot.id, snap_idx);
                 dual.set_last_h_from_batch(dev0, dev1, slot.id, batch_idx);
             } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
@@ -2305,7 +2469,31 @@ impl Model {
             return None;
         }
         if params.can_use_gpu_topk(MAX_GPU_TOPK) {
-            if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                let d = self.cfg.n_embd;
+                let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+                let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+                let mut emb = vec![0.0f32; d];
+                self.embed_row(token, &mut emb);
+                slot.ple_token_hist.push(token);
+                let mut ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+                if has_ple {
+                    self.gather_ple_row(&slot.ple_token_hist, &mut ple);
+                }
+                if let Ok(out) = ppn.forward_trunk_batch(
+                    &devs, slot.id, pos, 1, &emb, &ple,
+                    -1, -1, false, LogitMode::TopK(params.top_k), true, false, true,
+                ) {
+                    if let Some(tk) = out.topk.first() {
+                        slot.tokens.push(token);
+                        slot.n_past += 1;
+                        return Some(sampler.sample_from_topk(tk, params));
+                    }
+                } else {
+                    slot.ple_token_hist.pop();
+                    return None;
+                }
+            } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
                 let d = self.cfg.n_embd;
                 let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
                 let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
@@ -2364,6 +2552,25 @@ impl Model {
     /// Evaluate a single token at `pos` inside `slot`, returning logits `[vocab_size]`.
     pub fn forward_token(&self, slot: &mut Slot, token: u32, pos: usize) -> Vec<f32> {
         let c = &self.cfg;
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            let d = c.n_embd;
+            let ple_in_dim = c.ple_n_heads * c.ple_head_dim;
+            let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+            let mut emb = vec![0.0f32; d];
+            self.embed_row(token, &mut emb);
+            slot.ple_token_hist.push(token);
+            let mut ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple);
+            }
+            return match ppn.forward_trunk_batch(
+                &devs, slot.id, pos, 1, &emb, &ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            ) {
+                Ok(out) => out.logits,
+                Err(_) => vec![0.0f32; c.vocab_size],
+            };
+        }
         if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             let d = c.n_embd;
             let ple_in_dim = c.ple_n_heads * c.ple_head_dim;
@@ -2420,6 +2627,34 @@ impl Model {
 
     /// Evaluate a single token at `pos` and return greedy `argmax` token id (fast path).
     pub fn eval_single_argmax(&self, slot: &mut Slot, token: u32) -> (Option<u32>, Vec<f32>) {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            let pos = slot.n_past;
+            if pos >= slot.n_ctx { return (None, Vec::new()); }
+            let d = self.cfg.n_embd;
+            let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+            let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+            let mut emb = vec![0.0f32; d];
+            self.embed_row(token, &mut emb);
+            slot.ple_token_hist.push(token);
+            let mut ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple);
+            }
+            return match ppn.forward_trunk_batch(
+                &devs, slot.id, pos, 1, &emb, &ple,
+                -1, -1, false, LogitMode::Argmax, true, false, true,
+            ) {
+                Ok(out) => {
+                    slot.tokens.push(token);
+                    slot.n_past += 1;
+                    (out.argmax_ids.first().copied(), Vec::new())
+                }
+                Err(_) => {
+                    slot.ple_token_hist.pop();
+                    (None, Vec::new())
+                }
+            };
+        }
         if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
             let pos = slot.n_past;
             if pos >= slot.n_ctx {
