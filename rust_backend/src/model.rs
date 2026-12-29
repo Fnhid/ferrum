@@ -1184,6 +1184,69 @@ impl Model {
         self.dflash.is_some()
     }
 
+    pub fn reset_dflash_slot(&self, slot_id: usize) {
+        if let Some(df) = &self.dflash {
+            if let Some(dev0) = self.stream_gpu() {
+                let dev1 = self.engine.gpu_peer.as_ref().and_then(|g| g.as_stream_device());
+                df.reset_slot_state(dev0, dev1, slot_id);
+            }
+        }
+    }
+
+    /// Run a single-GPU teacher chunk forward pass (`toks.len() <= MAX_BATCH` for `want_topk == 0`,
+    /// or `<= MAX_LOGIT_B` for `want_topk > 0`), projecting the captured DFlash-2 target taps through
+    /// `fc.weight` into `fc_out` (`[toks.len() * n_embd]`) and optionally returning exact GPU Top-K logits.
+    pub fn extract_teacher_chunk_fc_and_topk(
+        &self,
+        slot: &mut Slot,
+        toks: &[u32],
+        want_topk: usize,
+    ) -> Result<(Vec<f32>, Vec<Vec<(u32, f32)>>), String> {
+        let Some(df) = &self.dflash else {
+            return Err("dflash2 engine unavailable".to_string());
+        };
+        let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) else {
+            return Err("extract_teacher_chunk_fc_and_topk requires single-GPU stream plan".to_string());
+        };
+        if toks.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let b_cnt = toks.len();
+        let d = self.cfg.n_embd;
+        let mut emb_batch = vec![0.0f32; b_cnt * d];
+        for (i, &tid) in toks.iter().enumerate() {
+            self.embed_row(tid, &mut emb_batch[i * d..(i + 1) * d]);
+        }
+        let mode = if want_topk > 0 {
+            LogitMode::TopK(want_topk.min(MAX_GPU_TOPK))
+        } else {
+            LogitMode::None
+        };
+        let out = plan.forward_trunk_batch_tree(
+            dev,
+            &self.cfg,
+            slot.id,
+            slot.n_past,
+            b_cnt,
+            &emb_batch,
+            &[],
+            -1,
+            -1,
+            false,
+            mode,
+            false,
+            false,
+            true,
+            0,
+            0,
+        )?;
+        let mut fc_out = vec![0.0f32; b_cnt * d];
+        df.project_taps_to_host(Some((plan, dev)), b_cnt, &mut fc_out)?;
+        slot.n_past += b_cnt;
+        slot.tokens.extend_from_slice(toks);
+        Ok((fc_out, out.topk))
+    }
+
     pub fn gpu_stream_reset_prof(&self) {
         if let Some(p) = &self.gpu_stream { p.reset_profiler(); }
     }

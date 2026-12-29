@@ -9,6 +9,7 @@ mod backend_cuda;
 mod backend_rocm;
 mod backend_vulkan;
 mod chat;
+mod dflash_extract;
 mod fast_index;
 mod gguf;
 mod hybrid;
@@ -46,7 +47,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.15.0";
+pub const FERRUM_VERSION: &str = "0.15.1";
 
 fn print_help() {
     println!(
@@ -149,6 +150,9 @@ fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("ota") {
         std::process::exit(ota::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("dflash-extract") {
+        std::process::exit(dflash_extract::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("install") {
         std::process::exit(installer::run_cli_install(&args[1..]));

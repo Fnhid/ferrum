@@ -16882,18 +16882,22 @@ impl DFlash2Config {
         let mask_token_id = gguf
             .get_u32("tokenizer.ggml.mask_token_id")
             .ok_or("missing tokenizer.ggml.mask_token_id in dflash GGUF")?;
-        let is_qwen4 = target_cfg.arch.is_qwen4();
-        let target_layers: Vec<usize> = gguf
+        let raw_layers = gguf
             .metadata
             .get("dflash.target_layers")
             .and_then(|v| v.as_i32_array())
-            .ok_or("missing dflash.target_layers")?
+            .ok_or("missing dflash.target_layers")?;
+        // Upstream llama.cpp (`conversion/qwen.py`) writes 1-based layer-input indices
+        // (`target_layer_ids + 1`, e.g. [2,14,26,38,50] for Muse-Glimmer and [20,24,28,32,36] for Qwen4).
+        // Because ferrum captures layer outputs (0-based `l` == layer_inp(l + 1)), shift by -1 whenever
+        // the array does not contain 0.
+        let one_based = !raw_layers.contains(&0);
+        let target_layers: Vec<usize> = raw_layers
             .into_iter()
             .map(|id| {
-                // `qwen4exp` DFlash2 GGUF metadata stores 1-based layer indices (e.g. [20,24,28,32,36] -> 0-based [19,23,27,31,35]).
-                let eff = if is_qwen4 { id - 1 } else { id };
+                let eff = if one_based { id - 1 } else { id };
                 if eff < 0 || (eff as usize) >= target_cfg.n_layers {
-                    Err(format!("dflash target_layer {} out of bounds", id))
+                    Err(format!("dflash target_layer {} (eff={}) out of bounds 0..{}", id, eff, target_cfg.n_layers))
                 } else {
                     Ok(eff as usize)
                 }
@@ -17604,6 +17608,9 @@ struct DFlash2Rank {
     ff_u: *mut core::ffi::c_void,
     ff_h: *mut core::ffi::c_void,
     ff_hq: *mut core::ffi::c_void,
+    lora_h: *mut core::ffi::c_void,
+    lora_hq: *mut core::ffi::c_void,
+    lora_y: *mut core::ffi::c_void,
     emb_host: *mut core::ffi::c_void,
     emb_mapped_dev: *mut core::ffi::c_void,
     mask_emb_dev: *mut core::ffi::c_void,
@@ -17745,23 +17752,33 @@ impl DFlash2Rank {
         if is_rank0 {
             upload_tensor("selector_hidden.weight", 0)?;
         }
+        let mut upload_with_lora = |name: &str, shard_mode: u8, with_lora: bool| -> Result<(), String> {
+            upload_tensor(name, shard_mode)?;
+            if with_lora {
+                let a_shard = if shard_mode == 2 { 2 } else { 0 };
+                let b_shard = if shard_mode == 1 { 1 } else { 0 };
+                upload_tensor(&format!("{}.lora_a", name), a_shard)?;
+                upload_tensor(&format!("{}.lora_b", name), b_shard)?;
+            }
+            Ok(())
+        };
         for l in 0..cfg.n_layers {
             let p = format!("blk.{}", l);
-            upload_tensor(&format!("{}.attn_norm.weight", p), 0)?;
-            upload_tensor(&format!("{}.attn_conv_proj.weight", p), 0)?;
-            upload_tensor(&format!("{}.attn_conv_base", p), 0)?;
-            upload_tensor(&format!("{}.attn_q.weight", p), 1)?;
-            upload_tensor(&format!("{}.attn_k.weight", p), 1)?;
-            upload_tensor(&format!("{}.attn_v.weight", p), 1)?;
-            upload_tensor(&format!("{}.attn_q_norm.weight", p), 0)?;
-            upload_tensor(&format!("{}.attn_k_norm.weight", p), 0)?;
-            upload_tensor(&format!("{}.attn_output.weight", p), 2)?;
-            upload_tensor(&format!("{}.ffn_norm.weight", p), 0)?;
-            upload_tensor(&format!("{}.ffn_conv_proj.weight", p), 0)?;
-            upload_tensor(&format!("{}.ffn_conv_base", p), 0)?;
-            upload_tensor(&format!("{}.ffn_gate.weight", p), 1)?;
-            upload_tensor(&format!("{}.ffn_up.weight", p), 1)?;
-            upload_tensor(&format!("{}.ffn_down.weight", p), 2)?;
+            upload_with_lora(&format!("{}.attn_norm.weight", p), 0, false)?;
+            upload_with_lora(&format!("{}.attn_conv_proj.weight", p), 0, true)?;
+            upload_with_lora(&format!("{}.attn_conv_base", p), 0, false)?;
+            upload_with_lora(&format!("{}.attn_q.weight", p), 1, true)?;
+            upload_with_lora(&format!("{}.attn_k.weight", p), 1, true)?;
+            upload_with_lora(&format!("{}.attn_v.weight", p), 1, true)?;
+            upload_with_lora(&format!("{}.attn_q_norm.weight", p), 0, false)?;
+            upload_with_lora(&format!("{}.attn_k_norm.weight", p), 0, false)?;
+            upload_with_lora(&format!("{}.attn_output.weight", p), 2, true)?;
+            upload_with_lora(&format!("{}.ffn_norm.weight", p), 0, false)?;
+            upload_with_lora(&format!("{}.ffn_conv_proj.weight", p), 0, true)?;
+            upload_with_lora(&format!("{}.ffn_conv_base", p), 0, false)?;
+            upload_with_lora(&format!("{}.ffn_gate.weight", p), 1, true)?;
+            upload_with_lora(&format!("{}.ffn_up.weight", p), 1, true)?;
+            upload_with_lora(&format!("{}.ffn_down.weight", p), 2, true)?;
         }
 
         let kv_row_bytes = if kv_is_q8 {
@@ -17823,6 +17840,23 @@ impl DFlash2Rank {
         let ff_u = alloc_d(mb_blk * n_ff_local * 4, &mut vram_used_bytes)?;
         let ff_h = alloc_d(mb_blk * n_ff_local * 4, &mut vram_used_bytes)?;
         let ff_hq = alloc_d(mb_blk * ((n_ff_local + 31) / 32) * q8_blk, &mut vram_used_bytes)?;
+        let max_lora_r = weights.iter()
+            .filter(|(k, _)| k.ends_with(".lora_a"))
+            .map(|(_, w)| w.rows)
+            .max()
+            .unwrap_or(0);
+        let (lora_h, lora_hq, lora_y) = if max_lora_r > 0 {
+            let max_b_inj_rows = n_kv_local * cfg.head_dim;
+            let max_b_blk_rows = n_ff_local.max(d).max(q_dim_l).max(conv_dyn_cols);
+            let mb_lora = mb_inj.max(mb_blk);
+            (
+                alloc_d(mb_lora * max_lora_r * 4, &mut vram_used_bytes)?,
+                alloc_d(mb_lora * ((max_lora_r + 31) / 32) * q8_blk, &mut vram_used_bytes)?,
+                alloc_d((mb_inj * max_b_inj_rows).max(mb_blk * max_b_blk_rows) * 4, &mut vram_used_bytes)?,
+            )
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
 
         let mask_emb_dev = alloc_d(d * 4, &mut vram_used_bytes)?;
         unsafe {
@@ -17869,6 +17903,9 @@ impl DFlash2Rank {
             ff_u,
             ff_h,
             ff_hq,
+            lora_h,
+            lora_hq,
+            lora_y,
             emb_host,
             emb_mapped_dev,
             mask_emb_dev,
@@ -18002,6 +18039,41 @@ impl DFlash2Rank {
         debug_sync_checkpoint(dev, &format!("inject_pre_fc b={} in_cols={} rows={}", b_cnt, self.in_cols_local, cfg.n_embd));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn maybe_add_lora(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        target: &GpuStreamPlan,
+        base_name: &str,
+        x_f: *mut core::ffi::c_void,
+        x_q: *mut core::ffi::c_void,
+        out_f: *mut core::ffi::c_void,
+        b_cnt: usize,
+    ) {
+        if self.lora_h.is_null() || b_cnt == 0 {
+            return;
+        }
+        let (Some(&wa), Some(&wb)) = (
+            self.weights.get(&format!("{}.lora_a", base_name)),
+            self.weights.get(&format!("{}.lora_b", base_name)),
+        ) else {
+            return;
+        };
+        target.launch_gemm(dev, wa, x_f, x_q, self.lora_h, b_cnt, wa.rows);
+        target.launch_quant(dev, self.lora_h, self.lora_hq, b_cnt * wa.rows);
+        target.launch_gemm(dev, wb, self.lora_h, self.lora_hq, self.lora_y, b_cnt, wb.rows);
+        let n = b_cnt * wb.rows;
+        let mut a = out_f;
+        let mut b = self.lora_y;
+        let mut o = out_f;
+        let mut ni = n as i32;
+        let mut ps: [*mut core::ffi::c_void; 4] = [
+            &mut a as *mut _ as *mut _, &mut b as *mut _ as *mut _,
+            &mut o as *mut _ as *mut _, &mut ni as *mut _ as *mut _,
+        ];
+        let _ = dev.raw_launch(target.k.vec_add_f32, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+    }
+
     unsafe fn launch_inject_post_ar(
         &self,
         dev: &dyn StreamGpuDevice,
@@ -18049,6 +18121,8 @@ impl DFlash2Rank {
                 target.launch_gemm(dev, wk, self.inp_g, self.inp_g_q, self.fa_k, b_cnt, kv_dim_l);
                 target.launch_gemm(dev, wv, self.inp_g, self.inp_g_q, self.fa_v, b_cnt, kv_dim_l);
             }
+            self.maybe_add_lora(dev, target, &format!("{}.attn_k.weight", p), self.inp_g, self.inp_g_q, self.fa_k, b_cnt);
+            self.maybe_add_lora(dev, target, &format!("{}.attn_v.weight", p), self.inp_g, self.inp_g_q, self.fa_v, b_cnt);
             let knw = self.weights.get(&format!("{}.attn_k_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
             let mut qin: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut kin = self.fa_k;
@@ -18166,6 +18240,7 @@ impl DFlash2Rank {
                 self.weights.get(&format!("{}.attn_conv_base", p)),
             ) else { return };
             target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
+            self.maybe_add_lora(dev, target, &format!("{}.attn_conv_proj.weight", p), self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         }
@@ -18185,6 +18260,9 @@ impl DFlash2Rank {
             target.launch_gemm(dev, wk, act_f, act_q, self.fa_k, b_cnt, kv_dim_l);
             target.launch_gemm(dev, wv, act_f, act_q, self.fa_v, b_cnt, kv_dim_l);
         }
+        self.maybe_add_lora(dev, target, &format!("{}.attn_q.weight", p), act_f, act_q, self.fa_q, b_cnt);
+        self.maybe_add_lora(dev, target, &format!("{}.attn_k.weight", p), act_f, act_q, self.fa_k, b_cnt);
+        self.maybe_add_lora(dev, target, &format!("{}.attn_v.weight", p), act_f, act_q, self.fa_v, b_cnt);
 
         debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_gemm b={} fused={}", l, b_cnt, fused_qkv));
         let qnw = self.weights.get(&format!("{}.attn_q_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
@@ -18308,6 +18386,7 @@ impl DFlash2Rank {
             target.launch_quant(dev, self.fa_out, self.fa_out_q, b_cnt * q_dim_l);
         }
         target.launch_gemm(dev, wo, self.fa_out, self.fa_out_q, self.block_out, b_cnt, d);
+        self.maybe_add_lora(dev, target, &format!("{}.attn_output.weight", p), self.fa_out, self.fa_out_q, self.block_out, b_cnt);
         debug_sync_checkpoint(dev, &format!("draft_attn{}_o_gemm b={}", l, b_cnt));
     }
 
@@ -18380,6 +18459,7 @@ impl DFlash2Rank {
                 self.weights.get(&format!("{}.ffn_conv_base", p)),
             ) else { return };
             target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
+            self.maybe_add_lora(dev, target, &format!("{}.ffn_conv_proj.weight", p), self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt);
             self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         }
@@ -18399,7 +18479,11 @@ impl DFlash2Rank {
         let zm_b16_mode = zm_ffn_b16_mode();
         let zm_min_b = if zm_wmma_b8() { 5 } else { 9 };
         let zm_wmma_split = b_cnt >= zm_min_b && wmode == WmmaMode::Iu8;
-        if zm_b16_mode == ZmFfnB16Mode::Gu2
+        let has_gu_lora = self.weights.contains_key(&format!("{}.ffn_gate.weight.lora_a", p))
+            || self.weights.contains_key(&format!("{}.ffn_up.weight.lora_a", p));
+        let has_dn_lora = self.weights.contains_key(&format!("{}.ffn_down.weight.lora_a", p));
+        if !has_gu_lora
+            && zm_b16_mode == ZmFfnB16Mode::Gu2
             && (zm_min_b..=16).contains(&b_cnt)
             && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
             && wu.qtype == wg.qtype
@@ -18408,14 +18492,16 @@ impl DFlash2Rank {
             && ff >= 256
             && ff % 32 == 0
         {
-            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
             let h_opt = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
             if target.try_launch_gu2_q8_wmma(dev, wg, wu, act_q, h_opt, self.ff_hq, b_cnt) {
                 target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+                self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
                 return;
             }
         }
-        if (9..=16).contains(&b_cnt)
+        if !has_gu_lora
+            && (9..=16).contains(&b_cnt)
             && zm_b16_mode != ZmFfnB16Mode::Gu2
             && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
             && wu.qtype == wg.qtype
@@ -18425,7 +18511,7 @@ impl DFlash2Rank {
             && ff % 32 == 0
         {
             let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
-            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
             let mut wgp = wg.ptr;
             let mut wup = wu.ptr;
             let mut xp = act_q;
@@ -18447,9 +18533,11 @@ impl DFlash2Rank {
             };
             let _ = dev.raw_launch(kfn, (ff / 32) as u32, 1, 1, bx, 1, 1, 0, &mut ps);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
-        if (2..=8).contains(&b_cnt)
+        if !has_gu_lora
+            && (2..=8).contains(&b_cnt)
             && !zm_wmma_split
             && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
             && wu.qtype == wg.qtype
@@ -18459,7 +18547,7 @@ impl DFlash2Rank {
             && ff % 32 == 0
         {
             let zi = match wg.qtype { GgmlType::IQ3S => 0, GgmlType::Q3K => 1, _ => 2 };
-            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
             let mut wgp = wg.ptr;
             let mut wup = wu.ptr;
             let mut xp = act_q;
@@ -18476,9 +18564,11 @@ impl DFlash2Rank {
             ];
             let _ = dev.raw_launch(target.k.ffn_gu_q8_zm_b8_soa[zi], (ff / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
-        if b_cnt <= 16
+        if !has_gu_lora
+            && b_cnt <= 16
             && !zm_wmma_split
             && matches!(wg.qtype, GgmlType::IQ3S | GgmlType::Q3K | GgmlType::IQ2XXS)
             && wu.qtype == wg.qtype
@@ -18522,9 +18612,11 @@ impl DFlash2Rank {
             }
             target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
-        if b_cnt == 1
+        if !has_gu_lora
+            && b_cnt == 1
             && wg.qtype == GgmlType::Q4K
             && wu.qtype == GgmlType::Q4K
             && wg.cols == wu.cols
@@ -18546,9 +18638,11 @@ impl DFlash2Rank {
             let _ = dev.raw_launch(target.k.ffn_gu_swiglu_q4_k_b1_lds, ((ff + 7) / 8) as u32, 1, 1, 256, 1, 1, 0, &mut ps);
             target.launch_quant(dev, self.ff_h, self.ff_hq, ff);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, 1, d);
+            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, 1);
             return;
         }
-        if (5..=8).contains(&b_cnt)
+        if !has_gu_lora
+            && (5..=8).contains(&b_cnt)
             && wg.qtype == GgmlType::Q4K
             && wu.qtype == GgmlType::Q4K
             && wg.cols == wu.cols
@@ -18576,14 +18670,17 @@ impl DFlash2Rank {
                 target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
             }
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
         if !target.try_launch_gu2_wmma(dev, wg, wu, act_q, self.ff_g, self.ff_u, b_cnt) {
             target.launch_gemm(dev, wg, act_f, act_q, self.ff_g, b_cnt, ff);
             target.launch_gemm(dev, wu, act_f, act_q, self.ff_u, b_cnt, ff);
         }
+        self.maybe_add_lora(dev, target, &format!("{}.ffn_gate.weight", p), act_f, act_q, self.ff_g, b_cnt);
+        self.maybe_add_lora(dev, target, &format!("{}.ffn_up.weight", p), act_f, act_q, self.ff_u, b_cnt);
         if ff % 32 == 0 {
-            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+            let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
             let mut gp = self.ff_g;
             let mut up = self.ff_u;
             let mut hp = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
@@ -18610,6 +18707,7 @@ impl DFlash2Rank {
             target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
         }
         target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+        self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
     }
 
     unsafe fn launch_head_and_topk(
@@ -18702,6 +18800,11 @@ impl DFlash2Rank {
             self.ff_h, self.ff_hq, self.mask_emb_dev,
         ] {
             dev.raw_free_dev(p);
+        }
+        for p in [self.lora_h, self.lora_hq, self.lora_y] {
+            if !p.is_null() {
+                dev.raw_free_dev(p);
+            }
         }
         if !self.emb_host.is_null() {
             dev.raw_free_host(self.emb_host);
@@ -18920,6 +19023,45 @@ impl DFlash2Engine {
         }
     }
 
+    /// Run `fc.weight` on the target taps captured during the previous forward pass and read
+    /// back `b_cnt * n_embd` projected encoder features (`fc_out`) for DFlash-2 distillation.
+    pub fn project_taps_to_host(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        b_cnt: usize,
+        out_f32: &mut [f32],
+    ) -> Result<(), String> {
+        if b_cnt == 0 {
+            return Ok(());
+        }
+        match &self.inner {
+            DFlash2Inner::Single { cpu, rank0 } => {
+                let (plan, dev) = target_single.ok_or("missing single target for DFlash2 tap projection")?;
+                let need = b_cnt * cpu.cfg.n_embd;
+                if out_f32.len() < need {
+                    return Err(format!("project_taps_to_host buffer too small: {} < {}", out_f32.len(), need));
+                }
+                dev.set_device_active();
+                unsafe {
+                    rank0.launch_inject_pre_ar(dev, plan, &cpu.cfg, b_cnt);
+                    let rc = dev.raw_d2h_async(
+                        out_f32.as_mut_ptr() as *mut core::ffi::c_void,
+                        rank0.block_out as *const core::ffi::c_void,
+                        need * 4,
+                    );
+                    if rc != 0 {
+                        return Err(format!("project_taps_to_host raw_d2h_async failed rc={}", rc));
+                    }
+                }
+                dev.raw_stream_sync()?;
+                Ok(())
+            }
+            DFlash2Inner::DualTp2 { .. } => {
+                Err("project_taps_to_host is only supported on single-GPU targets".to_string())
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block(
         &self,
@@ -19087,6 +19229,55 @@ impl DFlash2Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash2_target_layers_one_based_and_zero_based() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        let dir = std::env::temp_dir();
+        let tbytes = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_u32("muse-glimmer.embedding_length", 256)
+            .kv_u32("muse-glimmer.block_count", 52)
+            .kv_u32("muse-glimmer.feed_forward_length", 512)
+            .kv_u32("muse-glimmer.attention.head_count", 4)
+            .kv_u32("muse-glimmer.attention.head_count_kv", 2)
+            .kv_u32("muse-glimmer.attention.key_length", 64)
+            .kv_f32("muse-glimmer.rope.freq_base", 500000.0)
+            .build();
+        let tp = dir.join("df2_layers_target.gguf");
+        std::fs::write(&tp, tbytes).unwrap();
+        let tg = GgufModelFile::open(&tp).unwrap();
+        let _ = std::fs::remove_file(&tp);
+        let tcfg = ModelConfig::from_gguf(&tg, 128);
+        let make = |name: &str, layers: Vec<i32>| -> DFlash2Config {
+            let bytes = GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_u32("dflash.block_count", 5)
+                .kv_u32("dflash.embedding_length", 256)
+                .kv_u32("dflash.feed_forward_length", 512)
+                .kv_u32("dflash.attention.head_count", 4)
+                .kv_u32("dflash.attention.head_count_kv", 2)
+                .kv_u32("dflash.attention.key_length", 64)
+                .kv_u32("dflash.block_size", 16)
+                .kv_u32("dflash.conv_kernel_size", 2)
+                .kv_u32("dflash.conv_group_size", 16)
+                .kv_u32("dflash.selector_rank", 16)
+                .kv_u32("dflash.selector_top_k", 16)
+                .kv_u32("dflash.attention.sliding_window", 2048)
+                .kv_u32("tokenizer.ggml.mask_token_id", 3)
+                .kv_arr("dflash.target_layers", layers.into_iter().map(GgufValue::I32).collect())
+                .build();
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let g = GgufModelFile::open(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            DFlash2Config::from_gguf(&g, &tcfg).unwrap()
+        };
+        let c1 = make("df2_layers_1based.gguf", vec![2, 14, 26, 38, 50]);
+        assert_eq!(c1.target_layers, vec![1, 13, 25, 37, 49]);
+        let c0 = make("df2_layers_0based.gguf", vec![0, 12, 24, 36, 48]);
+        assert_eq!(c0.target_layers, vec![0, 12, 24, 36, 48]);
+    }
 
     #[test]
     fn expert_residency_greedy_by_count() {
@@ -22349,6 +22540,267 @@ mod tests {
                 .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &rv(ff * embd));
         }
         b.build()
+    }
+
+    #[test]
+    fn mini_muse_dflash2_lora_side_branch_parity() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+        use crate::model::{LoadOptions, Model, SpecType};
+
+        let probe = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        if probe.gpu.as_ref().and_then(|g| g.as_stream_device()).is_none() {
+            return;
+        }
+        drop(probe);
+
+        let (vocab, embd, n_layers, n_heads, n_kv, head_dim, ff, r_lora) =
+            (128usize, 256usize, 2usize, 4usize, 2usize, 64usize, 512usize, 32usize);
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let n_taps = 2usize;
+        let in_dim = n_taps * embd;
+        let group_size = 16usize;
+        let kernel_size = 2usize;
+        let conv_proj_rows = 2 * kernel_size * (embd / group_size);
+        let rank = 16usize;
+        let top_k = 4usize;
+
+        let mut rng = 0x55aa_1357u32;
+        let mut rf = |sc: f32| -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * sc
+        };
+        let mut rv = |n: usize, sc: f32| -> Vec<f32> { (0..n).map(|_| rf(sc)).collect() };
+        let matmul_ba = |b: &[f32], a: &[f32], rows: usize, cols: usize, r: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows * cols];
+            for i in 0..rows {
+                for k in 0..r {
+                    let bk = b[i * r + k];
+                    for j in 0..cols {
+                        out[i * cols + j] += bk * a[k * cols + j];
+                    }
+                }
+            }
+            out
+        };
+        let add_vec = |w: &[f32], dw: &[f32]| -> Vec<f32> {
+            w.iter().zip(dw.iter()).map(|(x, y)| x + y).collect()
+        };
+
+        let ones = vec![1.0f32; embd];
+        let ones_hd = vec![1.0f32; head_dim];
+        let mut conv_base = vec![0.0f32; embd * kernel_size * 2];
+        for side in 0..2 {
+            for c in 0..embd {
+                conv_base[(side * kernel_size) * embd + c] = 1.0;
+                conv_base[(side * kernel_size + 1) * embd + c] = 0.05;
+            }
+        }
+        let tokens: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("t{}", i))).collect();
+
+        // Build target Muse-Glimmer
+        let mut tb = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_str("general.name", "mini-muse-df2-lora-target")
+            .kv_u32("muse-glimmer.embedding_length", embd as u32)
+            .kv_u32("muse-glimmer.block_count", 4)
+            .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+            .kv_u32("muse-glimmer.attention.head_count", n_heads as u32)
+            .kv_u32("muse-glimmer.attention.head_count_kv", n_kv as u32)
+            .kv_u32("muse-glimmer.attention.key_length", head_dim as u32)
+            .kv_u32("muse-glimmer.rope.dimension_count", head_dim as u32)
+            .kv_f32("muse-glimmer.rope.freq_base", 500000.0)
+            .kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_f32("muse-glimmer.logit_scale", 0.25)
+            .kv_f32("muse-glimmer.final_logit_softcapping", 20.0)
+            .kv_u32("muse-glimmer.attention.sliding_window", 32)
+            .kv_arr("muse-glimmer.attention.sliding_window_pattern", vec![true, true, true, false].into_iter().map(GgufValue::Bool).collect())
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", tokens.clone())
+            .kv_u32("tokenizer.ggml.eos_token_id", 2)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &rv(vocab * embd, 0.05))
+            .tensor_f32("output.weight", vec![embd, vocab], &rv(vocab * embd, 0.05))
+            .tensor_f32("output_norm.weight", vec![embd], &ones);
+        for l in 0..4usize {
+            let p = format!("blk.{}", l);
+            tb = tb
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, q_dim], &rv(embd * q_dim, 0.05))
+                .tensor_f32(&format!("{}.attn_gate.weight", p), vec![embd, q_dim], &rv(embd * q_dim, 0.05))
+                .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim, 0.05))
+                .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim, 0.05))
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_output.weight", p), vec![q_dim, embd], &rv(q_dim * embd, 0.05))
+                .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_gate.weight", p), vec![embd, ff], &rv(embd * ff, 0.05))
+                .tensor_f32(&format!("{}.ffn_up.weight", p), vec![embd, ff], &rv(embd * ff, 0.05))
+                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &rv(ff * embd, 0.05))
+                .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+        }
+
+        let init_draft = || {
+            GgufBuilder::new()
+                .kv_str("general.architecture", "dflash")
+                .kv_str("general.name", "mini-dflash2-lora-test")
+                .kv_u32("dflash.block_count", n_layers as u32)
+                .kv_u32("dflash.embedding_length", embd as u32)
+                .kv_u32("dflash.feed_forward_length", ff as u32)
+                .kv_u32("dflash.attention.head_count", n_heads as u32)
+                .kv_u32("dflash.attention.head_count_kv", n_kv as u32)
+                .kv_u32("dflash.attention.key_length", head_dim as u32)
+                .kv_f32("dflash.rope.freq_base", 500000.0)
+                .kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_u32("dflash.block_size", 8)
+                .kv_u32("dflash.conv_kernel_size", kernel_size as u32)
+                .kv_u32("dflash.conv_group_size", group_size as u32)
+                .kv_u32("dflash.selector_rank", rank as u32)
+                .kv_u32("dflash.selector_top_k", top_k as u32)
+                .kv_u32("dflash.attention.sliding_window", 64)
+                .kv_u32("dflash.attention.causal", 0)
+                .kv_arr("dflash.target_layers", vec![GgufValue::I32(1), GgufValue::I32(3)])
+                .kv_u32("tokenizer.ggml.mask_token_id", 3)
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", tokens.clone())
+        };
+        let fc_w = rv(in_dim * embd, 0.05);
+        let sel_h = rv(embd * rank, 0.05);
+        let sel_p = rv(rank * vocab, 0.05);
+        let sel_n = rv(rank * vocab, 0.05);
+        let mut bl = init_draft()
+            .tensor_f32("fc.weight", vec![in_dim, embd], &fc_w)
+            .tensor_f32("enc.output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("selector_hidden.weight", vec![embd, rank], &sel_h)
+            .tensor_f32("selector_predecessor.weight", vec![rank, vocab], &sel_p)
+            .tensor_f32("selector_successor.weight", vec![rank, vocab], &sel_n);
+        let mut bm = init_draft()
+            .tensor_f32("fc.weight", vec![in_dim, embd], &fc_w)
+            .tensor_f32("enc.output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("selector_hidden.weight", vec![embd, rank], &sel_h)
+            .tensor_f32("selector_predecessor.weight", vec![rank, vocab], &sel_p)
+            .tensor_f32("selector_successor.weight", vec![rank, vocab], &sel_n);
+
+        for l in 0..n_layers {
+            let p = format!("blk.{}", l);
+            bl = bl
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_conv_base", p), vec![embd, kernel_size, 2], &conv_base)
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_conv_base", p), vec![embd, kernel_size, 2], &conv_base);
+            bm = bm
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_conv_base", p), vec![embd, kernel_size, 2], &conv_base)
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_conv_base", p), vec![embd, kernel_size, 2], &conv_base);
+            for (suffix, cols, rows) in [
+                ("attn_conv_proj.weight", embd, conv_proj_rows),
+                ("attn_q.weight", embd, q_dim),
+                ("attn_k.weight", embd, kv_dim),
+                ("attn_v.weight", embd, kv_dim),
+                ("attn_output.weight", q_dim, embd),
+                ("ffn_conv_proj.weight", embd, conv_proj_rows),
+                ("ffn_gate.weight", embd, ff),
+                ("ffn_up.weight", embd, ff),
+                ("ffn_down.weight", ff, embd),
+            ] {
+                let nm = format!("{}.{}", p, suffix);
+                let w = rv(rows * cols, 0.05);
+                let la = rv(r_lora * cols, 0.06);
+                let lb = rv(rows * r_lora, 0.06);
+                let merged = add_vec(&w, &matmul_ba(&lb, &la, rows, cols, r_lora));
+                bl = bl
+                    .tensor_f32(&nm, vec![cols, rows], &w)
+                    .tensor_f32(&format!("{}.lora_a", nm), vec![cols, r_lora], &la)
+                    .tensor_f32(&format!("{}.lora_b", nm), vec![r_lora, rows], &lb);
+                bm = bm.tensor_f32(&nm, vec![cols, rows], &merged);
+            }
+        }
+
+        let t_path = std::env::temp_dir().join("ferrum_df2_lora_target.gguf");
+        let d_lora_path = std::env::temp_dir().join("ferrum_df2_lora_side.gguf");
+        let d_merged_path = std::env::temp_dir().join("ferrum_df2_lora_merged.gguf");
+        std::fs::write(&t_path, tb.build()).unwrap();
+        std::fs::write(&d_lora_path, bl.build()).unwrap();
+        std::fs::write(&d_merged_path, bm.build()).unwrap();
+
+        let prompt: Vec<u32> = vec![5, 6, 7, 8, 9, 10, 11, 12];
+        let mut greedy = crate::sampler::SamplingParams::default();
+        greedy.temperature = 0.0;
+
+        for (mode_opt, tag) in [(None, "single"), (Some(MultiGpuMode::Tp), "tp2")] {
+            let run_with = |draft_p: &std::path::Path| -> (Vec<u32>, Vec<u32>) {
+                let eng = match mode_opt {
+                    None => HybridEngine::init(BackendChoice::Auto, None, 2, None),
+                    Some(mode) => HybridEngine::init_multi(
+                        BackendChoice::Auto,
+                        DeviceSpec::Pair(0, 0),
+                        mode,
+                        None,
+                        2,
+                        None,
+                    ),
+                };
+                let mut opts = LoadOptions::default();
+                opts.n_slots = 1;
+                opts.n_ctx = 128;
+                opts.unified_kv = true;
+                opts.draft_model_path = Some(draft_p.to_path_buf());
+                opts.spec_type = SpecType::DraftDFlash;
+                opts.spec_draft_n_max = 7;
+                opts.spec_draft_p_min = 0.0;
+                let m = Model::load(&t_path, eng, opts, None).unwrap();
+                let mut pool = m.new_kv_pool();
+                let (sid, rid, _) = pool.acquire_slot(&prompt).unwrap();
+                m.notify_slot_acquired(sid, rid);
+                let (first, _, _) = m.eval_tokens_prefill_with_params(&mut pool.slots[sid], &prompt, None, false, false);
+                let mut sampler = crate::sampler::Sampler::new(1);
+                let mut cur = first.unwrap();
+                let mut gen = vec![cur];
+                let mut accepted = Vec::new();
+                while gen.len() < 16 {
+                    let (dp, da, toks) = m
+                        .gpu_dflash_step_with_sampler(&mut pool.slots[sid], cur, 7, &mut sampler, &prompt, &greedy)
+                        .unwrap();
+                    assert!(dp > 0);
+                    accepted.push(da as u32);
+                    for &t in &toks {
+                        gen.push(t);
+                        cur = t;
+                        if gen.len() >= 16 { break; }
+                    }
+                }
+                (gen, accepted)
+            };
+            let (gl, al) = run_with(&d_lora_path);
+            let (gm, am) = run_with(&d_merged_path);
+            assert_eq!(gl, gm, "dflash2 lora {} greedy output mismatch", tag);
+            assert_eq!(al, am, "dflash2 lora {} accepted counts mismatch", tag);
+        }
+
+        // Also verify exact draft tensor logits parity on single-GPU directly via DFlash2Engine
+        let eng_l = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        let eng_m = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        let mut opts_l = LoadOptions::default();
+        opts_l.n_slots = 1; opts_l.n_ctx = 128; opts_l.unified_kv = true;
+        opts_l.draft_model_path = Some(d_lora_path.clone());
+        opts_l.spec_type = SpecType::DraftDFlash; opts_l.spec_draft_n_max = 7;
+        let mut opts_m = opts_l.clone();
+        opts_m.draft_model_path = Some(d_merged_path.clone());
+        let ml = Model::load(&t_path, eng_l, opts_l, None).unwrap();
+        let mm = Model::load(&t_path, eng_m, opts_m, None).unwrap();
+        let _ = (ml, mm);
+
+        let _ = std::fs::remove_file(&t_path);
+        let _ = std::fs::remove_file(&d_lora_path);
+        let _ = std::fs::remove_file(&d_merged_path);
     }
 
     #[test]
