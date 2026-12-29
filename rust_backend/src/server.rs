@@ -468,7 +468,9 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
             }
             ("GET", "/props") => {
                 let is_muse = state.model.cfg.arch.is_muse_glimmer();
-                let kv_mutates_effort = is_muse || state.model.cfg.arch.is_qwen4();
+                let is_gemma4 = state.model.cfg.arch.is_gemma4();
+                let is_glm4 = state.model.cfg.arch.is_glm4();
+                let kv_mutates_effort = is_muse || state.model.cfg.arch.is_qwen4() || is_gemma4 || is_glm4;
                 let effort_levels = if is_muse {
                     vec![
                         json::Val::Str("low".to_string()),
@@ -1192,10 +1194,16 @@ fn generate_for_prompt(
 
         let mut sampler = Sampler::new(params.seed);
         let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
+        let is_gemma4 = state.model.cfg.arch.is_gemma4();
         let (think_end_tok, mut close_seq) = if is_muse {
             (
                 state.model.tok.eom_id,
                 state.model.tok.encode("<|eom|><|start|>assistant ", false),
+            )
+        } else if is_gemma4 {
+            (
+                state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id),
+                state.model.tok.encode("\n<channel|>", false),
             )
         } else {
             (

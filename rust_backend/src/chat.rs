@@ -414,6 +414,22 @@ pub fn is_muse_glimmer_id(s: &str) -> bool {
     low.contains("glimmer") || low.contains("muse-glimmer") || low.contains("muse_glimmer")
 }
 
+/// Detect Google Gemma 4 (`gemma4`) architecture or model alias.
+pub fn is_gemma4_id(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("gemma4") || low.contains("gemma-4") || low.contains("gemma_4")
+}
+
+/// Detect Zhipu GLM-4.7 / GLM-4 (`glm4` / `glm4moe` / `chatglm4`) architecture or model alias.
+pub fn is_glm4_id(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low == "glm4"
+        || low == "glm4moe"
+        || low.contains("glm-4")
+        || low.contains("glm4")
+        || low.contains("chatglm4")
+}
+
 /// Strip at most one leading `\r\n`/`\n` and one trailing `\r\n`/`\n` without destroying
 /// leading indentation on line 1 of multi-line `edit_file` code blocks.
 fn strip_single_outer_newline(mut s: &str) -> &str {
@@ -443,7 +459,9 @@ pub fn format_chat_prompt(
     preserve_thinking: bool,
 ) -> (String, bool) {
     let is_muse = is_muse_glimmer_id(arch);
-    let is_qwen4 = !is_muse && (arch.eq_ignore_ascii_case("qwen4exp") || arch.to_ascii_lowercase().contains("qwen4"));
+    let is_gemma4 = !is_muse && is_gemma4_id(arch);
+    let is_glm4 = !is_muse && !is_gemma4 && is_glm4_id(arch);
+    let is_qwen4 = !is_muse && !is_gemma4 && !is_glm4 && (arch.eq_ignore_ascii_case("qwen4exp") || arch.to_ascii_lowercase().contains("qwen4"));
     let use_chatml = has_im_start || arch.to_ascii_lowercase().contains("qwen") || !has_llama3_hdr;
 
     let is_synthetic_harness_user = |m: &json::Val| -> bool {
@@ -457,6 +475,316 @@ pub fn format_chat_prompt(
             || t.starts_with("[Adversarial")
             || t.starts_with("[Background Task")
     };
+
+    if is_gemma4 {
+        let think_on = enable_thinking != Some(false)
+            && !matches!(
+                reasoning_effort.map(|s| s.trim().to_ascii_lowercase()),
+                Some(ref e) if e == "off" || e == "none"
+            );
+        let mut sys_body = String::new();
+        for m in messages {
+            let r = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if r == "system" || r == "developer" {
+                let c = msg_content_str(m);
+                if !c.trim().is_empty() {
+                    if !sys_body.is_empty() {
+                        sys_body.push_str("\n\n");
+                    }
+                    sys_body.push_str(c.trim());
+                }
+            }
+        }
+        let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+        let mut prompt = String::new();
+        if think_on || !sys_body.is_empty() || has_tools {
+            prompt.push_str("<|turn>system\n");
+            let mut need_sep = false;
+            if think_on {
+                prompt.push_str("<|think|>");
+                need_sep = true;
+            }
+            if !sys_body.is_empty() {
+                if need_sep {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str(&sys_body);
+                need_sep = true;
+            }
+            if let Some(ts) = tools {
+                if !ts.is_empty() {
+                    if need_sep {
+                        prompt.push_str("\n\n");
+                    }
+                    for t in ts {
+                        let name = t
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| t.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        prompt.push_str("<|tool>declaration:");
+                        prompt.push_str(name);
+                        prompt.push_str(&render_tool_schema_json(t));
+                        prompt.push_str("<tool|>\n");
+                    }
+                    prompt.push_str("To call a tool, emit <|tool_call>call:{name}{arg:value}<tool_call|>.");
+                }
+            }
+            prompt.push_str("<turn|>\n");
+        }
+        let last_user_idx = if !preserve_thinking {
+            messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("user")
+                        && !is_synthetic_harness_user(m)
+                })
+                .map(|(i, _)| i)
+                .last()
+                .map(|i| i as isize)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+        let mut call_id_to_name: BTreeMap<String, String> = BTreeMap::new();
+        for (idx, m) in messages.iter().enumerate() {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if role == "system" || role == "developer" {
+                continue;
+            }
+            if role == "user" {
+                prompt.push_str("<|turn>user\n");
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("<turn|>\n");
+            } else if role == "assistant" {
+                let reasoning = if !preserve_thinking && (idx as isize) < last_user_idx {
+                    ""
+                } else if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                    rc.trim()
+                } else if let Some(r) = m.get("reasoning").and_then(|v| v.as_str()) {
+                    r.trim()
+                } else {
+                    ""
+                };
+                let content = msg_content_str(m);
+                prompt.push_str("<|turn>model\n<|channel>thought\n");
+                prompt.push_str(reasoning);
+                prompt.push_str("<channel|>");
+                prompt.push_str(content.trim());
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                    for tc in tcs {
+                        let fn_obj = tc.get("function");
+                        let name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| tc.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if let Some(cid) = tc.get("id").and_then(|v| v.as_str()) {
+                            call_id_to_name.insert(cid.to_string(), name.to_string());
+                        }
+                        let args_val = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .or_else(|| tc.get("arguments"));
+                        let args_json = match args_val {
+                            Some(json::Val::Str(s)) => {
+                                let t = s.trim();
+                                if t.starts_with('{') { t.to_string() } else { "{}".to_string() }
+                            }
+                            Some(obj @ json::Val::Obj(_)) => obj.to_json(),
+                            _ => "{}".to_string(),
+                        };
+                        prompt.push_str("<|tool_call>call:");
+                        prompt.push_str(name);
+                        prompt.push_str(&args_json);
+                        prompt.push_str("<tool_call|>");
+                    }
+                }
+                prompt.push_str("<turn|>\n");
+            } else if role == "tool" {
+                let tname = m
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        m.get("tool_call_id")
+                            .and_then(|v| v.as_str())
+                            .and_then(|cid| call_id_to_name.get(cid).cloned())
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                let raw_c = msg_content_str(m);
+                let resp_obj = match json::parse(raw_c.trim()) {
+                    Ok(v @ json::Val::Obj(_)) => v.to_json(),
+                    _ => {
+                        let mut map = BTreeMap::new();
+                        map.insert("result".to_string(), json::Val::Str(raw_c));
+                        json::Val::Obj(map).to_json()
+                    }
+                };
+                prompt.push_str("<|turn>user\n<|tool_response>response:");
+                prompt.push_str(&tname);
+                prompt.push_str(&resp_obj);
+                prompt.push_str("<tool_response|><turn|>\n");
+            }
+        }
+        if think_on {
+            prompt.push_str("<|turn>model\n<|channel>thought\n");
+            return (prompt, true);
+        }
+        prompt.push_str("<|turn>model\n<|channel>thought\n<channel|>");
+        return (prompt, false);
+    }
+
+    if is_glm4 {
+        let think_on = enable_thinking != Some(false)
+            && !matches!(
+                reasoning_effort.map(|s| s.trim().to_ascii_lowercase()),
+                Some(ref e) if e == "off" || e == "none"
+            );
+        let mut lead_end = 0usize;
+        let mut sys_body = String::new();
+        while lead_end < messages.len() {
+            let r = messages[lead_end].get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if r == "system" || r == "developer" {
+                let c = msg_content_str(&messages[lead_end]);
+                if !c.trim().is_empty() {
+                    if !sys_body.is_empty() {
+                        sys_body.push_str("\n\n");
+                    }
+                    sys_body.push_str(c.trim());
+                }
+                lead_end += 1;
+            } else {
+                break;
+            }
+        }
+        let mut prompt = String::from("[gMASK]<sop>");
+        let has_tools = tools.map(|t| !t.is_empty()).unwrap_or(false);
+        if !sys_body.is_empty() || has_tools {
+            prompt.push_str("<|system|>\n");
+            if !sys_body.is_empty() {
+                prompt.push_str(&sys_body);
+            }
+            if let Some(ts) = tools {
+                if !ts.is_empty() {
+                    if !sys_body.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str("# Tools\n\n<tools>\n");
+                    for t in ts {
+                        prompt.push_str(&render_tool_schema_json(t));
+                        prompt.push('\n');
+                    }
+                    prompt.push_str(
+                        "</tools>\n\nFor each function call, use:\n\
+                         <tool_call>{function-name}\n\
+                         <arg_key>{arg-name}</arg_key>\n\
+                         <arg_value>{arg-value}</arg_value>\n\
+                         </tool_call>",
+                    );
+                }
+            }
+        }
+        let last_user_idx = if !preserve_thinking {
+            messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.get("role").and_then(|v| v.as_str()) == Some("user")
+                        && !is_synthetic_harness_user(m)
+                })
+                .map(|(i, _)| i)
+                .last()
+                .map(|i| i as isize)
+                .unwrap_or(-1)
+        } else {
+            -1
+        };
+        for (idx, m) in messages.iter().enumerate() {
+            if idx < lead_end {
+                continue;
+            }
+            let raw_role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            if raw_role == "system" || raw_role == "developer" {
+                prompt.push_str("<|system|>\n");
+                prompt.push_str(&msg_content_str(m));
+            } else if raw_role == "user" {
+                prompt.push_str("<|user|>\n");
+                prompt.push_str(&msg_content_str(m));
+            } else if raw_role == "assistant" {
+                let reasoning = if !preserve_thinking && (idx as isize) < last_user_idx {
+                    ""
+                } else if let Some(rc) = m.get("reasoning_content").and_then(|v| v.as_str()) {
+                    rc.trim()
+                } else if let Some(r) = m.get("reasoning").and_then(|v| v.as_str()) {
+                    r.trim()
+                } else {
+                    ""
+                };
+                let content = msg_content_str(m);
+                prompt.push_str("<|assistant|><think>");
+                prompt.push_str(reasoning);
+                prompt.push_str("</think>");
+                prompt.push_str(content.trim());
+                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                    for tc in tcs {
+                        let fn_obj = tc.get("function");
+                        let name = fn_obj
+                            .and_then(|f| f.get("name"))
+                            .or_else(|| tc.get("name"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        prompt.push_str("<tool_call>");
+                        prompt.push_str(name);
+                        prompt.push('\n');
+                        let args_val = fn_obj
+                            .and_then(|f| f.get("arguments"))
+                            .or_else(|| tc.get("arguments"));
+                        let parsed_obj: Option<json::Val> = match args_val {
+                            Some(json::Val::Str(s)) => {
+                                let t = s.trim();
+                                if t.is_empty() { None } else { json::parse(t).ok() }
+                            }
+                            Some(v @ json::Val::Obj(_)) => Some(v.clone()),
+                            _ => None,
+                        };
+                        if let Some(json::Val::Obj(map)) = parsed_obj {
+                            for (k, v) in &map {
+                                prompt.push_str("<arg_key>");
+                                prompt.push_str(k);
+                                prompt.push_str("</arg_key>\n<arg_value>");
+                                if let json::Val::Str(s) = v {
+                                    prompt.push_str(s);
+                                } else {
+                                    prompt.push_str(&v.to_json());
+                                }
+                                prompt.push_str("</arg_value>\n");
+                            }
+                        }
+                        prompt.push_str("</tool_call>");
+                    }
+                }
+            } else if raw_role == "tool" {
+                prompt.push_str("<|observation|>\n<tool_response>\n");
+                prompt.push_str(&msg_content_str(m));
+                prompt.push_str("\n</tool_response>");
+            }
+        }
+        prompt.push_str("<|assistant|><think>");
+        if think_on {
+            return (prompt, true);
+        }
+        prompt.push_str("</think>");
+        return (prompt, false);
+    }
 
     if is_muse {
         let norm_eff = reasoning_effort.map(|eff| match eff.trim().to_ascii_lowercase().as_str() {
@@ -1120,20 +1448,22 @@ pub fn extract_reasoning_and_tools_with_known(
         owned_rest = kept;
         rest = &owned_rest;
     } else if started_in_think {
-        let end_think = rest.find("</think>").map(|p| (p, "</think>".len()));
-        let end_eom = rest.find("<|eom|>").map(|p| (p, "<|eom|>".len()));
-        let chosen_end = match (end_think, end_eom) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let cands = [
+            rest.find("</think>").map(|p| (p, "</think>".len())),
+            rest.find("<|eom|>").map(|p| (p, "<|eom|>".len())),
+            rest.find("<channel|>").map(|p| (p, "<channel|>".len())),
+            rest.find("<thought|>").map(|p| (p, "<thought|>".len())),
+        ];
+        let chosen_end = cands.into_iter().flatten().min_by_key(|x| x.0);
         if let Some((end_p, tag_len)) = chosen_end {
             reasoning = rest[..end_p].trim().to_string();
             rest = &rest[end_p + tag_len..];
         } else if let Some(at_p) = rest.find("<atem:function_calls>").or_else(|| rest.find("<atem:invoke")) {
             reasoning = rest[..at_p].trim().to_string();
             rest = &rest[at_p..];
+        } else if let Some(gt_p) = rest.find("<|tool_call>") {
+            reasoning = rest[..gt_p].trim().to_string();
+            rest = &rest[gt_p..];
         } else if let Some(tc_p) = rest.find("<tool_call>") {
             // Rescue tool calls emitted when `</think>` was omitted or truncated.
             reasoning = rest[..tc_p].trim().to_string();
@@ -1143,6 +1473,31 @@ pub fn extract_reasoning_and_tools_with_known(
             rest = &rest[fn_p..];
         } else {
             return (strip_muse_channel_headers(rest).trim().to_string(), String::new(), Vec::new());
+        }
+    } else if let Some((st, stag_len, etag)) = [
+        rest.find("<|channel>thought").map(|p| (p, "<|channel>thought".len(), "<channel|>")),
+        rest.find("<|thought>").map(|p| (p, "<|thought>".len(), "<thought|>")),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|x| x.0)
+    {
+        let after = &rest[st + stag_len..];
+        if let Some(ed) = after.find(etag) {
+            reasoning = after[..ed].trim().to_string();
+            let mut combined = String::with_capacity(rest.len());
+            combined.push_str(&rest[..st]);
+            combined.push_str(&after[ed + etag.len()..]);
+            return extract_tools_with_fallbacks(&combined, reasoning, known_tools);
+        } else if let Some(gt_p) = after.find("<|tool_call>").or_else(|| after.find("<tool_call>")) {
+            reasoning = after[..gt_p].trim().to_string();
+            let mut combined = String::with_capacity(rest.len());
+            combined.push_str(&rest[..st]);
+            combined.push_str(&after[gt_p..]);
+            return extract_tools_with_fallbacks(&combined, reasoning, known_tools);
+        } else {
+            reasoning = after.trim().to_string();
+            return (reasoning, rest[..st].trim().to_string(), Vec::new());
         }
     } else if let Some(st) = rest.find("<think>") {
         let after = &rest[st + "<think>".len()..];
@@ -1182,6 +1537,44 @@ fn extract_tools_with_fallbacks(
         if !atem_calls.is_empty() {
             let clean_c = strip_muse_channel_headers(&cleaned_atem).trim().to_string();
             return (reasoning, clean_c, atem_calls);
+        }
+    }
+
+    // 0b. Google Gemma 4 `<|tool_call>call:name{...}<tool_call|>` extraction
+    if rest.contains("<|tool_call>") {
+        let mut g_content = String::new();
+        let mut scan = rest;
+        while let Some(st) = scan.find("<|tool_call>") {
+            g_content.push_str(&scan[..st]);
+            let after = &scan[st + "<|tool_call>".len()..];
+            if let Some(ed) = after.find("<tool_call|>") {
+                let body = after[..ed].trim();
+                if let Some(tc) = parse_gemma4_tool_call(body, idx) {
+                    calls.push(tc);
+                    idx += 1;
+                }
+                scan = &after[ed + "<tool_call|>".len()..];
+            } else {
+                let body = after.trim();
+                if let Some(tc) = parse_gemma4_tool_call(body, idx) {
+                    calls.push(tc);
+                    idx += 1;
+                } else {
+                    g_content.push_str(&scan[st..]);
+                }
+                scan = "";
+                break;
+            }
+        }
+        g_content.push_str(scan);
+        if !calls.is_empty() {
+            let clean_c = g_content
+                .replace("<turn|>", "")
+                .replace("<end_of_turn>", "")
+                .replace("<channel|>", "")
+                .trim()
+                .to_string();
+            return (reasoning, clean_c, calls);
         }
     }
 
@@ -1234,6 +1627,11 @@ fn extract_tools_with_fallbacks(
         strip_muse_channel_headers(&content)
     } else {
         content
+    };
+    let final_content = if final_content.contains("<turn|>") || final_content.contains("<end_of_turn>") {
+        final_content.replace("<turn|>", "").replace("<end_of_turn>", "")
+    } else {
+        final_content
     };
     (reasoning, final_content.trim().to_string(), calls)
 }
@@ -1381,6 +1779,135 @@ pub fn rescue_prose_or_json_tool_calls(text: &str, known_tools: &[String]) -> Ve
     md_calls
 }
 
+fn normalize_gemma4_obj_to_json(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut i = 0usize;
+    let mut in_std_str = false;
+    let mut expect_key = false;
+    while i < bytes.len() {
+        if in_std_str {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            if ch == '\\' {
+                let next_i = i + ch.len_utf8();
+                if next_i < bytes.len() {
+                    let nch = raw[next_i..].chars().next().unwrap();
+                    out.push(nch);
+                    i = next_i + nch.len_utf8();
+                    continue;
+                }
+            } else if ch == '"' {
+                in_std_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        // Gemma 4 raw string delimiter `<|"|>...<|"|>`
+        if raw[i..].starts_with("<|\"|>") {
+            let after = &raw[i + 5..];
+            let end_rel = after.find("<|\"|>").unwrap_or(after.len());
+            json::write_str(&mut out, &after[..end_rel]);
+            expect_key = false;
+            i += 5 + end_rel + if end_rel < after.len() { 5 } else { 0 };
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        if ch == '"' {
+            in_std_str = true;
+            expect_key = false;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '{' || ch == ',' {
+            expect_key = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            expect_key = false;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if expect_key && (ch.is_ascii_alphabetic() || ch == '_') {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut k = j;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b':' {
+                out.push('"');
+                out.push_str(&raw[start..j]);
+                out.push('"');
+                out.push(':');
+                expect_key = false;
+                i = k + 1;
+                continue;
+            }
+            expect_key = false;
+            out.push_str(&raw[start..j]);
+            i = j;
+            continue;
+        }
+        if ch == ':' {
+            expect_key = false;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_gemma4_tool_call(body: &str, idx: usize) -> Option<ToolCall> {
+    let trimmed = body.trim().trim_end_matches("<turn|>").trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let id = format!("call_{}", idx + 1);
+    if trimmed.starts_with('{') {
+        return parse_tool_call_body(trimmed, idx);
+    }
+    let inner = trimmed.strip_prefix("call:").unwrap_or(trimmed).trim();
+    if let Some(brace) = inner.find('{') {
+        let name = inner[..brace].trim().to_string();
+        if name.is_empty() || name.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut obj_slice = inner[brace..].trim();
+        if let Some(end_b) = obj_slice.rfind('}') {
+            obj_slice = &obj_slice[..=end_b];
+        } else {
+            return None;
+        }
+        let norm = normalize_gemma4_obj_to_json(obj_slice);
+        if let Ok(v) = json::parse(&norm) {
+            return Some(ToolCall {
+                id,
+                name,
+                arguments: v.to_json(),
+            });
+        }
+        return Some(ToolCall {
+            id,
+            name,
+            arguments: norm,
+        });
+    }
+    None
+}
+
 fn parse_tool_call_body(body: &str, idx: usize) -> Option<ToolCall> {
     let id = format!("call_{}", idx + 1);
     // 1. JSON format: {"name": "...", "arguments": {...}} or {"name": "...", "input": {...}}
@@ -1400,6 +1927,52 @@ fn parse_tool_call_body(body: &str, idx: usize) -> Option<ToolCall> {
                 };
                 return Some(ToolCall { id, name, arguments: args });
             }
+        }
+    }
+    // 1b. GLM-4.7 format: func_name\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>
+    if let Some(kpos) = body.find("<arg_key>") {
+        let name = body[..kpos]
+            .trim()
+            .trim_start_matches("<function=")
+            .trim_end_matches('>')
+            .trim()
+            .to_string();
+        if !name.is_empty() {
+            let mut args = BTreeMap::new();
+            let mut scan = &body[kpos..];
+            while let Some(ak) = scan.find("<arg_key>") {
+                let after_k = &scan[ak + "<arg_key>".len()..];
+                let Some(ek) = after_k.find("</arg_key>") else { break };
+                let pkey = after_k[..ek].trim().to_string();
+                let after_ek = &after_k[ek + "</arg_key>".len()..];
+                let Some(av) = after_ek.find("<arg_value>") else { break };
+                let val_start = &after_ek[av + "<arg_value>".len()..];
+                let (raw_val, rest_slice) = if let Some(ev) = val_start.find("</arg_value>") {
+                    (&val_start[..ev], &val_start[ev + "</arg_value>".len()..])
+                } else {
+                    (val_start, "")
+                };
+                if !pkey.is_empty() {
+                    let sliced = strip_single_outer_newline(raw_val);
+                    let trimmed = sliced.trim();
+                    let jv = if !trimmed.is_empty()
+                        && (matches!(trimmed.as_bytes()[0], b'{' | b'[' | b'"')
+                            || matches!(trimmed, "true" | "false" | "null")
+                            || trimmed.parse::<f64>().is_ok())
+                    {
+                        json::parse(trimmed).unwrap_or_else(|_| json::Val::Str(sliced.to_string()))
+                    } else {
+                        json::Val::Str(sliced.to_string())
+                    };
+                    args.insert(pkey, jv);
+                }
+                scan = rest_slice;
+            }
+            return Some(ToolCall {
+                id,
+                name,
+                arguments: json::Val::Obj(args).to_json(),
+            });
         }
     }
     // 2. Qwen3/4 XML format: <function=name><parameter=k>v</parameter></function>
@@ -1587,5 +2160,126 @@ mod tests {
         let a0 = json::parse(&tcs[0].arguments).unwrap();
         assert_eq!(a0.get("old_text").unwrap().as_str().unwrap(), "    let x = 1;");
         assert_eq!(tcs[1].name, "bash.exec");
+    }
+
+    #[test]
+    fn v020_gemma4_chat_template_thought_channel_and_tool_calls() {
+        let msgs_val = json::parse(
+            r#"[
+              {"role":"system","content":"You are a careful engineer."},
+              {"role":"user","content":"Run unit tests"},
+              {"role":"assistant","reasoning_content":"run cargo first","content":"","tool_calls":[{"id":"g1","type":"function","function":{"name":"run_cmd","arguments":"{\"cmd\":\"cargo test\",\"retries\":2}"}}]},
+              {"role":"tool","tool_call_id":"g1","name":"run_cmd","content":"ok"}
+            ]"#,
+        ).unwrap();
+        let tools_val = json::parse(
+            r#"[{"type":"function","function":{"name":"run_cmd","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"},"retries":{"type":"integer"}},"required":["cmd"]}}}]"#,
+        ).unwrap();
+        let (prompt, in_think) = format_chat_prompt(
+            "gemma4",
+            false,
+            false,
+            msgs_val.as_arr().unwrap(),
+            tools_val.as_arr(),
+            Some(true),
+            None,
+            true,
+        );
+        assert!(in_think);
+        assert!(prompt.starts_with("<|turn>system\n<|think|>\n"));
+        assert!(prompt.contains("<|tool>declaration:run_cmd{"));
+        assert!(prompt.contains("<tool|>"));
+        assert!(prompt.contains("<|turn>user\nRun unit tests<turn|>\n"));
+        assert!(prompt.contains("<|turn>model\n<|channel>thought\nrun cargo first<channel|>"));
+        assert!(prompt.contains("<|tool_call>call:run_cmd{"));
+        assert!(prompt.contains("<|tool_response>response:run_cmd{"));
+        assert!(prompt.ends_with("<|turn>model\n<|channel>thought\n"));
+
+        // Closed Gemma 4 thought channel + tool call with `<|"|>...<|"|>` raw string and bare identifier keys
+        let raw_gen = "<|channel>thought\ncheck quotes<channel|><|tool_call>call:run_cmd{cmd:<|\"|>cargo \"test\"<|\"|>,retries:2}<tool_call|><turn|>";
+        let (r, c, tcs) = extract_reasoning_and_tools(raw_gen, false);
+        assert_eq!(r, "check quotes");
+        assert!(c.is_empty(), "unexpected leak: {:?}", c);
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "run_cmd");
+        let args = json::parse(&tcs[0].arguments).unwrap();
+        assert_eq!(args.get("cmd").unwrap().as_str().unwrap(), "cargo \"test\"");
+        assert_eq!(args.get("retries").unwrap().as_f64().unwrap() as i64, 2);
+
+        // Unclosed trailing `<|tool_call>` with `started_in_think=true`
+        let raw_trunc = "need shell<channel|><|tool_call>call:run_cmd{cmd:<|\"|>ls -la<|\"|>,retries:1}";
+        let (r2, c2, tcs2) = extract_reasoning_and_tools(raw_trunc, true);
+        assert_eq!(r2, "need shell");
+        assert!(c2.is_empty(), "unexpected leak: {:?}", c2);
+        assert_eq!(tcs2.len(), 1);
+        assert_eq!(tcs2[0].name, "run_cmd");
+        let args2 = json::parse(&tcs2[0].arguments).unwrap();
+        assert_eq!(args2.get("cmd").unwrap().as_str().unwrap(), "ls -la");
+        assert_eq!(args2.get("retries").unwrap().as_f64().unwrap() as i64, 1);
+    }
+
+    #[test]
+    fn v020_glm47_chat_template_preserved_thinking_and_arg_key_tools() {
+        let msgs_synth = json::parse(
+            r#"[
+              {"role":"system","content":"You are an autonomous coder."},
+              {"role":"user","content":"Fix the bug"},
+              {"role":"assistant","reasoning_content":"trace root cause","content":"","tool_calls":[{"id":"t1","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"src/lib.rs\",\"line\":42}"}}]},
+              {"role":"tool","tool_call_id":"t1","content":"updated"},
+              {"role":"user","content":"[Quality Gate] Verify edge cases"}
+            ]"#,
+        ).unwrap();
+        let tools_val = json::parse(
+            r#"[{"type":"function","function":{"name":"edit_file","description":"Edit file","parameters":{"type":"object"}}}]"#,
+        ).unwrap();
+        let (p_keep, in_think) = format_chat_prompt(
+            "glm4moe",
+            false,
+            false,
+            msgs_synth.as_arr().unwrap(),
+            tools_val.as_arr(),
+            Some(true),
+            None,
+            false, // synthetic harness nudge must preserve thinking after last real user!
+        );
+        assert!(in_think);
+        assert!(p_keep.starts_with("[gMASK]<sop><|system|>"));
+        assert!(p_keep.contains("<|user|>\nFix the bug"));
+        assert!(p_keep.contains("<|assistant|><think>trace root cause</think>"));
+        assert!(p_keep.contains("<tool_call>edit_file\n<arg_key>line</arg_key>\n<arg_value>42</arg_value>\n<arg_key>path</arg_key>\n<arg_value>src/lib.rs</arg_value>\n</tool_call>"));
+        assert!(p_keep.contains("<|observation|>\n<tool_response>\nupdated\n</tool_response>"));
+        assert!(p_keep.ends_with("<|assistant|><think>"));
+
+        // Real new user turn with preserve_thinking=false strips prior `<think>`
+        let msgs_real = json::parse(
+            r#"[
+              {"role":"user","content":"First question"},
+              {"role":"assistant","reasoning_content":"old secret thought","content":"First answer"},
+              {"role":"user","content":"Second question"}
+            ]"#,
+        ).unwrap();
+        let (p_drop, _) = format_chat_prompt(
+            "glm4moe",
+            false,
+            false,
+            msgs_real.as_arr().unwrap(),
+            None,
+            Some(true),
+            None,
+            false,
+        );
+        assert!(!p_drop.contains("old secret thought"));
+        assert!(p_drop.contains("<|assistant|><think></think>First answer"));
+
+        // Parse GLM-4.7 `<arg_key>` / `<arg_value>` tool call into typed JSON
+        let raw_gen = "inspect line</think>\n<tool_call>edit_file\n<arg_key>path</arg_key>\n<arg_value>src/lib.rs</arg_value>\n<arg_key>line</arg_key>\n<arg_value>42</arg_value>\n</tool_call>";
+        let (r, c, tcs) = extract_reasoning_and_tools(raw_gen, true);
+        assert_eq!(r, "inspect line");
+        assert!(c.is_empty(), "unexpected leak: {:?}", c);
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "edit_file");
+        let args = json::parse(&tcs[0].arguments).unwrap();
+        assert_eq!(args.get("path").unwrap().as_str().unwrap(), "src/lib.rs");
+        assert_eq!(args.get("line").unwrap().as_f64().unwrap() as i64, 42);
     }
 }

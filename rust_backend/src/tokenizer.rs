@@ -125,6 +125,32 @@ impl Tokenizer {
                     | "</tool_response>"
                     | "<atem:function_calls>"
                     | "</atem:function_calls>"
+                    | "<|turn>"
+                    | "<turn|>"
+                    | "<|channel>"
+                    | "<channel|>"
+                    | "<|thought>"
+                    | "<thought|>"
+                    | "<|think|>"
+                    | "<|tool>"
+                    | "<tool|>"
+                    | "<|tool_call>"
+                    | "<tool_call|>"
+                    | "<|tool_response>"
+                    | "<tool_response|>"
+                    | "<|\"|>"
+                    | "<start_of_turn>"
+                    | "<end_of_turn>"
+                    | "[gMASK]"
+                    | "<sop>"
+                    | "<|system|>"
+                    | "<|user|>"
+                    | "<|assistant|>"
+                    | "<|observation|>"
+                    | "<arg_key>"
+                    | "</arg_key>"
+                    | "<arg_value>"
+                    | "</arg_value>"
                     | "<s>"
                     | "</s>"
             );
@@ -161,6 +187,8 @@ impl Tokenizer {
             .filter(|&i| (i as usize) < tokens.len() && Some(i) != eom_id)
             .or_else(|| token_to_id.get("<|eot|>").copied())
             .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<turn|>").copied())
+            .or_else(|| token_to_id.get("<end_of_turn>").copied())
             .or_else(|| token_to_id.get("<|end_of_text|>").copied())
             .or_else(|| token_to_id.get("<|endoftext|>").copied())
             .unwrap_or(0);
@@ -168,25 +196,52 @@ impl Tokenizer {
             .get("<|im_end|>")
             .or_else(|| token_to_id.get("<|eot|>"))
             .or_else(|| token_to_id.get("<|eot_id|>"))
+            .or_else(|| token_to_id.get("<turn|>"))
+            .or_else(|| token_to_id.get("<end_of_turn>"))
             .copied();
-        let think_start_id = token_to_id.get("<think>").copied();
-        let think_end_id = token_to_id.get("</think>").copied();
+        let think_start_id = token_to_id
+            .get("<think>")
+            .or_else(|| token_to_id.get("<|thought>"))
+            .copied();
+        let think_end_id = token_to_id
+            .get("</think>")
+            .or_else(|| token_to_id.get("<channel|>"))
+            .or_else(|| token_to_id.get("<thought|>"))
+            .copied();
         let add_bos = gguf
             .metadata
             .get("tokenizer.ggml.add_bos_token")
             .and_then(|v| v.as_bool())
             .unwrap_or(kind == TokenizerKind::Llama);
 
-        // `<|eom|>` (Muse Glimmer End-of-Message) closes `to=self` reasoning mid-turn and
-        // MUST NEVER be treated as a terminal stop token; `<|eot|>` and `<|end_of_text|>` stop the turn.
+        // `<|eom|>` (Muse Glimmer) and `<channel|>` / `<thought|>` / `<tool_call|>` (Gemma 4)
+        // close sub-blocks mid-turn and MUST NEVER be treated as terminal stop tokens.
         let mut stop_ids = Vec::new();
         if Some(eos_id) != eom_id {
             stop_ids.push(eos_id);
         }
-        for cand in ["<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot|>", "<|eot_id|>", "</s>"] {
+        for cand in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "<|eot|>",
+            "<|eot_id|>",
+            "<turn|>",
+            "<end_of_turn>",
+            "</s>",
+        ] {
             if let Some(&id) = token_to_id.get(cand) {
                 if Some(id) != eom_id && !stop_ids.contains(&id) {
                     stop_ids.push(id);
+                }
+            }
+        }
+        if token_to_id.contains_key("[gMASK]") || token_to_id.contains_key("<sop>") {
+            for cand in ["<|user|>", "<|observation|>"] {
+                if let Some(&id) = token_to_id.get(cand) {
+                    if !stop_ids.contains(&id) {
+                        stop_ids.push(id);
+                    }
                 }
             }
         }

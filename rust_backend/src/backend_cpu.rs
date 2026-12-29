@@ -276,6 +276,11 @@ pub fn silu(x: f32) -> f32 {
 }
 
 #[inline]
+pub fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + (0.797_884_56_f32 * (x + 0.044_715_f32 * x * x * x)).tanh())
+}
+
+#[inline]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -315,12 +320,29 @@ pub fn softmax_inplace(x: &mut [f32]) {
 
 /// Apply NeoX-style half-split RoPE (partial rotary dimension `rope_dim <= head_dim`).
 pub fn apply_rope_neox(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
+    apply_rope_neox_freqs(vec, head_dim, rope_dim, pos, freq_base, None);
+}
+
+/// Apply NeoX-style half-split RoPE with optional per-pair frequency divisor `rope_freqs`.
+pub fn apply_rope_neox_freqs(
+    vec: &mut [f32],
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    rope_freqs: Option<&[f32]>,
+) {
     let half = rope_dim / 2;
     let n_heads = vec.len() / head_dim;
     for h in 0..n_heads {
         let hd = &mut vec[h * head_dim..(h + 1) * head_dim];
         for i in 0..half {
-            let theta = (pos as f32) * freq_base.powf(-2.0 * (i as f32) / (rope_dim as f32));
+            let inv_f = match rope_freqs.and_then(|rf| rf.get(i).copied()) {
+                Some(f) if f > 0.0 => 1.0 / f,
+                Some(_) => 0.0,
+                None => 1.0,
+            };
+            let theta = (pos as f32) * freq_base.powf(-2.0 * (i as f32) / (rope_dim as f32)) * inv_f;
             let (sin, cos) = theta.sin_cos();
             let x0 = hd[i];
             let x1 = hd[i + half];
@@ -330,14 +352,32 @@ pub fn apply_rope_neox(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: u
     }
 }
 
-/// Apply interleaved NORM-style RoPE `(2*i, 2*i+1)` used by `muse-glimmer` / Llama architectures.
+/// Apply interleaved NORM-style RoPE `(2*i, 2*i+1)` used by `muse-glimmer` / `glm4` / Llama architectures.
+#[allow(dead_code)]
 pub fn apply_rope_norm(vec: &mut [f32], head_dim: usize, rope_dim: usize, pos: usize, freq_base: f32) {
+    apply_rope_norm_freqs(vec, head_dim, rope_dim, pos, freq_base, None);
+}
+
+/// Apply interleaved NORM-style RoPE with optional per-pair frequency divisor `rope_freqs`.
+pub fn apply_rope_norm_freqs(
+    vec: &mut [f32],
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    rope_freqs: Option<&[f32]>,
+) {
     let half = rope_dim / 2;
     let n_heads = vec.len() / head_dim;
     for h in 0..n_heads {
         let hd = &mut vec[h * head_dim..(h + 1) * head_dim];
         for i in 0..half {
-            let theta = (pos as f32) * freq_base.powf(-2.0 * (i as f32) / (rope_dim as f32));
+            let inv_f = match rope_freqs.and_then(|rf| rf.get(i).copied()) {
+                Some(f) if f > 0.0 => 1.0 / f,
+                Some(_) => 0.0,
+                None => 1.0,
+            };
+            let theta = (pos as f32) * freq_base.powf(-2.0 * (i as f32) / (rope_dim as f32)) * inv_f;
             let (sin, cos) = theta.sin_cos();
             let x0 = hd[2 * i];
             let x1 = hd[2 * i + 1];

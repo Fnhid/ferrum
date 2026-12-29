@@ -425,6 +425,7 @@ impl LayerKvCache {
 #[derive(Clone, Copy, Debug)]
 pub struct LayerSpec {
     pub has_kv: bool,
+    pub kv_dim: usize,
     pub sliding_window: usize,
     pub ssm_state_len: usize,
     pub conv_state_len: usize,
@@ -493,6 +494,7 @@ impl Slot {
         let specs = vec![
             LayerSpec {
                 has_kv: true,
+                kv_dim: 0,
                 sliding_window: 0,
                 ssm_state_len,
                 conv_state_len,
@@ -520,8 +522,9 @@ impl Slot {
             } else {
                 (sp.sliding_window, 0)
             };
+            let eff_dim = if sp.kv_dim > 0 { sp.kv_dim } else { kv_dim };
             let (l_ctx, l_dim) = if sp.has_kv {
-                (if rcap > 0 { rcap } else { n_ctx }, kv_dim)
+                (if rcap > 0 { rcap } else { n_ctx }, eff_dim)
             } else {
                 (0, 0)
             };
@@ -758,6 +761,7 @@ impl KvPool {
         let specs = vec![
             LayerSpec {
                 has_kv: true,
+                kv_dim: 0,
                 sliding_window: 0,
                 ssm_state_len,
                 conv_state_len,
@@ -1373,6 +1377,7 @@ mod tests {
         // ring segment [2304, 3072) was overwritten by wrap-around, fork must not happen.
         let specs = vec![LayerSpec {
             has_kv: true,
+            kv_dim: 0,
             sliding_window: 1024,
             ssm_state_len: 0,
             conv_state_len: 0,
