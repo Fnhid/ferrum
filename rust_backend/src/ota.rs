@@ -273,6 +273,7 @@ pub struct OtaConfig {
     pub backend_port: u16,
     pub backend_args: Vec<String>,
     pub backend_args_alt: Vec<Vec<String>>,
+    pub backend_env: BTreeMap<String, String>,
     pub backend_stdout: Option<PathBuf>,
     pub backend_stderr: Option<PathBuf>,
     pub health_path: String,
@@ -294,6 +295,12 @@ pub struct OtaConfig {
     pub verify_version: bool,
     pub require_checksum: bool,
     pub takeover: bool,
+    pub auto_tune: bool,
+    pub auto_tune_on_start: bool,
+    pub auto_tune_tokens: usize,
+    pub auto_tune_min_gain_pct: f64,
+    pub auto_tune_file: PathBuf,
+    pub auto_tune_axes: Vec<TuneAxis>,
     pub state_file: PathBuf,
     pub log_file: Option<PathBuf>,
     pub work_dir: PathBuf,
@@ -316,6 +323,7 @@ impl OtaConfig {
             backend_port: 18080,
             backend_args: Vec::new(),
             backend_args_alt: Vec::new(),
+            backend_env: BTreeMap::new(),
             backend_stdout: None,
             backend_stderr: None,
             health_path: "/health".to_string(),
@@ -335,6 +343,12 @@ impl OtaConfig {
             verify_version: true,
             require_checksum: true,
             takeover: true,
+            auto_tune: true,
+            auto_tune_on_start: true,
+            auto_tune_tokens: 192,
+            auto_tune_min_gain_pct: 1.0,
+            auto_tune_file: base.join("ota-autotune.json"),
+            auto_tune_axes: Vec::new(),
             state_file: base.join("ota-state.json"),
             log_file: Some(base.join("ota.log")),
             work_dir: base.join("ota-work"),
@@ -429,6 +443,13 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     }
     c.backend_args = jstrs(v, "backend_args");
     c.backend_args_alt = jstrss(v, "backend_args_alt");
+    if let Some(json::Val::Obj(m)) = v.get("backend_env") {
+        for (k, val) in m {
+            if let Some(sv) = val.as_str() {
+                c.backend_env.insert(k.clone(), sv.to_string());
+            }
+        }
+    }
     c.backend_stdout = s("backend_stdout").map(|x| resolve_path(base, &x));
     c.backend_stderr = s("backend_stderr").map(|x| resolve_path(base, &x));
     if let Some(x) = s("health_path") {
@@ -478,6 +499,24 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     }
     if let Some(x) = b("takeover") {
         c.takeover = x;
+    }
+    if let Some(x) = b("auto_tune") {
+        c.auto_tune = x;
+    }
+    if let Some(x) = b("auto_tune_on_start") {
+        c.auto_tune_on_start = x;
+    }
+    if let Some(x) = n("auto_tune_tokens") {
+        c.auto_tune_tokens = x.max(32.0) as usize;
+    }
+    if let Some(x) = n("auto_tune_min_gain_pct") {
+        c.auto_tune_min_gain_pct = x.max(0.2);
+    }
+    if let Some(x) = s("auto_tune_file").filter(|x| !x.trim().is_empty()) {
+        c.auto_tune_file = resolve_path(base, &x);
+    }
+    if let Some(arr) = v.get("auto_tune_axes").and_then(|x| x.as_arr()) {
+        c.auto_tune_axes = arr.iter().filter_map(parse_tune_axis).collect();
     }
     if let Some(x) = s("state_file") {
         c.state_file = resolve_path(base, &x);
@@ -852,15 +891,93 @@ fn probe_verdict(status: u16, body: &[u8], min_tokens: usize) -> Result<usize, S
     Ok(tokens)
 }
 
+/// Extracts an optional bearer token from `--api-key` or `--api-key-file` in `args`.
+/// Never logs or returns the secret in errors.
+pub fn extract_backend_api_key(args: &[String]) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--api-key" {
+            if let Some(v) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                return Some(v.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--api-key=").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(v.to_string());
+        }
+        let file_opt = if a == "--api-key-file" {
+            i += 1;
+            args.get(i).map(|s| s.as_str())
+        } else {
+            a.strip_prefix("--api-key-file=")
+        };
+        if let Some(fp) = file_opt {
+            let p = expand_tilde(fp.trim());
+            if let Ok(txt) = fs::read_to_string(&p) {
+                if let Some(k) = txt
+                    .lines()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                {
+                    return Some(k.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn backend_auth_headers(args: &[String]) -> Vec<(String, String)> {
+    match extract_backend_api_key(args) {
+        Some(k) => vec![("Authorization".to_string(), format!("Bearer {}", k))],
+        None => Vec::new(),
+    }
+}
+
+/// Splits comma-separated `host[:port]` listen specs. Bare hosts inherit the trailing `:port`.
+pub fn parse_listen_addrs(listen: &str) -> Vec<String> {
+    let parts: Vec<&str> = listen.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let has_port = |s: &str| {
+        if let Some(after) = s.rsplit(']').next().filter(|_| s.starts_with('[')) {
+            after.starts_with(':') && after[1..].parse::<u16>().is_ok()
+        } else {
+            s.matches(':').count() == 1 && s.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()).is_some()
+        }
+    };
+    let default_port = parts.iter().rev().find(|s| has_port(s)).and_then(|s| s.rsplit(':').next());
+    parts
+        .into_iter()
+        .map(|s| {
+            if has_port(s) {
+                s.to_string()
+            } else if let Some(p) = default_port {
+                format!("{}:{}", s, p)
+            } else {
+                s.to_string()
+            }
+        })
+        .collect()
+}
+
 /// One real chat completion against the just-started backend. Deterministic
 /// (temperature 0, thinking off) so a sane model always clears the token floor.
-fn generation_probe_at(base: &str, path: &str, min_tokens: usize, timeout: Duration) -> Result<usize, String> {
+fn generation_probe_at(
+    base: &str,
+    path: &str,
+    auth: &[(String, String)],
+    min_tokens: usize,
+    timeout: Duration,
+) -> Result<usize, String> {
     let max_tokens = min_tokens.saturating_mul(4).max(64);
     let body = format!(
         r#"{{"messages":[{{"role":"user","content":"Count from one to twenty in English words, separated by spaces."}}],"temperature":0,"max_tokens":{},"stream":false,"chat_template_kwargs":{{"enable_thinking":false}}}}"#,
         max_tokens
     );
-    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    headers.extend(auth.iter().cloned());
     let (status, resp) = http_plain("POST", &format!("{}{}", base, path), &headers, Some(body.as_bytes()), timeout)
         .map_err(|e| format!("probe request failed: {}", e))?;
     probe_verdict(status, &resp, min_tokens)
@@ -884,11 +1001,31 @@ fn github_headers() -> Vec<(String, String)> {
 }
 
 fn api_get(url: &str) -> Result<(u16, Vec<u8>), String> {
-    if url.starts_with("http://") {
-        http_plain("GET", url, &github_headers(), None, Duration::from_secs(30))
-    } else {
-        http_request("GET", url, &github_headers(), None, 30).map(|r| (r.status, r.body))
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        let res = if url.starts_with("http://") {
+            http_plain("GET", url, &github_headers(), None, Duration::from_secs(30))
+        } else {
+            http_request("GET", url, &github_headers(), None, 30).map(|r| (r.status, r.body))
+        };
+        match res {
+            Ok((st, body)) if st < 500 => return Ok((st, body)),
+            Ok((st, body)) => {
+                last_err = format!("HTTP {}", st);
+                if attempt == 2 {
+                    return Ok((st, body));
+                }
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt == 2 {
+                    return Err(last_err);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
+    Err(last_err)
 }
 
 pub fn fetch_release(cfg: &OtaConfig) -> Result<ReleaseInfo, String> {
@@ -900,11 +1037,28 @@ pub fn fetch_release(cfg: &OtaConfig) -> Result<ReleaseInfo, String> {
     } else {
         format!("{}/repos/{}/releases/latest", base, cfg.repo)
     };
-    let (status, body) = api_get(&url)?;
-    if status != 200 {
-        return Err(format!("release API HTTP {} for {}", status, url));
-    }
-    let v = json::parse(&String::from_utf8_lossy(&body)).map_err(|e| format!("release JSON: {}", e))?;
+    let mut last_err = String::new();
+    let v = 'retry: loop {
+        for attempt in 0..3 {
+            let (status, body) = match api_get(&url) {
+                Ok(x) => x,
+                Err(e) => return Err(e),
+            };
+            if status != 200 {
+                return Err(format!("release API HTTP {} for {}", status, url));
+            }
+            match json::parse(&String::from_utf8_lossy(&body)) {
+                Ok(parsed) => break 'retry parsed,
+                Err(e) => {
+                    last_err = format!("release JSON: {}", e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+        }
+        return Err(last_err);
+    };
     if let Some(arr) = v.as_arr() {
         return arr
             .iter()
@@ -1283,6 +1437,7 @@ pub struct Gateway {
     check_now: AtomicBool,
     reinstall_now: AtomicBool,
     handoff_now: AtomicBool,
+    autotune_now: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -1317,6 +1472,7 @@ impl Gateway {
             check_now: AtomicBool::new(false),
             reinstall_now: AtomicBool::new(false),
             handoff_now: AtomicBool::new(false),
+            autotune_now: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
     }
@@ -1429,7 +1585,7 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
     let local = peer.ip().is_loopback();
     match (method, path) {
         ("GET", "/ota/status") => write_simple(client, 200, "OK", &gw.status_json()),
-        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") if !local => {
+        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") if !local => {
             write_simple(client, 403, "Forbidden", r#"{"error":"control endpoints are loopback-only"}"#)
         }
         ("POST", "/ota/check") => {
@@ -1443,6 +1599,10 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
         ("POST", "/ota/handoff") => {
             gw.handoff_now.store(true, Ordering::SeqCst);
             write_simple(client, 202, "Accepted", r#"{"queued":"handoff"}"#)
+        }
+        ("POST", "/ota/autotune") => {
+            gw.autotune_now.store(true, Ordering::SeqCst);
+            write_simple(client, 202, "Accepted", r#"{"queued":"autotune"}"#)
         }
         _ => write_simple(client, 404, "Not Found", r#"{"error":"unknown ota endpoint"}"#),
     }
@@ -1839,6 +1999,713 @@ fn process_cmdline(pid: u32) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Post-OTA empirical auto-tuner (coordinate descent across hardware axes)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TuneKnob {
+    Env(String),
+    Arg(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TuneAxis {
+    pub name: String,
+    pub knob: TuneKnob,
+    pub values: Vec<String>,
+    /// Optional `(when_axis_val, env_key, env_val)` companions applied with a value.
+    pub companion_env: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TuneTrial {
+    pub label: String,
+    pub mean_tg: f64,
+    pub mean_pp: f64,
+    pub score: f64,
+    pub per_prompt_tg: Vec<(String, f64)>,
+    pub env_overrides: BTreeMap<String, String>,
+    pub arg_overrides: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TunedProfile {
+    pub fingerprint: String,
+    pub version: String,
+    pub tuned_at: String,
+    pub winner_label: String,
+    pub base_mean_tg: f64,
+    pub base_mean_pp: f64,
+    pub winner_mean_tg: f64,
+    pub winner_mean_pp: f64,
+    pub gain_pct: f64,
+    pub env_overrides: BTreeMap<String, String>,
+    pub arg_overrides: BTreeMap<String, String>,
+    pub trials: Vec<TuneTrial>,
+}
+
+fn parse_tune_axis(v: &json::Val) -> Option<TuneAxis> {
+    let name = v.get("name")?.as_str()?.trim().to_string();
+    let knob = if let Some(k) = v.get("env").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+        TuneKnob::Env(k.trim().to_string())
+    } else if let Some(k) = v.get("arg").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+        TuneKnob::Arg(k.trim().to_string())
+    } else {
+        return None;
+    };
+    let values: Vec<String> = jstrs(v, "values");
+    if name.is_empty() || values.len() < 2 {
+        return None;
+    }
+    let companion_env = v
+        .get("companion_env")
+        .and_then(|x| x.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| {
+                    let r = row.as_arr()?;
+                    if r.len() >= 3 {
+                        Some((r[0].as_str()?.to_string(), r[1].as_str()?.to_string(), r[2].as_str()?.to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(TuneAxis { name, knob, values, companion_env })
+}
+
+fn map_to_jval(m: &BTreeMap<String, String>) -> json::Val {
+    let mut o = State::new();
+    for (k, v) in m {
+        o.insert(k.clone(), jsv(v));
+    }
+    json::Val::Obj(o)
+}
+
+fn jval_to_map(v: Option<&json::Val>) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    if let Some(json::Val::Obj(o)) = v {
+        for (k, val) in o {
+            if let Some(s) = val.as_str() {
+                m.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    m
+}
+
+fn profile_to_json(p: &TunedProfile) -> String {
+    let mut o = State::new();
+    sset(&mut o, "fingerprint", jsv(&p.fingerprint));
+    sset(&mut o, "version", jsv(&p.version));
+    sset(&mut o, "tuned_at", jsv(&p.tuned_at));
+    sset(&mut o, "winner_label", jsv(&p.winner_label));
+    sset(&mut o, "base_mean_tg", jnv(p.base_mean_tg));
+    sset(&mut o, "base_mean_pp", jnv(p.base_mean_pp));
+    sset(&mut o, "winner_mean_tg", jnv(p.winner_mean_tg));
+    sset(&mut o, "winner_mean_pp", jnv(p.winner_mean_pp));
+    sset(&mut o, "gain_pct", jnv(p.gain_pct));
+    sset(&mut o, "env_overrides", map_to_jval(&p.env_overrides));
+    sset(&mut o, "arg_overrides", map_to_jval(&p.arg_overrides));
+    let tarr: Vec<json::Val> = p
+        .trials
+        .iter()
+        .map(|t| {
+            let mut to = State::new();
+            sset(&mut to, "label", jsv(&t.label));
+            sset(&mut to, "mean_tg", jnv(t.mean_tg));
+            sset(&mut to, "mean_pp", jnv(t.mean_pp));
+            sset(&mut to, "score", jnv(t.score));
+            let mut pp = State::new();
+            for (k, v) in &t.per_prompt_tg {
+                pp.insert(k.clone(), jnv(*v));
+            }
+            sset(&mut to, "per_prompt_tg", json::Val::Obj(pp));
+            sset(&mut to, "env_overrides", map_to_jval(&t.env_overrides));
+            sset(&mut to, "arg_overrides", map_to_jval(&t.arg_overrides));
+            json::Val::Obj(to)
+        })
+        .collect();
+    sset(&mut o, "trials", json::Val::Arr(tarr));
+    json::Val::Obj(o).to_json()
+}
+
+fn profile_from_json(v: &json::Val) -> Option<TunedProfile> {
+    let fingerprint = v.get("fingerprint")?.as_str()?.to_string();
+    let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let tuned_at = v.get("tuned_at").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let winner_label = v.get("winner_label").and_then(|x| x.as_str()).unwrap_or("baseline").to_string();
+    let base_mean_tg = v.get("base_mean_tg").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let base_mean_pp = v.get("base_mean_pp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let winner_mean_tg = v.get("winner_mean_tg").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let winner_mean_pp = v.get("winner_mean_pp").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let gain_pct = v.get("gain_pct").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let env_overrides = jval_to_map(v.get("env_overrides"));
+    let arg_overrides = jval_to_map(v.get("arg_overrides"));
+    let trials = v
+        .get("trials")
+        .and_then(|x| x.as_arr())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|tv| {
+                    let label = tv.get("label")?.as_str()?.to_string();
+                    let per_prompt_tg = match tv.get("per_prompt_tg") {
+                        Some(json::Val::Obj(m)) => m
+                            .iter()
+                            .filter_map(|(k, x)| x.as_f64().map(|f| (k.clone(), f)))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    Some(TuneTrial {
+                        label,
+                        mean_tg: tv.get("mean_tg").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        mean_pp: tv.get("mean_pp").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        score: tv.get("score").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        per_prompt_tg,
+                        env_overrides: jval_to_map(tv.get("env_overrides")),
+                        arg_overrides: jval_to_map(tv.get("arg_overrides")),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(TunedProfile {
+        fingerprint,
+        version,
+        tuned_at,
+        winner_label,
+        base_mean_tg,
+        base_mean_pp,
+        winner_mean_tg,
+        winner_mean_pp,
+        gain_pct,
+        env_overrides,
+        arg_overrides,
+        trials,
+    })
+}
+
+fn load_tuned_profile(path: &Path) -> Option<TunedProfile> {
+    let txt = fs::read_to_string(path).ok()?;
+    let v = json::parse(&txt).ok()?;
+    profile_from_json(&v)
+}
+
+fn save_tuned_profile(path: &Path, p: &TunedProfile) {
+    if let Err(e) = atomic_write_str(path, &profile_to_json(p)) {
+        olog(&format!("autotune profile write failed: {}", e));
+    }
+}
+
+fn profile_summary_val(p: &TunedProfile) -> json::Val {
+    let mut o = State::new();
+    sset(&mut o, "fingerprint", jsv(&p.fingerprint));
+    sset(&mut o, "version", jsv(&p.version));
+    sset(&mut o, "tuned_at", jsv(&p.tuned_at));
+    sset(&mut o, "winner_label", jsv(&p.winner_label));
+    sset(&mut o, "base_mean_tg", jnv((p.base_mean_tg * 100.0).round() / 100.0));
+    sset(&mut o, "base_mean_pp", jnv((p.base_mean_pp * 10.0).round() / 10.0));
+    sset(&mut o, "winner_mean_tg", jnv((p.winner_mean_tg * 100.0).round() / 100.0));
+    sset(&mut o, "winner_mean_pp", jnv((p.winner_mean_pp * 10.0).round() / 10.0));
+    sset(&mut o, "gain_pct", jnv((p.gain_pct * 100.0).round() / 100.0));
+    sset(&mut o, "env_overrides", map_to_jval(&p.env_overrides));
+    sset(&mut o, "arg_overrides", map_to_jval(&p.arg_overrides));
+    json::Val::Obj(o)
+}
+
+pub fn tune_fingerprint(version: &str, cfg: &OtaConfig) -> String {
+    let mut buf = String::new();
+    buf.push_str(version);
+    buf.push('\n');
+    for a in &cfg.backend_args {
+        buf.push_str(a);
+        buf.push('\x1f');
+    }
+    buf.push('\n');
+    for (k, v) in &cfg.backend_env {
+        buf.push_str(k);
+        buf.push('=');
+        buf.push_str(v);
+        buf.push('\n');
+    }
+    sha256_hex(buf.as_bytes())[..16].to_string()
+}
+
+fn find_arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(|s| s.as_str());
+        }
+        if let Some(rest) = args[i].strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+            return Some(rest);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn apply_overrides(
+    base_args: &[String],
+    base_env: &BTreeMap<String, String>,
+    arg_ov: &BTreeMap<String, String>,
+    env_ov: &BTreeMap<String, String>,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut args = base_args.to_vec();
+    for (flag, val) in arg_ov {
+        let mut replaced = false;
+        let mut i = 0usize;
+        while i < args.len() {
+            if args[i] == *flag {
+                if i + 1 < args.len() {
+                    args[i + 1] = val.clone();
+                } else {
+                    args.push(val.clone());
+                }
+                replaced = true;
+                break;
+            }
+            if args[i].starts_with(flag) && args[i].as_bytes().get(flag.len()) == Some(&b'=') {
+                args[i] = format!("{}={}", flag, val);
+                replaced = true;
+                break;
+            }
+            i += 1;
+        }
+        if !replaced {
+            args.push(flag.clone());
+            args.push(val.clone());
+        }
+    }
+    let mut env = base_env.clone();
+    for (k, v) in env_ov {
+        env.insert(k.clone(), v.clone());
+    }
+    (args, env)
+}
+
+fn order_current_first(mut values: Vec<String>, current: &str) -> Vec<String> {
+    if let Some(pos) = values.iter().position(|v| v == current) {
+        if pos != 0 {
+            let cur = values.remove(pos);
+            values.insert(0, cur);
+        }
+    } else {
+        values.insert(0, current.to_string());
+    }
+    values
+}
+
+pub fn default_tune_axes(cfg: &OtaConfig) -> Vec<TuneAxis> {
+    let spec_type = find_arg_val(&cfg.backend_args, "--spec-type");
+    let multi_gpu = find_arg_val(&cfg.backend_args, "--multi-gpu");
+    let devices = find_arg_val(&cfg.backend_args, "--devices");
+    let reserve_mb: u64 = find_arg_val(&cfg.backend_args, "--vram-reserve-mb")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2048);
+    let is_multi_gpu = matches!(multi_gpu, Some("tp") | Some("pp"))
+        || devices.map(|d| d.contains(',')).unwrap_or(false);
+
+    let mut axes = Vec::new();
+    if spec_type == Some("draft-mtp") {
+        let cur_sl = cfg
+            .backend_env
+            .get("FERRUM_MTP_SHORTLIST")
+            .map(|s| s.as_str())
+            .unwrap_or("65536");
+        axes.push(TuneAxis {
+            name: "mtp_shortlist".to_string(),
+            knob: TuneKnob::Env("FERRUM_MTP_SHORTLIST".to_string()),
+            values: order_current_first(vec!["65536".to_string(), "0".to_string()], cur_sl),
+            companion_env: Vec::new(),
+        });
+    }
+    let cur_moe = cfg
+        .backend_env
+        .get("FERRUM_PHASE_B_MOE")
+        .map(|s| s.as_str())
+        .unwrap_or("0");
+    axes.push(TuneAxis {
+        name: "phase_b_moe".to_string(),
+        knob: TuneKnob::Env("FERRUM_PHASE_B_MOE".to_string()),
+        values: order_current_first(vec!["0".to_string(), "1".to_string()], cur_moe),
+        companion_env: Vec::new(),
+    });
+    if spec_type == Some("draft-mtp") && (is_multi_gpu || (!cfg!(windows) && reserve_mb <= 1024)) {
+        let cur_n = find_arg_val(&cfg.backend_args, "--spec-draft-n-max").unwrap_or("2");
+        axes.push(TuneAxis {
+            name: "mtp_draft_n_max".to_string(),
+            knob: TuneKnob::Arg("--spec-draft-n-max".to_string()),
+            values: order_current_first(vec!["2".to_string(), "3".to_string()], cur_n),
+            companion_env: vec![
+                ("3".to_string(), "FERRUM_MTP_ALLOW_D3".to_string(), "1".to_string()),
+                ("2".to_string(), "FERRUM_MTP_ALLOW_D3".to_string(), "0".to_string()),
+            ],
+        });
+    } else if spec_type == Some("draft-dflash") {
+        let cur_n = find_arg_val(&cfg.backend_args, "--spec-draft-n-max").unwrap_or("7");
+        let alt = if cur_n == "7" { "5" } else { "7" };
+        axes.push(TuneAxis {
+            name: "dflash_draft_n_max".to_string(),
+            knob: TuneKnob::Arg("--spec-draft-n-max".to_string()),
+            values: vec![cur_n.to_string(), alt.to_string()],
+            companion_env: Vec::new(),
+        });
+    }
+    axes
+}
+
+const AUTOTUNE_PROMPTS: &[(&str, &str)] = &[
+    (
+        "prose_en",
+        "Write a detailed essay explaining how photosynthesis works, covering the light-dependent reactions, the Calvin cycle, the role of chlorophyll and accessory pigments, photorespiration, and how C4 and CAM plants adapted to hot and dry environments. Write in flowing paragraphs, at least 600 words, without bullet points or headings.",
+    ),
+    (
+        "prose_ko",
+        "광합성의 명반응과 캘빈 회로의 작동 원리, 엽록소와 보조 색소의 역할, 광호흡 현상, 그리고 C4 및 CAM 식물이 고온 건조 환경에 적응한 방식을 자연스러운 한국어 산문으로 자세히 설명해줘.",
+    ),
+    (
+        "code_rust",
+        "Write a complete Rust implementation of a thread-safe LRU cache with TTL expiration using only std, including proper generic bounds, eviction logic, unit tests, and brief comments explaining complexity.",
+    ),
+];
+
+fn tune_score(mean_tg: f64, mean_pp: f64, base_pp: f64) -> f64 {
+    let ratio = (mean_pp / base_pp.max(1.0)) - 1.0;
+    mean_tg * (1.0 + 0.05 * ratio.clamp(-0.2, 0.5))
+}
+
+fn fetch_model_id(base: &str, auth: &[(String, String)]) -> String {
+    if let Ok((200, body)) = http_plain("GET", &format!("{}/v1/models", base), auth, None, Duration::from_secs(5)) {
+        if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
+            if let Some(id) = v
+                .get("data")
+                .and_then(|d| d.as_arr())
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return id.to_string();
+            }
+        }
+    }
+    "default".to_string()
+}
+
+fn bench_one_prompt(
+    base: &str,
+    path: &str,
+    auth: &[(String, String)],
+    model_id: &str,
+    prompt: &str,
+    max_tokens: usize,
+    timeout: Duration,
+) -> Result<(f64, f64, usize), String> {
+    let mut payload = String::with_capacity(prompt.len() + 192);
+    payload.push_str(r#"{"model":"#);
+    json::write_str(&mut payload, model_id);
+    payload.push_str(r#","messages":[{"role":"user","content":"#);
+    json::write_str(&mut payload, prompt);
+    payload.push_str(&format!(
+        r#"}}],"max_tokens":{},"temperature":0,"stream":false,"chat_template_kwargs":{{"enable_thinking":false}}}}"#,
+        max_tokens
+    ));
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    headers.extend(auth.iter().cloned());
+    let t0 = Instant::now();
+    let (status, resp) = http_plain("POST", &format!("{}{}", base, path), &headers, Some(payload.as_bytes()), timeout)?;
+    let wall_s = t0.elapsed().as_secs_f64().max(1e-3);
+    if status != 200 {
+        return Err(format!("bench HTTP {}", status));
+    }
+    let v = json::parse(&String::from_utf8_lossy(&resp)).map_err(|e| format!("bench JSON: {}", e))?;
+    if let Some(err) = v.get("error") {
+        return Err(format!("bench error: {}", err.to_json()));
+    }
+    let content = v
+        .get("choices")
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    if content.contains('\u{FFFD}') {
+        return Err("replacement char (U+FFFD) in output".to_string());
+    }
+    let comp_tok = v
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|x| x.as_usize())
+        .unwrap_or(0);
+    let prompt_tok = v
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(|x| x.as_usize())
+        .unwrap_or(0);
+    let timings = v.get("timings");
+    let tg = timings
+        .and_then(|t| t.get("predicted_per_second"))
+        .and_then(|x| x.as_f64())
+        .filter(|x| *x > 0.0)
+        .unwrap_or_else(|| comp_tok as f64 / wall_s);
+    let pp = timings
+        .and_then(|t| t.get("prompt_per_second"))
+        .and_then(|x| x.as_f64())
+        .filter(|x| *x > 0.0)
+        .unwrap_or_else(|| prompt_tok as f64 / wall_s);
+    Ok((tg, pp, comp_tok))
+}
+
+fn benchmark_backend(
+    base: &str,
+    path: &str,
+    auth: &[(String, String)],
+    max_tokens: usize,
+    timeout_s: u64,
+) -> Result<(f64, f64, Vec<(String, f64)>), String> {
+    let model_id = fetch_model_id(base, auth);
+    let timeout = Duration::from_secs(timeout_s.max(30));
+    let _ = bench_one_prompt(base, path, auth, &model_id, "Reply with OK.", 16, timeout)?;
+    let mut tgs = Vec::with_capacity(AUTOTUNE_PROMPTS.len());
+    let mut pps = Vec::with_capacity(AUTOTUNE_PROMPTS.len());
+    let mut per_prompt = Vec::with_capacity(AUTOTUNE_PROMPTS.len());
+    for (name, prompt) in AUTOTUNE_PROMPTS {
+        let (tg, pp, toks) = bench_one_prompt(base, path, auth, &model_id, prompt, max_tokens, timeout)
+            .map_err(|e| format!("{}: {}", name, e))?;
+        if toks < 16 {
+            return Err(format!("{}: only {} token(s) generated (<16)", name, toks));
+        }
+        tgs.push(tg);
+        pps.push(pp);
+        per_prompt.push(((*name).to_string(), (tg * 100.0).round() / 100.0));
+    }
+    let mean_tg = tgs.iter().sum::<f64>() / tgs.len() as f64;
+    let mean_pp = pps.iter().sum::<f64>() / pps.len() as f64;
+    Ok((mean_tg, mean_pp, per_prompt))
+}
+
+fn apply_axis_choice(
+    axis: &TuneAxis,
+    val: &str,
+    arg_ov: &mut BTreeMap<String, String>,
+    env_ov: &mut BTreeMap<String, String>,
+) {
+    match &axis.knob {
+        TuneKnob::Env(k) => {
+            env_ov.insert(k.clone(), val.to_string());
+        }
+        TuneKnob::Arg(f) => {
+            arg_ov.insert(f.clone(), val.to_string());
+        }
+    }
+    for (when_v, ek, ev) in &axis.companion_env {
+        if when_v == val {
+            env_ov.insert(ek.clone(), ev.clone());
+        }
+    }
+}
+
+fn wait_idle_between_trials(cfg: &OtaConfig, gw: &Arc<Gateway>, base: &str, auth: &[(String, String)]) {
+    gw.set_mode(GwMode::Run);
+    gw.set_phase("running (autotune paused)");
+    let t0 = Instant::now();
+    let max_wait = Duration::from_secs(60);
+    while t0.elapsed() < max_wait {
+        if gw.in_flight() == 0 && backend_idle_at(cfg, base, true, auth).0 {
+            std::thread::sleep(Duration::from_millis(500));
+            if gw.in_flight() == 0 && backend_idle_at(cfg, base, true, auth).0 {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_autotune(
+    cfg: &OtaConfig,
+    gw: &Arc<Gateway>,
+    bp: &mut BackendProc,
+    binary: &Path,
+    version: &str,
+    auth: &[(String, String)],
+    running_ov: &mut (BTreeMap<String, String>, BTreeMap<String, String>),
+    force_base_restart: bool,
+    reason: &str,
+) -> Result<TunedProfile, String> {
+    let base = cfg.backend_base();
+    let axes = if cfg.auto_tune_axes.is_empty() {
+        default_tune_axes(cfg)
+    } else {
+        cfg.auto_tune_axes.clone()
+    };
+    let fp = tune_fingerprint(version, cfg);
+    olog(&format!(
+        "autotune start (reason={}, version={}, fp={}, axes={})",
+        reason,
+        version,
+        fp,
+        axes.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(",")
+    ));
+
+    let mut held_mark = gw.held.load(Ordering::Relaxed);
+    gw.set_mode(GwMode::Hold);
+    gw.set_phase(&format!("autotuning ({})", reason));
+
+    if force_base_restart && (!running_ov.0.is_empty() || !running_ov.1.is_empty()) {
+        stop_backend(bp, cfg);
+        let b = start_backend_with_overrides(cfg, binary, auth, &BTreeMap::new(), &BTreeMap::new())?;
+        *bp = b;
+        *running_ov = (BTreeMap::new(), BTreeMap::new());
+    }
+
+    let (base_tg, base_pp, base_pp_vec) = match benchmark_backend(&base, &cfg.probe_path, auth, cfg.auto_tune_tokens, cfg.probe_timeout_s) {
+        Ok(x) => x,
+        Err(e) => {
+            gw.set_mode(GwMode::Run);
+            gw.set_phase("running");
+            return Err(format!("baseline benchmark failed: {}", e));
+        }
+    };
+    let base_trial = TuneTrial {
+        label: "baseline".to_string(),
+        mean_tg: base_tg,
+        mean_pp: base_pp,
+        score: tune_score(base_tg, base_pp, base_pp),
+        per_prompt_tg: base_pp_vec,
+        env_overrides: BTreeMap::new(),
+        arg_overrides: BTreeMap::new(),
+    };
+    olog(&format!(
+        "autotune baseline: mean_tg={:.2} mean_pp={:.1} score={:.2}",
+        base_trial.mean_tg, base_trial.mean_pp, base_trial.score
+    ));
+
+    let mut trials = vec![base_trial.clone()];
+    let mut best = base_trial.clone();
+    let mut best_label_parts: Vec<String> = Vec::new();
+    let min_mult = 1.0 + (cfg.auto_tune_min_gain_pct.max(0.2) / 100.0);
+
+    for axis in &axes {
+        for val in axis.values.iter().skip(1) {
+            if gw.held.load(Ordering::Relaxed) > held_mark {
+                olog("autotune yielding briefly to serve held request(s)");
+                wait_idle_between_trials(cfg, gw, &base, auth);
+                held_mark = gw.held.load(Ordering::Relaxed);
+                gw.set_mode(GwMode::Hold);
+                gw.set_phase(&format!("autotuning {}={}", axis.name, val));
+            } else {
+                gw.set_phase(&format!("autotuning {}={}", axis.name, val));
+            }
+
+            let mut cand_arg = best.arg_overrides.clone();
+            let mut cand_env = best.env_overrides.clone();
+            apply_axis_choice(axis, val, &mut cand_arg, &mut cand_env);
+            let label = format!("{}={}", axis.name, val);
+            olog(&format!("autotune trial {}: arg_ov={:?} env_ov={:?}", label, cand_arg, cand_env));
+
+            stop_backend(bp, cfg);
+            match start_backend_with_overrides(cfg, binary, auth, &cand_arg, &cand_env) {
+                Ok(b) => {
+                    *bp = b;
+                    *running_ov = (cand_arg.clone(), cand_env.clone());
+                }
+                Err(e) => {
+                    olog(&format!("autotune trial {} failed to start: {}", label, e));
+                    continue;
+                }
+            }
+            match benchmark_backend(&base, &cfg.probe_path, auth, cfg.auto_tune_tokens, cfg.probe_timeout_s) {
+                Ok((tg, pp, per_p)) => {
+                    let sc = tune_score(tg, pp, base_pp);
+                    olog(&format!(
+                        "autotune trial {}: mean_tg={:.2} mean_pp={:.1} score={:.2} (best={:.2})",
+                        label, tg, pp, sc, best.score
+                    ));
+                    let trial = TuneTrial {
+                        label: label.clone(),
+                        mean_tg: tg,
+                        mean_pp: pp,
+                        score: sc,
+                        per_prompt_tg: per_p,
+                        env_overrides: cand_env,
+                        arg_overrides: cand_arg,
+                    };
+                    if sc >= best.score * min_mult {
+                        olog(&format!("autotune ADOPTED {} (+{:.2}%)", label, ((sc / best.score) - 1.0) * 100.0));
+                        best = trial.clone();
+                        best_label_parts.push(label);
+                    }
+                    trials.push(trial);
+                }
+                Err(e) => {
+                    olog(&format!("autotune trial {} rejected: {}", label, e));
+                }
+            }
+        }
+    }
+
+    let target_ov = (best.arg_overrides.clone(), best.env_overrides.clone());
+    if *running_ov != target_ov {
+        gw.set_phase("autotune applying winner");
+        stop_backend(bp, cfg);
+        match start_backend_with_overrides(cfg, binary, auth, &target_ov.0, &target_ov.1) {
+            Ok(b) => {
+                *bp = b;
+                *running_ov = target_ov;
+            }
+            Err(e) => {
+                olog(&format!("autotune winner failed to restart ({}); reverting to baseline", e));
+                match start_backend_with_overrides(cfg, binary, auth, &BTreeMap::new(), &BTreeMap::new()) {
+                    Ok(b) => {
+                        *bp = b;
+                        *running_ov = (BTreeMap::new(), BTreeMap::new());
+                    }
+                    Err(e2) => olog(&format!("autotune baseline recovery failed: {}", e2)),
+                }
+                gw.set_mode(GwMode::Run);
+                gw.set_phase("running");
+                return Err(format!("winner restart failed: {}", e));
+            }
+        }
+    }
+
+    let winner_label = if best_label_parts.is_empty() {
+        "baseline".to_string()
+    } else {
+        best_label_parts.join(",")
+    };
+    let gain_pct = if base_tg > 0.0 { ((best.mean_tg / base_tg) - 1.0) * 100.0 } else { 0.0 };
+    let profile = TunedProfile {
+        fingerprint: fp,
+        version: version.to_string(),
+        tuned_at: iso_timestamp_now(),
+        winner_label,
+        base_mean_tg: base_tg,
+        base_mean_pp: base_pp,
+        winner_mean_tg: best.mean_tg,
+        winner_mean_pp: best.mean_pp,
+        gain_pct,
+        env_overrides: best.env_overrides.clone(),
+        arg_overrides: best.arg_overrides.clone(),
+        trials,
+    };
+    save_tuned_profile(&cfg.auto_tune_file, &profile);
+    olog(&format!(
+        "autotune complete: winner={} mean_tg={:.2}->{:.2} ({:+.2}%) mean_pp={:.1}->{:.1}",
+        profile.winner_label, profile.base_mean_tg, profile.winner_mean_tg, profile.gain_pct,
+        profile.base_mean_pp, profile.winner_mean_pp
+    ));
+    gw.set_mode(GwMode::Run);
+    gw.set_phase("running");
+    Ok(profile)
+}
+
+// ---------------------------------------------------------------------------
 // Backend lifecycle (daemon)
 // ---------------------------------------------------------------------------
 
@@ -1853,7 +2720,7 @@ fn open_append(p: Option<&Path>) -> Stdio {
         .unwrap_or_else(Stdio::null)
 }
 
-fn backend_command(cfg: &OtaConfig, binary: &Path, args: &[String]) -> Command {
+fn backend_command(cfg: &OtaConfig, binary: &Path, args: &[String], env: &BTreeMap<String, String>) -> Command {
     // Strip any host/port from the configured args: the gateway owns the public port.
     let mut a: Vec<String> = Vec::with_capacity(args.len() + 4);
     let mut i = 0usize;
@@ -1868,6 +2735,7 @@ fn backend_command(cfg: &OtaConfig, binary: &Path, args: &[String]) -> Command {
     a.extend(["--host".to_string(), cfg.backend_host.clone(), "--port".to_string(), cfg.backend_port.to_string()]);
     let mut cmd = headless_command(&binary.to_string_lossy());
     cmd.args(&a)
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(open_append(cfg.backend_stdout.as_deref()))
         .stderr(open_append(cfg.backend_stderr.as_deref()));
@@ -1894,13 +2762,20 @@ fn wait_backend_healthy(cfg: &OtaConfig, child: &mut Child, timeout: Duration) -
     }
 }
 
-fn start_backend(cfg: &OtaConfig, binary: &Path) -> Result<BackendProc, String> {
-    let mut variants: Vec<Vec<String>> = vec![cfg.backend_args.clone()];
+fn start_backend_with_overrides(
+    cfg: &OtaConfig,
+    binary: &Path,
+    auth: &[(String, String)],
+    arg_ov: &BTreeMap<String, String>,
+    env_ov: &BTreeMap<String, String>,
+) -> Result<BackendProc, String> {
+    let (primary_args, effective_env) = apply_overrides(&cfg.backend_args, &cfg.backend_env, arg_ov, env_ov);
+    let mut variants: Vec<Vec<String>> = vec![primary_args];
     variants.extend(cfg.backend_args_alt.iter().cloned());
     let mut last = String::from("no variants");
     for (i, args) in variants.iter().enumerate() {
         olog(&format!("starting backend variant {} ({})", i, binary.display()));
-        let mut child = match backend_command(cfg, binary, args).spawn() {
+        let mut child = match backend_command(cfg, binary, args, &effective_env).spawn() {
             Ok(c) => c,
             Err(e) => {
                 last = format!("spawn {}: {}", binary.display(), e);
@@ -1917,6 +2792,7 @@ fn start_backend(cfg: &OtaConfig, binary: &Path) -> Result<BackendProc, String> 
                 match generation_probe_at(
                     &base,
                     &cfg.probe_path,
+                    auth,
                     cfg.probe_min_tokens,
                     Duration::from_secs(cfg.probe_timeout_s),
                 ) {
@@ -1945,6 +2821,10 @@ fn start_backend(cfg: &OtaConfig, binary: &Path) -> Result<BackendProc, String> 
         std::thread::sleep(Duration::from_secs(2));
     }
     Err(format!("backend failed to start: {}", last))
+}
+
+fn start_backend(cfg: &OtaConfig, binary: &Path, auth: &[(String, String)]) -> Result<BackendProc, String> {
+    start_backend_with_overrides(cfg, binary, auth, &BTreeMap::new(), &BTreeMap::new())
 }
 
 fn stop_backend(bp: &mut BackendProc, cfg: &OtaConfig) {
@@ -1978,9 +2858,9 @@ fn stop_backend(bp: &mut BackendProc, cfg: &OtaConfig) {
 }
 
 /// Idle when no slot is generating, (strict) the agent is idle and `idle_cmd` exits 0.
-fn backend_idle_at(cfg: &OtaConfig, base: &str, strict: bool) -> (bool, String) {
+fn backend_idle_at(cfg: &OtaConfig, base: &str, strict: bool, auth: &[(String, String)]) -> (bool, String) {
     let t = Duration::from_secs(5);
-    if let Ok((200, body)) = http_plain("GET", &format!("{}/slots", base), &[], None, t) {
+    if let Ok((200, body)) = http_plain("GET", &format!("{}/slots", base), auth, None, t) {
         if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
             if let Some(arr) = v.as_arr() {
                 let busy = arr
@@ -1994,7 +2874,7 @@ fn backend_idle_at(cfg: &OtaConfig, base: &str, strict: bool) -> (bool, String) 
         }
     }
     if strict && cfg.respect_agent_status {
-        if let Ok((200, body)) = http_plain("GET", &format!("{}/v1/agent/status", base), &[], None, t) {
+        if let Ok((200, body)) = http_plain("GET", &format!("{}/v1/agent/status", base), auth, None, t) {
             if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
                 let running = v.get("state").and_then(|x| x.as_str()) == Some("running");
                 let bg = v.get("bg_running").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0;
@@ -2017,7 +2897,7 @@ fn backend_idle_at(cfg: &OtaConfig, base: &str, strict: bool) -> (bool, String) 
 }
 
 /// Binds the public port, taking it over from a legacy server once that server is idle.
-fn acquire_listener(cfg: &OtaConfig, listen: &str) -> Result<(TcpListener, Option<u32>), String> {
+fn acquire_listener(cfg: &OtaConfig, listen: &str, auth: &[(String, String)]) -> Result<(TcpListener, Option<u32>), String> {
     match TcpListener::bind(listen) {
         Ok(l) => return Ok((l, None)),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && cfg.takeover => {
@@ -2047,7 +2927,7 @@ fn acquire_listener(cfg: &OtaConfig, listen: &str) -> Result<(TcpListener, Optio
             break;
         }
         let strict = t0.elapsed() < Duration::from_secs(cfg.max_defer_s);
-        let (idle, why) = backend_idle_at(cfg, &base, strict);
+        let (idle, why) = backend_idle_at(cfg, &base, strict, auth);
         if idle {
             break;
         }
@@ -2081,6 +2961,25 @@ fn acquire_listener(cfg: &OtaConfig, listen: &str) -> Result<(TcpListener, Optio
     Ok((l, Some(pid)))
 }
 
+fn acquire_listeners(cfg: &OtaConfig, listen: &str, auth: &[(String, String)]) -> Result<(Vec<Arc<TcpListener>>, Vec<u32>), String> {
+    let addrs = parse_listen_addrs(listen);
+    if addrs.is_empty() {
+        return Err(format!("no valid listen addresses in '{}'", listen));
+    }
+    let mut listeners = Vec::with_capacity(addrs.len());
+    let mut legacy_pids = Vec::new();
+    for a in addrs {
+        let (l, pid) = acquire_listener(cfg, &a, auth)?;
+        listeners.push(Arc::new(l));
+        if let Some(p) = pid {
+            if !legacy_pids.contains(&p) {
+                legacy_pids.push(p);
+            }
+        }
+    }
+    Ok((listeners, legacy_pids))
+}
+
 fn publish(cfg: &OtaConfig, gw: &Gateway, st: &mut State, bp: &BackendProc, backend_ver: &str) {
     sset(st, "daemon_pid", jnv(std::process::id() as f64));
     sset(st, "daemon_version", jsv(FERRUM_VERSION));
@@ -2097,27 +2996,35 @@ fn publish(cfg: &OtaConfig, gw: &Gateway, st: &mut State, bp: &BackendProc, back
     }
 }
 
-/// Hands the listening socket to a fresh daemon process started from `exe`, waits until it
+/// Hands all listening sockets to a fresh daemon process started from `exe`, waits until it
 /// serves, then drains and exits. Returns only if the handoff failed (current daemon keeps going).
-fn handoff(cfg: &OtaConfig, gw: &Arc<Gateway>, listener: &Arc<TcpListener>, exe: &Path, cli_args: &[String], bp: &BackendProc) {
+fn handoff(cfg: &OtaConfig, gw: &Arc<Gateway>, listeners: &[Arc<TcpListener>], exe: &Path, cli_args: &[String], bp: &BackendProc) {
     gw.set_phase("handoff");
     let mut st = read_state(&cfg.state_file);
     sset(&mut st, "backend_pid", bp.pid.map(|p| jnv(p as f64)).unwrap_or(json::Val::Null));
     write_state(&cfg.state_file, &st);
-    if !inherit::set_inheritable(listener, true) {
-        olog("handoff: cannot mark the listening socket inheritable; keeping current daemon");
-        gw.set_phase("running");
-        return;
+    for l in listeners {
+        if !inherit::set_inheritable(l, true) {
+            for r in listeners {
+                let _ = inherit::set_inheritable(r, false);
+            }
+            olog("handoff: cannot mark listening socket(s) inheritable; keeping current daemon");
+            gw.set_phase("running");
+            return;
+        }
     }
+    let raw_list = listeners.iter().map(|l| inherit::raw(l).to_string()).collect::<Vec<_>>().join(",");
     let mut cmd = headless_command(&exe.to_string_lossy());
     cmd.args(cli_args)
-        .env(ENV_INHERIT, inherit::raw(listener).to_string())
+        .env(ENV_INHERIT, raw_list)
         .env(ENV_HANDOFF_FROM, std::process::id().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let spawned = cmd.spawn();
-    let _ = inherit::set_inheritable(listener, false);
+    for l in listeners {
+        let _ = inherit::set_inheritable(l, false);
+    }
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -2171,8 +3078,10 @@ fn update_cycle(
     bp: &mut BackendProc,
     binary: &Path,
     self_exe: Option<&Path>,
-    listener: &Arc<TcpListener>,
+    listeners: &[Arc<TcpListener>],
     cli_args: &[String],
+    auth: &[(String, String)],
+    running_ov: &mut (BTreeMap<String, String>, BTreeMap<String, String>),
     pending_since: Instant,
     drain_since: &mut Option<Instant>,
     force_backend: bool,
@@ -2195,7 +3104,7 @@ fn update_cycle(
         let (idle, why) = if gw.in_flight() > 0 {
             (false, format!("{} request(s) in flight", gw.in_flight()))
         } else {
-            backend_idle_at(cfg, &base, strict)
+            backend_idle_at(cfg, &base, strict, auth)
         };
         if !idle {
             let since = *drain_since.get_or_insert_with(Instant::now);
@@ -2210,7 +3119,7 @@ fn update_cycle(
         *drain_since = None;
         gw.set_mode(GwMode::Hold);
         gw.set_phase(&format!("draining for {}", rel.tag));
-        if !gw.wait_drained(Duration::from_secs(10)) || !backend_idle_at(cfg, &base, false).0 {
+        if !gw.wait_drained(Duration::from_secs(10)) || !backend_idle_at(cfg, &base, false, auth).0 {
             gw.set_mode(GwMode::Run);
             gw.set_phase("running");
             return Cycle::Defer;
@@ -2225,7 +3134,7 @@ fn update_cycle(
             Ok(b) => b,
             Err(e) => {
                 olog(&format!("backend swap failed ({}); restarting {}", e, old));
-                match start_backend(cfg, binary) {
+                match start_backend_with_overrides(cfg, binary, auth, &running_ov.0, &running_ov.1) {
                     Ok(b) => *bp = b,
                     Err(e2) => olog(&e2),
                 }
@@ -2235,10 +3144,12 @@ fn update_cycle(
             }
         };
         let ver_ok = !cfg.verify_version || binary_version(binary).as_deref() == Some(rel.version_str.as_str());
-        let started = if ver_ok { start_backend(cfg, binary) } else { Err("installed binary failed --version check".to_string()) };
+        // Always boot a freshly upgraded release on clean base config; auto-tune re-discovers optimal knobs afterwards.
+        let started = if ver_ok { start_backend(cfg, binary, auth) } else { Err("installed binary failed --version check".to_string()) };
         match started {
             Ok(b) => {
                 *bp = b;
+                *running_ov = (BTreeMap::new(), BTreeMap::new());
                 gw.set_mode(GwMode::Run);
                 gw.set_phase("running");
                 prune_backups(binary, cfg.keep_backups);
@@ -2256,7 +3167,7 @@ fn update_cycle(
                 if let Err(re) = rollback(binary, backup.as_deref()) {
                     olog(&re);
                 }
-                match start_backend(cfg, binary) {
+                match start_backend_with_overrides(cfg, binary, auth, &running_ov.0, &running_ov.1) {
                     Ok(b) => *bp = b,
                     Err(e2) => olog(&e2),
                 }
@@ -2278,7 +3189,7 @@ fn update_cycle(
             if me < rel.version {
                 let ok = same_path(exe, binary) || install_binary(cfg, exe, &art, rel).map_err(|e| olog(&e)).is_ok();
                 if ok {
-                    handoff(cfg, gw, listener, exe, cli_args, bp);
+                    handoff(cfg, gw, listeners, exe, cli_args, bp);
                 }
             }
         }
@@ -2307,40 +3218,64 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
         return 2;
     };
     let self_exe = std::env::current_exe().ok();
+    let auth = backend_auth_headers(&cfg.backend_args);
     let gw = Gateway::new(backend_sa, Duration::from_secs(cfg.hold_timeout_s));
     gw.set_mode(GwMode::Hold);
     gw.set_phase("starting");
     let handoff_from = std::env::var(ENV_HANDOFF_FROM).ok();
-    let inherited = std::env::var(ENV_INHERIT).ok().and_then(|v| v.parse::<u64>().ok());
+    let inherited_raws: Vec<u64> = std::env::var(ENV_INHERIT)
+        .ok()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse::<u64>().ok()).collect())
+        .unwrap_or_default();
     std::env::remove_var(ENV_INHERIT);
     std::env::remove_var(ENV_HANDOFF_FROM);
-    let (listener, legacy_pid) = match inherited {
-        Some(raw) => {
-            // SAFETY: the handle/fd number was passed by the predecessor daemon that marked it
-            // inheritable right before spawning this process.
-            let l = unsafe { inherit::from_raw(raw) };
-            let _ = inherit::set_inheritable(&l, false);
-            olog(&format!("adopted listening socket from pid {}", handoff_from.as_deref().unwrap_or("?")));
-            (l, None)
-        }
-        None => match acquire_listener(cfg, &listen) {
+    let (listeners, legacy_pids) = if !inherited_raws.is_empty() {
+        // SAFETY: handle/fd numbers were passed by the predecessor daemon that marked them
+        // inheritable right before spawning this process.
+        let ls: Vec<Arc<TcpListener>> = inherited_raws
+            .into_iter()
+            .map(|raw| {
+                let l = unsafe { inherit::from_raw(raw) };
+                let _ = inherit::set_inheritable(&l, false);
+                Arc::new(l)
+            })
+            .collect();
+        olog(&format!("adopted {} listening socket(s) from pid {}", ls.len(), handoff_from.as_deref().unwrap_or("?")));
+        (ls, Vec::new())
+    } else {
+        match acquire_listeners(cfg, &listen, &auth) {
             Ok(x) => x,
             Err(e) => {
                 olog(&format!("cannot listen on {}: {}", listen, e));
                 return 1;
             }
-        },
+        }
     };
-    let listener = Arc::new(listener);
-    let _gw_thread = spawn_gateway(gw.clone(), listener.clone());
+    let mut _gw_threads = Vec::with_capacity(listeners.len());
+    for l in &listeners {
+        _gw_threads.push(spawn_gateway(gw.clone(), l.clone()));
+    }
     olog(&format!("ferrum ota daemon {} listening on {} -> backend {}", FERRUM_VERSION, listen, backend_sa));
 
     let mut st = read_state(&cfg.state_file);
     let base = cfg.backend_base();
+    let mut backend_ver = binary_version(&binary).unwrap_or_default();
+    let cur_fp = tune_fingerprint(&backend_ver, cfg);
+    let mut active_profile: Option<TunedProfile> = load_tuned_profile(&cfg.auto_tune_file)
+        .filter(|p| p.fingerprint == cur_fp);
+    if let Some(p) = &active_profile {
+        sset(&mut st, "autotune", profile_summary_val(p));
+        olog(&format!("loaded matching autotune profile fp={} winner={} ({:+.2}%)", p.fingerprint, p.winner_label, p.gain_pct));
+    }
+    let mut running_ov: (BTreeMap<String, String>, BTreeMap<String, String>) = match &active_profile {
+        Some(p) => (p.arg_overrides.clone(), p.env_overrides.clone()),
+        None => (BTreeMap::new(), BTreeMap::new()),
+    };
+    let mut autotune_pending = cfg.auto_tune && cfg.auto_tune_on_start && active_profile.is_none();
+
     let mut bp = BackendProc { child: None, pid: None };
-    if let Some(pid) = legacy_pid {
+    for pid in legacy_pids {
         wait_pid_exit(pid, Duration::from_secs(60));
-        std::thread::sleep(Duration::from_secs(2));
     }
     if health_at(&base, &cfg.health_path) {
         let pid = st
@@ -2359,7 +3294,7 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
             std::thread::sleep(Duration::from_secs(2));
         }
         gw.set_phase("starting backend");
-        match start_backend(cfg, &binary) {
+        match start_backend_with_overrides(cfg, &binary, &auth, &running_ov.0, &running_ov.1) {
             Ok(b) => bp = b,
             Err(e) => olog(&e),
         }
@@ -2368,7 +3303,7 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
         gw.set_mode(GwMode::Run);
         gw.set_phase("running");
     }
-    let mut backend_ver = binary_version(&binary).unwrap_or_default();
+    backend_ver = binary_version(&binary).unwrap_or_default();
     publish(cfg, &gw, &mut st, &bp, &backend_ver);
 
     let poll = Duration::from_secs(cfg.poll_interval_s.max(60));
@@ -2382,6 +3317,8 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
     let mut health_fail = 0u32;
     let mut last_health = Instant::now();
     let mut restart_backoff = 5u64;
+    let mut manual_autotune = false;
+    let mut next_autotune_try = Instant::now() + Duration::from_secs(3);
     loop {
         std::thread::sleep(Duration::from_millis(500));
 
@@ -2404,7 +3341,7 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
                 gw.set_mode(GwMode::Hold);
                 gw.set_phase("restarting backend");
                 stop_backend(&mut bp, cfg);
-                match start_backend(cfg, &binary) {
+                match start_backend_with_overrides(cfg, &binary, &auth, &running_ov.0, &running_ov.1) {
                     Ok(b) => {
                         bp = b;
                         health_fail = 0;
@@ -2423,9 +3360,15 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
 
         if gw.handoff_now.swap(false, Ordering::SeqCst) {
             if let Some(exe) = self_exe.as_deref() {
-                handoff(cfg, &gw, &listener, exe, cli_args, &bp);
+                handoff(cfg, &gw, &listeners, exe, cli_args, &bp);
                 publish(cfg, &gw, &mut st, &bp, &backend_ver);
             }
+        }
+
+        if gw.autotune_now.swap(false, Ordering::SeqCst) {
+            manual_autotune = true;
+            autotune_pending = true;
+            next_autotune_try = Instant::now();
         }
 
         let reinstall = gw.reinstall_now.swap(false, Ordering::SeqCst);
@@ -2465,8 +3408,10 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
                     &mut bp,
                     &binary,
                     self_exe.as_deref(),
-                    &listener,
+                    &listeners,
                     cli_args,
+                    &auth,
+                    &mut running_ov,
                     pending_since,
                     &mut drain_since,
                     force_backend,
@@ -2481,6 +3426,15 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
                         sset(&mut st, "last_update", jsv(&iso_timestamp_now()));
                         sset(&mut st, "last_update_tag", jsv(&rel.tag));
                         sset(&mut st, "last_error", json::Val::Null);
+                        let new_ver = binary_version(&binary).unwrap_or_default();
+                        let new_fp = tune_fingerprint(&new_ver, cfg);
+                        if active_profile.as_ref().map(|p| p.fingerprint != new_fp).unwrap_or(true) {
+                            active_profile = None;
+                        }
+                        if cfg.auto_tune {
+                            autotune_pending = true;
+                            next_autotune_try = Instant::now() + Duration::from_secs(2);
+                        }
                     }
                     Cycle::Defer => {}
                     Cycle::DeferToNextPoll => next_attempt = next_poll,
@@ -2502,6 +3456,29 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
                 backend_ver = binary_version(&binary).unwrap_or_default();
                 publish(cfg, &gw, &mut st, &bp, &backend_ver);
             }
+        } else if (autotune_pending || manual_autotune)
+            && Instant::now() >= next_autotune_try
+            && health_at(&base, &cfg.health_path)
+            && gw.in_flight() == 0
+            && backend_idle_at(cfg, &base, true, &auth).0
+        {
+            let reason = if manual_autotune { "manual" } else { "post-ota" };
+            let force_base = manual_autotune && active_profile.is_some();
+            match run_autotune(cfg, &gw, &mut bp, &binary, &backend_ver, &auth, &mut running_ov, force_base, reason) {
+                Ok(prof) => {
+                    sset(&mut st, "autotune", profile_summary_val(&prof));
+                    active_profile = Some(prof);
+                    autotune_pending = false;
+                    manual_autotune = false;
+                }
+                Err(e) => {
+                    olog(&format!("autotune failed: {}", e));
+                    sset(&mut st, "autotune_error", jsv(&e));
+                    autotune_pending = false;
+                    manual_autotune = false;
+                }
+            }
+            publish(cfg, &gw, &mut st, &bp, &backend_ver);
         }
     }
 }
@@ -2512,16 +3489,17 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
 
 fn print_ota_help() {
     println!(
-        "ferrum ota — release-based zero-downtime updater\n\
+        "ferrum ota — release-based zero-downtime updater & post-OTA auto-tuner\n\
          \n\
          Usage:\n\
-           ferrum ota check   [-c ota.json] [--json]\n\
-           ferrum ota apply   [-c ota.json] [--force] [--dry-run] [--tag vX.Y.Z]\n\
-           ferrum ota daemon  -c ota.json [--port N]\n\
-           ferrum ota status  [-c ota.json]\n\
-           ferrum ota gateway --listen HOST:PORT --backend HOST:PORT\n\
+           ferrum ota check    [-c ota.json] [--json]\n\
+           ferrum ota apply    [-c ota.json] [--force] [--dry-run] [--tag vX.Y.Z]\n\
+           ferrum ota daemon   -c ota.json [--listen HOST:PORT[,HOST:PORT]] [--port N]\n\
+           ferrum ota status   [-c ota.json]\n\
+           ferrum ota autotune [-c ota.json]\n\
+           ferrum ota gateway  --listen HOST:PORT --backend HOST:PORT\n\
          \n\
-         Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff, GET /ota/status"
+         Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff | /ota/autotune, GET /ota/status"
     );
 }
 
@@ -2667,6 +3645,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     if tag.is_some() {
         cfg.pin_tag = tag;
     }
+    if let Some(l) = listen.filter(|s| !s.trim().is_empty()) {
+        cfg.listen = Some(l);
+    }
     if let Some(p) = port {
         let host = cfg
             .listen
@@ -2693,6 +3674,24 @@ pub fn run_cli(args: &[String]) -> i32 {
         "daemon" => {
             let argv: Vec<String> = std::env::args().skip(1).collect();
             run_daemon(&cfg, &argv)
+        }
+        "autotune" => {
+            let port = cfg
+                .listen
+                .as_deref()
+                .and_then(|l| parse_listen_addrs(l).into_iter().next())
+                .and_then(|a| a.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+                .unwrap_or(8080);
+            match http_plain("POST", &format!("http://127.0.0.1:{}/ota/autotune", port), &[], Some(b"{}"), Duration::from_secs(10)) {
+                Ok((code, body)) => {
+                    println!("{}", String::from_utf8_lossy(&body));
+                    if (200..300).contains(&code) { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("ferrum ota autotune: {}", e);
+                    1
+                }
+            }
         }
         "status" => cli_status(&cfg),
         _ => {
@@ -3087,15 +4086,169 @@ mod tests {
         let (addr, stop, join) = spawn_mock("127.0.0.1:0", routes.clone());
         let base = format!("http://{}", addr);
         assert_eq!(
-            generation_probe_at(&base, "/v1/chat/completions", 8, Duration::from_secs(5)),
+            generation_probe_at(&base, "/v1/chat/completions", &[], 8, Duration::from_secs(5)),
             Ok(24)
         );
         // Same endpoint turning degenerate must fail the probe.
         let bad = r#"{"choices":[{"message":{"role":"assistant","content":"one"}}],"usage":{"completion_tokens":1}}"#;
         routes.lock().unwrap().insert("/v1/chat/completions".into(), ok_body(bad));
-        let e = generation_probe_at(&base, "/v1/chat/completions", 8, Duration::from_secs(5)).unwrap_err();
+        let e = generation_probe_at(&base, "/v1/chat/completions", &[], 8, Duration::from_secs(5)).unwrap_err();
         assert!(e.contains("only 1 token"), "{}", e);
         stop.store(true, Ordering::SeqCst);
         join.join().unwrap();
+    }
+
+    #[test]
+    fn parse_listen_addrs_single_and_multi_host() {
+        assert_eq!(parse_listen_addrs("0.0.0.0:8080"), vec!["0.0.0.0:8080"]);
+        assert_eq!(
+            parse_listen_addrs("198.51.100.1,127.0.0.1:8080"),
+            vec!["198.51.100.1:8080", "127.0.0.1:8080"]
+        );
+        assert_eq!(
+            parse_listen_addrs("198.51.100.1:9000, 127.0.0.1:8080"),
+            vec!["198.51.100.1:9000", "127.0.0.1:8080"]
+        );
+        assert_eq!(
+            parse_listen_addrs("[::1]:8080, 127.0.0.1"),
+            vec!["[::1]:8080", "127.0.0.1:8080"]
+        );
+    }
+
+    #[test]
+    fn extract_backend_api_key_inline_and_file() {
+        let d = tmpdir("apikey");
+        let kf = d.join("keys.txt");
+        fs::write(&kf, "# comment line\n\n  test-bearer-tok  \nsecond-ignored\n").unwrap();
+        assert_eq!(extract_backend_api_key(&["serve".into()]), None);
+        assert_eq!(
+            extract_backend_api_key(&["serve".into(), "--api-key".into(), "inline-tok".into()]),
+            Some("inline-tok".into())
+        );
+        assert_eq!(
+            extract_backend_api_key(&["serve".into(), "--api-key=eq-tok".into()]),
+            Some("eq-tok".into())
+        );
+        assert_eq!(
+            extract_backend_api_key(&["serve".into(), "--api-key-file".into(), kf.to_string_lossy().into()]),
+            Some("test-bearer-tok".into())
+        );
+        assert_eq!(
+            backend_auth_headers(&["serve".into(), "--api-key-file".into(), kf.to_string_lossy().into()]),
+            vec![("Authorization".to_string(), "Bearer test-bearer-tok".to_string())]
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn default_tune_axes_single_gpu_vs_tp2_multi_gpu() {
+        let d = tmpdir("axes");
+        let mut single = OtaConfig::defaults(&d);
+        single.backend_args = vec![
+            "serve", "--backend", "rocm", "--vram-reserve-mb", "2240",
+            "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+        ].into_iter().map(String::from).collect();
+        let sa = default_tune_axes(&single);
+        let snames: Vec<&str> = sa.iter().map(|a| a.name.as_str()).collect();
+        assert!(snames.contains(&"mtp_shortlist"));
+        assert!(snames.contains(&"phase_b_moe"));
+        assert!(!snames.contains(&"mtp_draft_n_max") || !cfg!(windows));
+
+        let mut tp2 = OtaConfig::defaults(&d);
+        tp2.backend_args = vec![
+            "serve", "--backend", "cuda", "--devices", "0,1", "--multi-gpu", "tp",
+            "--vram-reserve-mb", "256", "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+        ].into_iter().map(String::from).collect();
+        tp2.backend_env.insert("FERRUM_PHASE_B_MOE".into(), "1".into());
+        let ta = default_tune_axes(&tp2);
+        assert_eq!(ta.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["mtp_shortlist", "phase_b_moe", "mtp_draft_n_max"]);
+        assert_eq!(ta[1].values, vec!["1", "0"], "current env value must be ordered first");
+
+        let mut df = OtaConfig::defaults(&d);
+        df.backend_args = vec!["serve", "--spec-type", "draft-dflash", "--spec-draft-n-max", "7"]
+            .into_iter().map(String::from).collect();
+        let da = default_tune_axes(&df);
+        assert_eq!(da[0].name, "phase_b_moe");
+        assert_eq!(da[1].name, "dflash_draft_n_max");
+        assert_eq!(da[1].values, vec!["7", "5"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn autotune_overrides_and_profile_roundtrip_and_coordinate_selection() {
+        let d = tmpdir("autotune");
+        let base_args: Vec<String> = vec!["serve", "-m", "m.gguf", "--spec-draft-n-max", "2", "--port", "18080"]
+            .into_iter().map(String::from).collect();
+        let mut base_env = BTreeMap::new();
+        base_env.insert("FERRUM_PREFILL_B32".into(), "0".into());
+        let mut arg_ov = BTreeMap::new();
+        arg_ov.insert("--spec-draft-n-max".into(), "3".into());
+        arg_ov.insert("--extra-flag".into(), "yes".into());
+        let mut env_ov = BTreeMap::new();
+        env_ov.insert("FERRUM_PHASE_B_MOE".into(), "1".into());
+        let (na, ne) = apply_overrides(&base_args, &base_env, &arg_ov, &env_ov);
+        assert_eq!(find_arg_val(&na, "--spec-draft-n-max"), Some("3"));
+        assert_eq!(find_arg_val(&na, "--extra-flag"), Some("yes"));
+        assert_eq!(ne.get("FERRUM_PREFILL_B32").map(String::as_str), Some("0"));
+        assert_eq!(ne.get("FERRUM_PHASE_B_MOE").map(String::as_str), Some("1"));
+
+        // Verify mock scoring & U+FFFD rejection via benchmark_backend.
+        let routes: Routes = Arc::new(Mutex::new(BTreeMap::new()));
+        routes.lock().unwrap().insert("/v1/models".into(), ok_body(r#"{"data":[{"id":"test-model"}]}"#));
+        let good = r#"{"choices":[{"message":{"role":"assistant","content":"valid output text for autotune"}}],"usage":{"prompt_tokens":20,"completion_tokens":48},"timings":{"predicted_per_second":112.5,"prompt_per_second":420.0}}"#;
+        routes.lock().unwrap().insert("/v1/chat/completions".into(), ok_body(good));
+        let (addr, stop, join) = spawn_mock("127.0.0.1:0", routes.clone());
+        let base = format!("http://{}", addr);
+        let (tg, pp, per_p) = benchmark_backend(&base, "/v1/chat/completions", &[], 64, 10).expect("bench ok");
+        assert!((tg - 112.5).abs() < 1e-6);
+        assert!((pp - 420.0).abs() < 1e-6);
+        assert_eq!(per_p.len(), 3);
+
+        // Replacement char must be rejected.
+        let corrupt = r#"{"choices":[{"message":{"role":"assistant","content":"bad \ufffd output"}}],"usage":{"prompt_tokens":20,"completion_tokens":48},"timings":{"predicted_per_second":999.0,"prompt_per_second":999.0}}"#;
+        routes.lock().unwrap().insert("/v1/chat/completions".into(), ok_body(corrupt));
+        assert!(benchmark_backend(&base, "/v1/chat/completions", &[], 64, 10).unwrap_err().contains("U+FFFD"));
+        stop.store(true, Ordering::SeqCst);
+        join.join().unwrap();
+
+        // Profile roundtrip & status summary JSON.
+        let mut cfg = OtaConfig::defaults(&d);
+        cfg.backend_args = base_args;
+        cfg.backend_env = base_env;
+        let fp = tune_fingerprint("0.16.0", &cfg);
+        assert_eq!(fp.len(), 16);
+        let prof = TunedProfile {
+            fingerprint: fp.clone(),
+            version: "0.16.0".into(),
+            tuned_at: "2026-12-29T12:00:00Z".into(),
+            winner_label: "phase_b_moe=1".into(),
+            base_mean_tg: 99.19,
+            base_mean_pp: 380.5,
+            winner_mean_tg: 103.30,
+            winner_mean_pp: 381.8,
+            gain_pct: 4.14,
+            env_overrides: env_ov,
+            arg_overrides: BTreeMap::new(),
+            trials: vec![TuneTrial {
+                label: "baseline".into(),
+                mean_tg: 99.19,
+                mean_pp: 380.5,
+                score: 99.19,
+                per_prompt_tg: vec![("prose_en".into(), 102.05)],
+                env_overrides: BTreeMap::new(),
+                arg_overrides: BTreeMap::new(),
+            }],
+        };
+        save_tuned_profile(&cfg.auto_tune_file, &prof);
+        let loaded = load_tuned_profile(&cfg.auto_tune_file).expect("load profile");
+        assert_eq!(loaded.fingerprint, fp);
+        assert_eq!(loaded.winner_label, "phase_b_moe=1");
+        assert_eq!(loaded.env_overrides.get("FERRUM_PHASE_B_MOE").map(String::as_str), Some("1"));
+        assert!((loaded.gain_pct - 4.14).abs() < 1e-6);
+        assert_eq!(loaded.trials.len(), 1);
+        let sum = profile_summary_val(&loaded).to_json();
+        assert!(sum.contains("\"winner_label\":\"phase_b_moe=1\""));
+        assert!(sum.contains("\"gain_pct\":4.14"));
+        let _ = fs::remove_dir_all(&d);
     }
 }
