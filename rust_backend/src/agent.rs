@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "0.16.0";
+pub const HARNESS_RS_VERSION: &str = "0.23.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -756,7 +756,7 @@ pub struct FerrumTelemetry {
 }
 
 impl FerrumTelemetry {
-    fn from_json(v: &json::Val) -> Option<Self> {
+    pub(crate) fn from_json(v: &json::Val) -> Option<Self> {
         if !matches!(v, json::Val::Obj(_)) {
             return None;
         }
@@ -830,6 +830,9 @@ pub struct AgentSession {
     pub last_web_offset: usize,
     pub mcp_conns: BTreeMap<String, McpServerConn>,
     pub mcp_loaded: bool,
+    pub continuum: crate::continuum::ContinuumStore,
+    pub agent_mode: String, // build | plan | explore | review
+    pub detected_n_ctx: usize,
 }
 
 impl AgentSession {
@@ -935,6 +938,14 @@ impl AgentSession {
             .filter(|s| !s.trim().is_empty())
             .map(normalize_posix)
             .unwrap_or_else(|| "/tmp/qwen-agent".to_string());
+        let continuum = crate::continuum::ContinuumStore::new(&write_root);
+        let agent_mode = cfg
+            .get("coding")
+            .and_then(|c| c.get("mode"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "build" | "plan" | "explore" | "review"))
+            .unwrap_or_else(|| "build".to_string());
 
         Self {
             cfg,
@@ -989,7 +1000,65 @@ impl AgentSession {
             last_web_offset: 0,
             mcp_conns: BTreeMap::new(),
             mcp_loaded: false,
+            continuum,
+            agent_mode,
+            detected_n_ctx: 0,
         }
+    }
+
+    pub fn continuum_enabled(&self) -> bool {
+        self.cfg
+            .get("continuum")
+            .and_then(|c| c.get("enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn continuum_profile_for_ctx(&self) -> &'static str {
+        if let Some(p) = self
+            .cfg
+            .get("continuum")
+            .and_then(|c| c.get("profile"))
+            .and_then(|v| v.as_str())
+        {
+            match p.trim().to_ascii_lowercase().as_str() {
+                "16k" => return "16k",
+                "32k" => return "32k",
+                "49k" | "48k" | "64k" => return "49k",
+                _ => {}
+            }
+        }
+        crate::continuum::ContinuumConfig::for_n_ctx(self.detected_n_ctx)
+    }
+
+    pub fn is_mutating_shell_cmd(cmd: &str) -> bool {
+        let low = cmd.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        let mutating_markers = [
+            "rm ", "del ", "mv ", "cp ", "mkdir ", "rmdir ", "touch ", "chmod ", "chown ",
+            "git commit", "git push", "git checkout", "git reset", "git merge", "git rebase",
+            "git apply", "git cherry-pick", "sed -i", "tee ", ">>", " > ", "set-content",
+            "add-content", "remove-item", "move-item", "copy-item", "new-item", "writealltext",
+        ];
+        if mutating_markers.iter().any(|m| low.contains(m)) {
+            return true;
+        }
+        let first = low.split_whitespace().next().unwrap_or("");
+        let first_base = Path::new(first)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(first);
+        if first_base == "git" {
+            let sub = low.split_whitespace().nth(1).unwrap_or("");
+            return !matches!(
+                sub,
+                "" | "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
+                    | "grep" | "blame" | "ls-tree" | "cat-file" | "show-ref" | "describe" | "remote"
+            );
+        }
+        !READONLY_EXES.contains(&first_base)
     }
 
     pub fn inc_stat(&mut self, key: &str, delta: usize) {
@@ -1110,6 +1179,10 @@ impl AgentSession {
         root.insert("bg_running".to_string(), jnum(bg_running as f64));
         root.insert("bg_jobs".to_string(), json::Val::Arr(bg_list));
         root.insert("stats".to_string(), json::Val::Obj(st_map));
+        root.insert("agent_mode".to_string(), jstr(self.agent_mode.clone()));
+        if self.continuum_enabled() && self.continuum.is_initialized() {
+            root.insert("continuum".to_string(), self.continuum.summary_json());
+        }
         root.insert("error".to_string(), err.map(jstr).unwrap_or(json::Val::Null));
 
         let serialized = redact_secrets(&json::Val::Obj(root).to_json());
@@ -1292,25 +1365,64 @@ impl AgentSession {
 
     pub fn active_tool_schemas(&mut self) -> Vec<json::Val> {
         let remote_primary = self.is_remote_primary();
-        let mut s = vec![
-            make_tool_schema(
+        let mode = self.agent_mode.as_str();
+        let is_readonly_mode = self.is_subagent || matches!(mode, "plan" | "explore");
+        let is_explore = mode == "explore";
+        let full_tools = self
+            .cfg
+            .get("continuum")
+            .and_then(|c| c.get("full_tools"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let slim_cfg = self
+            .cfg
+            .get("continuum")
+            .and_then(|c| c.get("slim_tools"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let slim_short_ctx = !full_tools && (slim_cfg || (self.detected_n_ctx > 0 && self.detected_n_ctx <= 32768));
+
+        let mut s = Vec::new();
+        if !is_explore {
+            s.push(make_tool_schema(
                 "todo",
                 "Track tasks. action=set|add|done|done_all. 'done' accepts 0-based index or indices list.",
                 &[("action", "string"), ("items", "array_str"), ("index", "integer"), ("indices", "array_int")],
                 &["action"],
-            ),
-            make_tool_schema(
+            ));
+            s.push(make_tool_schema(
                 "note",
                 "Structured ledger (required in strict mode). kind=plan|hypothesis|evidence|verify|reflect|decision.",
                 &[("kind", "string"), ("text", "string")],
                 &["kind", "text"],
-            ),
-        ];
+            ));
+        }
+
+        // Fast slim read-only schema set for `explore` mode
+        if is_explore {
+            if remote_primary {
+                s.push(make_tool_schema("remote_list", "List directory contents on remote host.", &[("path", "string")], &[]));
+                s.push(make_tool_schema("remote_read", "Read a 1-based line range on remote host.", &[("path", "string"), ("start", "integer"), ("end", "integer")], &["path"]));
+                s.push(make_tool_schema("remote_grep", "Search files on remote host.", &[("pattern", "string"), ("path", "string"), ("glob", "string")], &["pattern"]));
+            } else {
+                s.push(make_tool_schema("list_dir", "List directory contents.", &[("path", "string")], &[]));
+                s.push(make_tool_schema("read_file", "Read a 1-based line range from a local file.", &[("path", "string"), ("start", "integer"), ("end", "integer")], &["path"]));
+                s.push(make_tool_schema("grep", "Search across files (top 50 matches).", &[("pattern", "string"), ("path", "string"), ("glob", "string")], &["pattern"]));
+                s.push(make_tool_schema("find_files", "Find files or directories by glob pattern.", &[("pattern", "string"), ("path", "string"), ("file_type", "string"), ("max_depth", "integer"), ("max_results", "integer"), ("include_hidden", "boolean")], &[]));
+                s.push(make_tool_schema("repo_map", "Lightweight symbol & file map across workspace.", &[("path", "string"), ("query", "string"), ("max_files", "integer")], &[]));
+                s.push(make_tool_schema("symbol_impact", "Trace definitions, callers, and related tests.", &[("symbols", "array_str"), ("path", "string")], &[]));
+                s.push(make_tool_schema("memory_search", "Search long-term MEMORY.md and AGENTS.md.", &[("query", "string"), ("limit", "integer")], &["query"]));
+            }
+            if self.continuum_enabled() {
+                s.extend(crate::continuum::continuum_openai_tool_schemas(false));
+            }
+            return s;
+        }
 
         // When `remote.primary == true`, expose ONLY remote dev-server tools first so the
         // model never wastes turns inspecting or executing on the local Windows host.
         if remote_primary {
-            if !self.is_subagent {
+            if !is_readonly_mode {
                 if let Some(adp) = self.cfg.get("adapter") {
                     if adp.get("enable_worktree").and_then(|v| v.as_bool()).unwrap_or(false) {
                         s.push(make_tool_schema(
@@ -1346,7 +1458,7 @@ impl AgentSession {
                 &[("pattern", "string"), ("path", "string"), ("glob", "string")],
                 &["pattern"],
             ));
-            if !self.is_subagent {
+            if !is_readonly_mode {
                 s.push(make_tool_schema(
                     "remote_write",
                     "Write a file inside a writable remote root/worktree on the dev server.",
@@ -1374,7 +1486,7 @@ impl AgentSession {
                 &[("pattern", "string"), ("path", "string"), ("glob", "string")],
                 &["pattern"],
             ));
-            if !self.is_subagent {
+            if !is_readonly_mode {
                 s.push(make_tool_schema(
                     "write_file",
                     "Write a file inside write_root.",
@@ -1400,12 +1512,14 @@ impl AgentSession {
                 &[("pattern", "string"), ("path", "string"), ("file_type", "string"), ("max_depth", "integer"), ("max_results", "integer"), ("include_hidden", "boolean")],
                 &[],
             ));
-            s.push(make_tool_schema(
-                "fs_manage",
-                "Manage files/dirs. action=stat|tree|mkdir|copy|move|delete (mutations write_root-only).",
-                &[("action", "string"), ("path", "string"), ("dst", "string"), ("max_depth", "integer")],
-                &["action", "path"],
-            ));
+            if !is_readonly_mode {
+                s.push(make_tool_schema(
+                    "fs_manage",
+                    "Manage files/dirs. action=stat|tree|mkdir|copy|move|delete (mutations write_root-only).",
+                    &[("action", "string"), ("path", "string"), ("dst", "string"), ("max_depth", "integer")],
+                    &["action", "path"],
+                ));
+            }
             s.push(make_tool_schema(
                 "llm_shell",
                 "Local-LLM-optimized persistent shell (lsh). Keeps cwd/env across calls, supports POSIX built-ins + &&/||/|/> on Windows & Linux, strips ANSI/repeats, spills long output. Auto-backgrounds on timeout; pass background=true to start immediately.",
@@ -1418,25 +1532,27 @@ impl AgentSession {
                 &[("argv", "array_str"), ("cwd", "string"), ("timeout", "integer"), ("wait_s", "integer"), ("background", "boolean"), ("shell", "string")],
                 &["argv"],
             ));
-            s.push(make_tool_schema(
-                "archive_tool",
-                "Inspect, extract, or create .tar/.tar.gz/.zip archives safely (Zip-Slip/Tar-Slip & bomb guarded).",
-                &[("action", "string"), ("path", "string"), ("dest", "string"), ("sources", "array_str"), ("format", "string")],
-                &["action", "path"],
-            ));
-            s.push(make_tool_schema(
-                "system_info",
-                "Probe OS, CPU/memory, disk, installed toolchains, local TCP ports, and safe env summary.",
-                &[("section", "string"), ("ports", "array_int")],
-                &[],
-            ));
+            if !slim_short_ctx {
+                s.push(make_tool_schema(
+                    "archive_tool",
+                    "Inspect, extract, or create .tar/.tar.gz/.zip archives safely (Zip-Slip/Tar-Slip & bomb guarded).",
+                    &[("action", "string"), ("path", "string"), ("dest", "string"), ("sources", "array_str"), ("format", "string")],
+                    &["action", "path"],
+                ));
+                s.push(make_tool_schema(
+                    "system_info",
+                    "Probe OS, CPU/memory, disk, installed toolchains, local TCP ports, and safe env summary.",
+                    &[("section", "string"), ("ports", "array_int")],
+                    &[],
+                ));
+            }
             s.push(make_tool_schema(
                 "git",
                 "Run git commands locally.",
                 &[("args", "array_str"), ("path", "string")],
                 &["args"],
             ));
-            if !self.is_subagent {
+            if !is_readonly_mode {
                 s.push(make_tool_schema(
                     "git_commit",
                     "Stage explicit paths and create a git commit.",
@@ -1477,18 +1593,20 @@ impl AgentSession {
             ));
         }
 
-        s.push(make_tool_schema(
-            "http_request",
-            "Structured REST/HTTP client with SSRF protection (GET/HEAD in read-only subagent).",
-            &[("method", "string"), ("url", "string"), ("headers", "object"), ("body", "string"), ("json_body", "object"), ("timeout", "integer")],
-            &["url"],
-        ));
-        s.push(make_tool_schema(
-            "data_query",
-            "Query structured JSON/JSONL/CSV files or inline data with dot-path, filter, select, and summary.",
-            &[("path", "string"), ("data", "string"), ("format", "string"), ("query", "string"), ("filter", "string"), ("select", "array_str"), ("limit", "integer"), ("summary", "boolean")],
-            &[],
-        ));
+        if !slim_short_ctx {
+            s.push(make_tool_schema(
+                "http_request",
+                "Structured REST/HTTP client with SSRF protection (GET/HEAD in read-only subagent).",
+                &[("method", "string"), ("url", "string"), ("headers", "object"), ("body", "string"), ("json_body", "object"), ("timeout", "integer")],
+                &["url"],
+            ));
+            s.push(make_tool_schema(
+                "data_query",
+                "Query structured JSON/JSONL/CSV files or inline data with dot-path, filter, select, and summary.",
+                &[("path", "string"), ("data", "string"), ("format", "string"), ("query", "string"), ("filter", "string"), ("select", "array_str"), ("limit", "integer"), ("summary", "boolean")],
+                &[],
+            ));
+        }
         if !self.is_subagent {
             s.push(make_tool_schema(
                 "ask_user",
@@ -1510,12 +1628,14 @@ impl AgentSession {
                     &["tasks"],
                 ));
             }
-            s.push(make_tool_schema(
-                "memory_append",
-                "Append a durable lesson/convention to MEMORY.md.",
-                &[("text", "string"), ("tags", "array_str")],
-                &["text"],
-            ));
+            if !is_readonly_mode {
+                s.push(make_tool_schema(
+                    "memory_append",
+                    "Append a durable lesson/convention to MEMORY.md.",
+                    &[("text", "string"), ("tags", "array_str")],
+                    &["text"],
+                ));
+            }
         }
         s.push(make_tool_schema(
             "memory_search",
@@ -1524,12 +1644,26 @@ impl AgentSession {
             &["query"],
         ));
 
-        let web_on = self
-            .cfg
-            .get("web")
-            .and_then(|w| w.get("enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
+        if self.continuum_enabled() {
+            let mut ctm = crate::continuum::continuum_openai_tool_schemas(!self.is_subagent);
+            if mode == "plan" {
+                ctm.retain(|t| {
+                    t.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        != Some("ctm_checkpoint")
+                });
+            }
+            s.extend(ctm);
+        }
+
+        let web_on = !slim_short_ctx
+            && self
+                .cfg
+                .get("web")
+                .and_then(|w| w.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
         if web_on {
             s.push(make_tool_schema(
                 "web_search",
@@ -1939,10 +2073,37 @@ impl AgentSession {
         self.event("cmd", &name, &args_preview);
 
         let outcome = self.dispatch_tool(&name, &args);
-        let (result, ok, mutating, repo_mutating) = match outcome {
+        let (mut result, ok, mutating, repo_mutating) = match outcome {
             Ok((out, mut_f, repo_f)) => (truncate_chars(&out, RESULT_CAP), !out.starts_with("error:"), mut_f, repo_f),
             Err(e) => (format!("error: {}", truncate_chars(&e, 1200)), false, false, false),
         };
+        // KV-prefix-safe JIT tail scope alert (never mutates system prompt messages[0]).
+        if ok
+            && self.continuum_enabled()
+            && self.continuum.is_initialized()
+            && matches!(
+                name.as_str(),
+                "read_file" | "edit_file" | "write_file" | "multi_edit"
+                    | "remote_read" | "remote_edit" | "remote_write"
+            )
+        {
+            let mut scope_paths = Vec::new();
+            if let Some(p) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                scope_paths.push(p.to_string());
+            }
+            if let Some(edits) = args.get("edits").and_then(|v| v.as_arr()) {
+                for e in edits {
+                    if let Some(p) = e.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        scope_paths.push(p.to_string());
+                    }
+                }
+            }
+            if let Some(alert) = crate::continuum::scope_alert_for_paths(&self.continuum, &scope_paths, &result) {
+                if !result.contains("---[Continuum Scope Alert:") {
+                    result.push_str(&alert);
+                }
+            }
+        }
 
         if ok {
             if attempt == 1 {
@@ -2008,9 +2169,58 @@ impl AgentSession {
                 name,
                 "write_file" | "edit_file" | "multi_edit" | "remote_write" | "remote_edit"
                     | "git_commit" | "memory_append" | "bg_process" | "ask_user" | "delegate_subtasks"
+                    | "ctm_record" | "ctm_checkpoint"
             )
         {
             return Err(format!("tool '{}' disabled in read-only subagent", name));
+        }
+
+        // Enforce Plan / Explore read-only mode guards
+        if matches!(self.agent_mode.as_str(), "plan" | "explore") {
+            let mode_label = self.agent_mode.clone();
+            if matches!(
+                name,
+                "write_file" | "edit_file" | "multi_edit" | "remote_write" | "remote_edit"
+                    | "git_commit" | "memory_append" | "archive_tool"
+            ) {
+                return Err(format!(
+                    "{} mode is read-only; switch to /build to apply changes",
+                    mode_label
+                ));
+            }
+            if name == "fs_manage" {
+                let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(act, "stat" | "tree" | "") {
+                    return Err(format!(
+                        "{} mode is read-only (fs_manage '{}'); switch to /build to apply changes",
+                        mode_label, act
+                    ));
+                }
+            }
+            if matches!(name, "llm_shell" | "run_command" | "remote_exec") {
+                let cmd_str = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        args.get("argv").and_then(|v| v.as_arr()).map(|a| {
+                            a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")
+                        })
+                    })
+                    .unwrap_or_default();
+                if Self::is_mutating_shell_cmd(&cmd_str) {
+                    return Err(format!(
+                        "{} mode is read-only; mutating command blocked — switch to /build to run it",
+                        mode_label
+                    ));
+                }
+            }
+            if mode_label == "explore" && matches!(name, "ctm_record" | "ctm_checkpoint") {
+                return Err("explore mode is read-only; switch to /plan or /build to update Continuum ledger".to_string());
+            }
+            if mode_label == "plan" && name == "ctm_checkpoint" {
+                return Err("plan mode cannot run verification checkpoints; switch to /build".to_string());
+            }
         }
 
         if let Some(rest) = name.strip_prefix("mcp__") {
@@ -2097,6 +2307,14 @@ impl AgentSession {
             "git_commit" => self.tool_git_commit(args).map(|o| (o, true, true)),
             "memory_append" => self.tool_memory_append(args).map(|o| (o, false, false)),
             "memory_search" => self.tool_memory_search(args).map(|o| (o, false, false)),
+            "ctm_status" | "ctm_record" | "ctm_scope" | "ctm_recall" | "ctm_checkpoint" => {
+                if !self.continuum_enabled() {
+                    return Err("Continuum memory is disabled in config".to_string());
+                }
+                let val_args = json::Val::Obj(args.clone());
+                let out = crate::continuum::exec_ctm_tool(&self.continuum, name, &val_args)?;
+                Ok((out, false, false))
+            }
             "repo_map" if route_remote => self.tool_remote_repo_map(args).map(|o| (o, false, false)),
             "repo_map" => self.tool_repo_map(args).map(|o| (o, false, false)),
             "symbol_impact" if route_remote => self.tool_remote_symbol_impact(args).map(|o| (o, false, false)),
@@ -2648,6 +2866,15 @@ impl AgentSession {
 
     pub fn memory_prompt_context(&self, task: &str) -> String {
         let mut out = String::new();
+        if self.continuum_enabled() && self.continuum.is_initialized() {
+            if let Ok(pkt) = crate::continuum::compile_packet(&self.continuum) {
+                out.push_str("[Continuum Depth-1 Packet]\n");
+                out.push_str(&pkt.markdown);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
         let agents_p = self.write_root.join("AGENTS.md");
         if let Ok(txt) = fs::read_to_string(&agents_p) {
             let t = txt.trim();
@@ -5315,12 +5542,17 @@ pub fn observe_mask_aligned_with_budget(
         .iter()
         .filter_map(|&idx| {
             let content = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
-            if content.len() < min_chars || content.starts_with("[omitted observation:") {
+            if content.len() < min_chars
+                || content.starts_with("[omitted observation:")
+                || content.starts_with("[ev:")
+            {
                 return None;
             }
             let cid = messages[idx].get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
             let tname = id_to_name.get(cid).map(|s| s.as_str()).unwrap_or("tool");
-            if matches!(tname, "todo" | "note" | "memory_append" | "git_commit") {
+            if matches!(tname, "todo" | "note" | "memory_append" | "git_commit")
+                || tname.starts_with("ctm_")
+            {
                 return None;
             }
             Some((idx, tname.to_string(), content.len()))
@@ -5371,15 +5603,30 @@ pub fn observe_mask_aligned_with_budget(
     }
     let mut saved = 0usize;
     let count = chosen.len();
+    let use_vault = h.continuum_enabled() && (h.continuum.is_initialized() || !h.is_subagent);
+    if use_vault && !h.continuum.is_initialized() {
+        let _ = h.continuum.ensure_initialized_profile(h.continuum_profile_for_ctx());
+    }
     for (idx, tname, orig_len) in chosen {
         let old_c = messages[idx].get("content").and_then(|v| v.as_str()).unwrap_or("");
-        let first_ln = old_c.lines().next().unwrap_or("");
-        let stub = format!(
-            "[omitted observation: {} ({} chars) — head: {}]",
-            tname,
-            orig_len,
-            truncate_chars(first_ln, 90)
-        );
+        let stub = if use_vault {
+            match h.continuum.vault.put(&tname, old_c, None) {
+                Ok(vref) => vref.stub_line(),
+                Err(_) => {
+                    let first_ln = old_c.lines().next().unwrap_or("");
+                    format!(
+                        "[omitted observation: {} ({} chars) — head: {}]",
+                        tname, orig_len, truncate_chars(first_ln, 90)
+                    )
+                }
+            }
+        } else {
+            let first_ln = old_c.lines().next().unwrap_or("");
+            format!(
+                "[omitted observation: {} ({} chars) — head: {}]",
+                tname, orig_len, truncate_chars(first_ln, 90)
+            )
+        };
         saved += orig_len.saturating_sub(stub.len());
         if let json::Val::Obj(ref mut map) = messages[idx] {
             map.insert("content".to_string(), jstr(stub));
@@ -5442,11 +5689,36 @@ pub fn compact_messages_extractive(h: &mut AgentSession, messages: Vec<json::Val
     if split_idx <= 2 || split_idx >= messages.len() {
         return messages;
     }
-    let summary_msg = format!(
-        "[Compacted Earlier Context]\nLedger Snapshot:\n{}\nRecent Tool Facts:\n{}",
-        h.scratch_text(),
-        h.fact_log_text()
-    );
+    let auto_init = h
+        .cfg
+        .get("continuum")
+        .and_then(|c| c.get("auto_init_on_compact"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let evicted = &messages[2..split_idx];
+    let packet_md = if h.continuum_enabled() && (h.continuum.is_initialized() || (!h.is_subagent && auto_init)) {
+        let _ = h.continuum.ensure_initialized_profile(h.continuum_profile_for_ctx());
+        match crate::continuum::ingest_messages(&h.continuum, evicted, "stage2-compaction") {
+            Ok(pkt) => Some(pkt.markdown),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let summary_msg = if let Some(pkt) = packet_md {
+        format!(
+            "[Compacted Canonical Context — Depth-1]\n{}\n\nLedger Snapshot:\n{}\nRecent Tool Facts:\n{}",
+            pkt.trim_end(),
+            h.scratch_text(),
+            h.fact_log_text()
+        )
+    } else {
+        format!(
+            "[Compacted Earlier Context]\nLedger Snapshot:\n{}\nRecent Tool Facts:\n{}",
+            h.scratch_text(),
+            h.fact_log_text()
+        )
+    };
     let mut out = Vec::with_capacity(messages.len() - split_idx + 3);
     out.push(messages[0].clone());
     out.push(messages[1].clone());
@@ -5456,7 +5728,7 @@ pub fn compact_messages_extractive(h: &mut AgentSession, messages: Vec<json::Val
     out.push(json::Val::Obj(sm));
     out.extend_from_slice(&messages[split_idx..]);
     h.inc_stat("compactions", 1);
-    h.event("sys", "compact", &format!("compacted {} -> {} messages", messages.len(), out.len()));
+    h.event("sys", "compact", &format!("compacted {} -> {} messages (Depth-1)", messages.len(), out.len()));
     out
 }
 
@@ -6254,6 +6526,7 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
     let mut think_router = ThinkRouter::new(base_think, &req.task, allow_think_ovr && !h.is_subagent);
 
     let budgets = ContextBudgets::compute(&h.cfg, probe.n_ctx, ThinkLevel::High);
+    h.detected_n_ctx = probe.n_ctx;
     let (step_tier, segment_budget) = resolve_step_budget(&h.cfg, &req.task, req.tier_override.as_deref());
     let auto_resume_limit = h
         .cfg
@@ -7195,11 +7468,10 @@ pub fn run_agent(h: &mut AgentSession, req: &RunRequest) -> Result<(String, json
                         && messages.iter().any(|m| {
                             m.get("role").and_then(|v| v.as_str()) == Some("tool")
                                 && m.get("tool_call_id").and_then(|v| v.as_str()) == Some(prev_id.as_str())
-                                && !m
-                                    .get("content")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .starts_with("[omitted observation:")
+                                && {
+                                    let ct = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                    !ct.starts_with("[omitted observation:") && !ct.starts_with("[ev:")
+                                }
                         })
                 }).unwrap_or(false);
                 if still_visible {
@@ -8771,8 +9043,10 @@ mod tests {
         ];
         let masked = observe_mask_aligned(&mut sess, &mut msgs, 1, 100, 1, 9000, 3.0, 3000, 20000);
         assert_eq!(masked, 1);
-        assert!(!msgs[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
-        assert!(msgs[4].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+        let c2 = msgs[2].get("content").unwrap().as_str().unwrap();
+        let c4 = msgs[4].get("content").unwrap().as_str().unwrap();
+        assert!(!c2.starts_with("[omitted") && !c2.starts_with("[ev:"));
+        assert!(c4.starts_with("[omitted") || c4.starts_with("[ev:"), "got: {}", c4);
 
         // 2b. Amortization guard skips premature small masks, then aligns to high (0.85x) checkpoint!
         let mut msgs2 = vec![
@@ -8792,9 +9066,11 @@ mod tests {
             checkpoint_positions: vec![8500],
         });
         assert_eq!(observe_mask_aligned_with_budget(&mut sess, &mut msgs2, 1, 100, 1, 30000, 3.0, 10000, 50000, 3000), 0);
-        assert!(!msgs2[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+        let m2a = msgs2[2].get("content").unwrap().as_str().unwrap();
+        assert!(!m2a.starts_with("[omitted") && !m2a.starts_with("[ev:"));
         assert_eq!(observe_mask_aligned_with_budget(&mut sess, &mut msgs2, 1, 100, 1, 30000, 3.0, 10000, 50000, 1500), 1);
-        assert!(msgs2[2].get("content").unwrap().as_str().unwrap().starts_with("[omitted"));
+        let m2b = msgs2[2].get("content").unwrap().as_str().unwrap();
+        assert!(m2b.starts_with("[omitted") || m2b.starts_with("[ev:"), "got: {}", m2b);
 
         // 3. RL UCB1 + MemRL + RSI online rule promotion
         let rl_ctx = select_rl_context(&mut sess, "fix bug in parser", "fix", false);
@@ -9156,6 +9432,99 @@ mod tests {
         assert!(*saw_bg_note.lock().unwrap(), "expected reactive [Background Task Completed:] injection");
         assert!(loop_sess.get_stat("bg_started") >= 1);
         assert!(loop_sess.get_stat("bg_completed") >= 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn continuum_vault_masking_depth1_compaction_and_scope_alert() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_agent_ctm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let target = tmp.join("src/engine.rs");
+        fs::write(&target, "pub fn tick() -> u32 { 42 }\n").unwrap();
+
+        let cfg = json::parse(&format!(
+            r#"{{"write_root":"{}","continuum":{{"enabled":true,"profile":"16k"}}}}"#,
+            tmp.to_string_lossy().replace('\\', "/")
+        )).unwrap();
+        let mut sess = AgentSession::new(cfg, tmp.clone());
+        sess.quiet_io = true;
+        sess.detected_n_ctx = 16384;
+
+        // 1. Short-context pruning keeps schemas lean while binding ctm_* tools.
+        let names: Vec<String> = sess
+            .active_tool_schemas()
+            .into_iter()
+            .filter_map(|s| s.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        assert!(names.iter().any(|n| n == "ctm_status"));
+        assert!(names.iter().any(|n| n == "ctm_recall"));
+        assert!(names.iter().any(|n| n == "ctm_record"));
+        assert!(!names.iter().any(|n| n == "archive_tool"), "short-ctx should prune heavy secondary tool");
+
+        // 2. Plan mode hard-blocks mutating writes & shell commands.
+        sess.agent_mode = "plan".to_string();
+        let blocked = sess.execute_tool(
+            "write_file",
+            BTreeMap::from([("path".to_string(), jstr("src/engine.rs")), ("content".to_string(), jstr("bad"))]),
+            1,
+        );
+        assert!(blocked.contains("plan mode is read-only"), "got: {}", blocked);
+        sess.agent_mode = "build".to_string();
+
+        // 3. Record a Dead-End on src/engine.rs -> reading it injects JIT tail Scope Alert.
+        let _ = sess.execute_tool(
+            "ctm_record",
+            BTreeMap::from([
+                ("kind".to_string(), jstr("dead_end")),
+                ("text".to_string(), jstr("Avoid busy-wait spinloop in engine::tick")),
+                ("scope".to_string(), json::Val::Arr(vec![jstr("src/engine.rs")])),
+            ]),
+            1,
+        );
+        let read_out = sess.execute_tool(
+            "read_file",
+            BTreeMap::from([("path".to_string(), jstr("src/engine.rs"))]),
+            1,
+        );
+        assert!(read_out.contains("---[Continuum Scope Alert:"), "expected scope alert, got:\n{}", read_out);
+        assert!(read_out.contains("busy-wait spinloop"));
+
+        // 4. Stage 1 masking emits recoverable [ev:<id>] Vault stub.
+        let big = (0..120).map(|i| format!("log line {} payload_token_xyz\n", i)).collect::<String>();
+        let mut msgs = vec![
+            json::Val::Obj(BTreeMap::from([("role".to_string(), jstr("system")), ("content".to_string(), jstr("sys"))])),
+            json::Val::Obj(BTreeMap::from([("role".to_string(), jstr("user")), ("content".to_string(), jstr("u"))])),
+            json::Val::Obj(BTreeMap::from([("role".to_string(), jstr("assistant")), ("tool_calls".to_string(), json::Val::Arr(vec![
+                json::Val::Obj(BTreeMap::from([
+                    ("id".to_string(), jstr("call_big")),
+                    ("function".to_string(), json::Val::Obj(BTreeMap::from([
+                        ("name".to_string(), jstr("run_command")),
+                        ("arguments".to_string(), jstr("{\"argv\":[\"echo\"]}")),
+                    ]))),
+                ]))
+            ]))])),
+            json::Val::Obj(BTreeMap::from([("role".to_string(), jstr("tool")), ("tool_call_id".to_string(), jstr("call_big")), ("content".to_string(), jstr(big))])),
+            json::Val::Obj(BTreeMap::from([("role".to_string(), jstr("tool")), ("tool_call_id".to_string(), jstr("call_recent")), ("content".to_string(), jstr("ok"))])),
+        ];
+        let masked = observe_mask_aligned_with_budget(&mut sess, &mut msgs, 1, 200, 1, 5000, 3.0, 2000, 10000, 0);
+        assert_eq!(masked, 1);
+        let stub = msgs[3].get("content").and_then(|v| v.as_str()).unwrap();
+        assert!(stub.starts_with("[ev:"), "expected vault stub, got: {}", stub);
+        let ev_id = stub.strip_prefix("[ev:").unwrap().split(' ').next().unwrap();
+        let rec = sess.execute_tool("ctm_recall", BTreeMap::from([("ev_id".to_string(), jstr(ev_id)), ("lines".to_string(), jstr("5..7"))]), 1);
+        assert!(rec.contains("log line 5"), "recall failed: {}", rec);
+
+        // 5. Stage 2 compaction archives WAL episode & produces Depth-1 canonical packet.
+        for i in 0..8 {
+            msgs.push(json::Val::Obj(BTreeMap::from([("role".to_string(), jstr(if i % 2 == 0 { "user" } else { "assistant" })), ("content".to_string(), jstr(format!("turn {}", i)))])));
+        }
+        let compacted = compact_messages_extractive(&mut sess, msgs);
+        let cmsg = compacted[2].get("content").and_then(|v| v.as_str()).unwrap();
+        assert!(cmsg.contains("[Compacted Canonical Context — Depth-1]"));
+        assert!(cmsg.contains("busy-wait spinloop"));
+        assert!(tmp.join(".continuum/episodes/ep-0001.jsonl").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }

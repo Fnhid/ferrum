@@ -9,6 +9,8 @@ mod backend_cuda;
 mod backend_rocm;
 mod backend_vulkan;
 mod chat;
+mod coding_agent;
+mod continuum;
 mod dflash_extract;
 mod fast_index;
 mod flywheel;
@@ -52,7 +54,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.22.1";
+pub const FERRUM_VERSION: &str = "0.23.0";
 
 fn print_help() {
     println!(
@@ -66,6 +68,8 @@ fn print_help() {
            ferrum serve -m <model.gguf> [--server-config ferrum-server.json] [options]\n\
            ferrum agent -m <model.gguf> \"<task>\" [options]     (zero-HTTP in-process fusion)\n\
            ferrum agent \"<task>\" [-c ferrum-harness.json] [--evolve|--report|--export-dataset DIR]\n\
+           ferrum code [DIR] [-c ferrum-harness.json] [--continue] [--mode build|plan|explore|review]
+           ferrum continuum|ctm init|status|compile|record|scope|recall|checkpoint|mcp-serve|run
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
@@ -163,6 +167,12 @@ fn main() {
     }
     if matches!(args.first().map(|s| s.as_str()), Some("tui" | "dash" | "ui")) {
         std::process::exit(tui::run_cli_tui(&args[1..]));
+    }
+    if matches!(args.first().map(|s| s.as_str()), Some("code" | "chat")) {
+        std::process::exit(coding_agent::run_cli_code(&args[1..]));
+    }
+    if matches!(args.first().map(|s| s.as_str()), Some("continuum" | "ctm")) {
+        std::process::exit(continuum::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("ota") {
         std::process::exit(ota::run_cli(&args[1..]));

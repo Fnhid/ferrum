@@ -87,6 +87,10 @@ const SETTINGS_SCHEMA: &[SettingSpec] = &[
     SettingSpec { path: "backend.provider", label: "Inference Backend", kind: SettingKind::Enum(&["ferrum", "openai-compat", "custom"]), group: "Backend" },
     SettingSpec { path: "backend.start_cmd", label: "Server Start Cmd", kind: SettingKind::Str, group: "Backend" },
     SettingSpec { path: "backend.stop_cmd", label: "Server Stop Cmd", kind: SettingKind::Str, group: "Backend" },
+    SettingSpec { path: "continuum.enabled", label: "Continuum 4-Tier", kind: SettingKind::Bool, group: "Continuum" },
+    SettingSpec { path: "continuum.profile", label: "Continuum Profile", kind: SettingKind::Enum(&["16k", "32k", "49k"]), group: "Continuum" },
+    SettingSpec { path: "coding.mode", label: "Code Agent Mode", kind: SettingKind::Enum(&["build", "plan", "explore", "review"]), group: "Code Agent" },
+    SettingSpec { path: "coding.permission", label: "Code Permission", kind: SettingKind::Enum(&["auto", "ask"]), group: "Code Agent" },
 ];
 
 // ---------- CJK Display Width, ANSI Stripping & Themes ----------
@@ -1196,6 +1200,7 @@ pub struct TuiState {
     pub live_path: PathBuf,
     sensor_paths: Vec<PathBuf>,
     shared: Arc<Mutex<SharedAsync>>,
+    pub coding: crate::coding_agent::TuiCodingController,
 }
 
 impl Default for TuiState {
@@ -1287,6 +1292,7 @@ impl Default for TuiState {
             live_path: PathBuf::new(),
             sensor_paths: Vec::new(),
             shared: Arc::new(Mutex::new(SharedAsync::default())),
+            coding: crate::coding_agent::TuiCodingController::default(),
         }
     }
 }
@@ -2398,6 +2404,144 @@ fn render_compact_dash(st: &TuiState, width: usize, height: usize, pal: Palette)
     out
 }
 
+fn panel_code_agent_chat(st: &TuiState, width: usize, height: usize, pal: Palette) -> Vec<String> {
+    let snap = st.coding.snapshot();
+    let title = format!(
+        "CODE AGENT · {} · {}{}",
+        snap.mode,
+        if snap.session_id.is_empty() { "new" } else { snap.session_id.as_str() },
+        if snap.running { " · STREAM" } else { "" }
+    );
+    let mut p = Panel::new(&title, width, pal);
+    let perm_rows = if snap.pending_perm.is_some() { 2usize } else { 0usize };
+    let composer_rows = 2usize;
+    let body_max = height.saturating_sub(2 + perm_rows + composer_rows).max(1);
+
+    let mut rows: Vec<(String, usize)> = Vec::new();
+    let body_w = p.inner.saturating_sub(2).max(4);
+    let push_entry = |rows: &mut Vec<(String, usize)>, kind: &crate::coding_agent::EntryKind, label: &str, text: &str, ok: bool, fold_think: bool| {
+        use crate::coding_agent::EntryKind;
+        let (tag, prefix, tag_k, body_k) = match kind {
+            EntryKind::User => ("USER", "▶ ", "cyan", "fg"),
+            EntryKind::Think => ("생각", "┆ ", "pur", "dim"),
+            EntryKind::Assistant => ("출력", "▎ ", "warn", "fg"),
+            EntryKind::Tool => ("도구", if ok { "» " } else { "! " }, if ok { "ok" } else { "err" }, "mid"),
+            EntryKind::System => ("시스", "· ", if ok { "dim" } else { "err" }, if ok { "dim" } else { "err" }),
+        };
+        let head = if label.is_empty() {
+            format!("[{}]", tag)
+        } else {
+            format!("[{}] {}", tag, label)
+        };
+        rows.push((pal.sty(&fit_width(&redact_secrets(&head), p.inner), &[tag_k]), p.inner));
+        let clean = redact_secrets(text);
+        let wrapped = wrap_text(&clean, body_w);
+        if matches!(kind, EntryKind::Think) && fold_think && wrapped.len() > 2 {
+            rows.push((format!("{}{}", pal.sty(prefix, &["faint"]), pal.sty(&fit_width(&wrapped[0], body_w), &[body_k])), p.inner));
+            rows.push((pal.sty(&fit_width(&format!("  … 생각 {}줄 접음 (z:펼치기)", wrapped.len() - 1), p.inner), &["faint"]), p.inner));
+        } else {
+            for ln in wrapped {
+                rows.push((format!("{}{}", pal.sty(prefix, &["faint"]), pal.sty(&fit_width(&ln, body_w), &[body_k])), p.inner));
+            }
+        }
+    };
+
+    if snap.entries.is_empty() && snap.live_reasoning.is_empty() && snap.live_content.is_empty() {
+        rows.push((pal.sty(&fit_width("Ferrum Code + Continuum 4-Tier Long-Horizon Memory", p.inner), &["title"]), p.inner));
+        rows.push((pal.sty(&fit_width("• Enter/i: 채팅 입력  • /: 슬래시 명령 (/plan /build /explore /review)", p.inner), &["mid"]), p.inner));
+        rows.push((pal.sty(&fit_width("• /compact: 비재귀 Depth-1 압축  • /fork: 분기  • /undo: 파일 복원", p.inner), &["mid"]), p.inner));
+        rows.push((pal.sty(&fit_width("• @src/main.rs:1-40 파일 첨부  • /ctm status: 4계층 기억 조회", p.inner), &["mid"]), p.inner));
+        if !st.live_raw.is_empty() {
+            rows.push((pal.sty(&fit_width("── 최근 하네스 스트림 ──", p.inner), &["faint"]), p.inner));
+            let secs = parse_stream_sections(st.live_raw.trim_end_matches('\n'));
+            rows.extend(stream_rows(&secs, p.inner, pal));
+        }
+    } else {
+        for e in &snap.entries {
+            push_entry(&mut rows, &e.kind, &e.label, &e.text, e.ok, st.coding.fold_think);
+        }
+        if !snap.live_reasoning.is_empty() {
+            push_entry(&mut rows, &crate::coding_agent::EntryKind::Think, "streaming…", &snap.live_reasoning, true, false);
+        }
+        if !snap.live_content.is_empty() {
+            push_entry(&mut rows, &crate::coding_agent::EntryKind::Assistant, "streaming…", &snap.live_content, true, false);
+        }
+    }
+
+    let end = rows.len().saturating_sub(st.coding.scroll);
+    let start = end.saturating_sub(body_max);
+    let shown = &rows[start..end];
+    for (s, pw) in shown {
+        p.add(s.clone(), *pw);
+    }
+    for _ in shown.len()..body_max {
+        p.add(" ".repeat(p.inner), p.inner);
+    }
+
+    if let Some(ref perm) = snap.pending_perm {
+        let p_hdr = format!(" [권한 승인 필요] {} {}", perm.tool, perm.target);
+        p.add(pal.sty(&fit_width(&p_hdr, p.inner), &["rev", "warn"]), p.inner);
+        p.add(pal.sty(&fit_width("  [Y/Enter] 1회 허용   [A] 세션 항상 허용   [N/Esc] 거부", p.inner), &["warn"]), p.inner);
+    }
+
+    p.add(pal.sty(&"─".repeat(p.inner), &["faint"]), p.inner);
+    let focused = st.input_mode == Some("code_chat");
+    let mode_tag = format!("[{}]", snap.mode);
+    let comp_txt = if focused {
+        let chars: Vec<char> = st.coding.input_buf.chars().collect();
+        let ci = st.coding.cursor_chars.min(chars.len());
+        let left: String = chars[..ci].iter().collect();
+        let right: String = chars[ci..].iter().collect();
+        format!("{} > {}|{}", mode_tag, left, right)
+    } else if !snap.last_notice.is_empty() {
+        format!("{} {}  (Enter/i:입력 /:명령 Esc:중단)", mode_tag, snap.last_notice)
+    } else {
+        format!("{} Enter/i:입력  /:명령  @파일  m:모드  z:생각접기", mode_tag)
+    };
+    let fitted = fit_width(&comp_txt, p.inner);
+    p.add(pal.sty(&fitted, &[if focused { "cyan" } else { "dim" }]), p.inner);
+    p.render(height)
+}
+
+fn panel_continuum_sidebar(st: &TuiState, width: usize, height: usize, pal: Palette) -> Vec<String> {
+    let snap = st.coding.snapshot();
+    let mut p = Panel::new("CONTINUUM · 4-TIER MEMORY", width, pal);
+    let sid = if snap.session_id.is_empty() { "-" } else { snap.session_id.as_str() };
+    p.kv("세션", &format!("{} ({})", clip_width(sid, 18), snap.mode), 8, "cyan");
+    p.kv("권한", &format!("{} · undo {} · cmp {}", snap.permission, snap.undo_depth, snap.compactions), 8, "fg");
+
+    let tg_s = st.tg_show.or(st.tg_last).map(|v| format!("{:.1}t/s", v)).unwrap_or_else(|| "-".into());
+    let kv_s = st.kv_hit_pct.map(|v| format!("{:.0}%", v)).unwrap_or_else(|| "-".into());
+    p.kv("백엔드", &format!("{} · KV {} · lang {}", tg_s, kv_s, if snap.output_lang.is_empty() { "off" } else { &snap.output_lang }), 8, "ok");
+
+    if st.n_ctx > 0 {
+        let used = (snap.last_prompt_tokens as u64).max(st.ctx_used);
+        let pct = ((used as f64 * 100.0 / st.n_ctx as f64).clamp(0.0, 100.0) * 10.0).round() / 10.0;
+        let bw = p.inner.saturating_sub(8 + 14).max(6);
+        let right = format!(" {:4.1}%", pct);
+        let line = format!(
+            "{}{}{}",
+            pal.sty(&fit_width("컨텍스트", 8), &["dim"]),
+            bar_pct(Some(pct), bw, pal, if pct >= 72.0 { "warn" } else { "ok" }),
+            pal.sty(&right, &["mid"]),
+        );
+        p.add(line, 8 + bw + disp_width(&right));
+    }
+
+    let c = &snap.continuum;
+    if c.initialized {
+        p.kv("L0/Pkt", &format!("{} · L0 {}/{} ({}/{}) · Pkt {}/{}", c.profile, c.l0_tokens, c.l0_max_tokens, c.invariants, c.max_invariants, c.packet_tokens, c.packet_budget), 8, "cyan");
+        p.kv("원장", &format!("ADR {} · Fact {} · DeadEnd {}", c.adrs, c.facts, c.dead_ends), 8, if c.dead_ends > 0 { "warn" } else { "fg" });
+        p.kv("금고", &format!("vault {} · ep {} · task {}/{}", c.vault_items, c.episodes, c.tasks_done, c.tasks_total), 8, "mid");
+        if !c.active_task.is_empty() {
+            p.kv("활성", &c.active_task, 8, "ok");
+        }
+    } else {
+        p.text("Continuum 미초기화 (/ctm init 또는 압축 시 자동)", "dim");
+    }
+    p.render(height)
+}
+
 // ---------- Full 4-Tab Frame Renderer ----------
 pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool) -> String {
     let w = width.max(60);
@@ -2460,7 +2604,7 @@ pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool)
     lines.push(hdr_line);
 
     // 2. Tab bar
-    let tab_names = ["[1] Live Dash", "[2] Workspace", "[3] Statistics", "[4] Settings"];
+    let tab_names = ["[1] Live Dash", "[2] Code Agent", "[3] Statistics", "[4] Settings"];
     let mut tb_parts = Vec::with_capacity(4);
     let mut tb_plain_l = 0usize;
     for (i, nm) in tab_names.iter().enumerate() {
@@ -2556,15 +2700,22 @@ pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool)
             }
         }
         1 => {
-            let lw = ((w * 58) / 100).max(34).min(w.saturating_sub(20));
+            let lw = ((w * 62) / 100).max(38).min(w.saturating_sub(24));
             let rw = w - lw - 1;
-            let left = panel_stream(st, lw, body_h, pal);
-            let todo_h = (body_h / 3).clamp(6, 12);
-            let ans_h = body_h.saturating_sub(todo_h).max(4);
+            let left = panel_code_agent_chat(st, lw, body_h, pal);
+            let ctm_h = (body_h / 2).clamp(9, 13);
+            let todo_h = body_h.saturating_sub(ctm_h).max(5);
+
             let mut tp = Panel::new("TODOS / LEDGER", rw, pal);
+            if !mem_res.is_empty() {
+                tp.text("[Memory Search]", "cyan");
+                for ml in mem_res.lines().take(2) {
+                    tp.text(ml, "mid");
+                }
+            }
             if let Some(ref ag) = st.agent_status {
                 if let Some(todos) = ag.get("todos").and_then(|v| v.as_arr()) {
-                    for t in todos.iter().take(todo_h.saturating_sub(4).max(1)) {
+                    for t in todos.iter().take(todo_h.saturating_sub(6).max(1)) {
                         let done = t.get("done").and_then(|b| b.as_bool()).unwrap_or(false);
                         let txt = t.get("text").and_then(|v| v.as_str()).unwrap_or("");
                         tp.text(&format!("{} {}", if done { "[x]" } else { "[ ]" }, clean_inline(txt)), if done { "dim" } else { "fg" });
@@ -2583,21 +2734,24 @@ pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool)
                 let rn = sc.and_then(|x| x.get("reflections")).and_then(|v| v.as_arr()).map(|a| a.len()).unwrap_or(0);
                 tp.kv("원장", &format!("plan={} hyp={} ev={} ver={} ref={}", if has_p { "O" } else { "X" }, hn, en, vn, rn), 6, "fg");
             } else {
-                tp.text("(todo 없음)", "mid");
+                tp.text("(하네스 대기 중)", "mid");
             }
-            let mut ap = Panel::new("LATEST ANSWER / MEMORY", rw, pal);
-            if !mem_res.is_empty() {
-                ap.text("[Memory Search]", "cyan");
-                for ml in mem_res.lines().take(5) {
-                    ap.text(ml, "mid");
+            let csnap = st.coding.snapshot();
+            if !csnap.modified_files.is_empty() {
+                tp.text(&format!("수정 파일 ({}):", csnap.modified_files.len()), "warn");
+                for mf in csnap.modified_files.iter().rev().take(4) {
+                    tp.text(&format!("  M {}", mf), "fg");
+                }
+            } else if !last_err.is_empty() {
+                tp.text(&clean_inline(&last_err), "err");
+            } else if !last_ans.is_empty() {
+                for al in wrap_text(&last_ans, tp.inner).into_iter().take(3) {
+                    tp.text(&al, "fg");
                 }
             }
-            let body_txt = if !last_err.is_empty() { last_err.as_str() } else if !last_ans.is_empty() { last_ans.as_str() } else { "(idle)" };
-            for al in wrap_text(body_txt, ap.inner).into_iter().take(ans_h.saturating_sub(4).max(1)) {
-                ap.text(&al, if !last_err.is_empty() { "err" } else { "fg" });
-            }
-            let mut right = tp.render(todo_h);
-            right.extend(ap.render(ans_h));
+
+            let mut right = panel_continuum_sidebar(st, rw, ctm_h, pal);
+            right.extend(tp.render(todo_h));
             for i in 0..body_h {
                 let l_ln = left.get(i).cloned().unwrap_or_else(|| " ".repeat(lw));
                 let r_ln = right.get(i).cloned().unwrap_or_else(|| " ".repeat(rw));
@@ -2775,13 +2929,14 @@ pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool)
 
     // 5. Footer
     let raw_foot = match st.input_mode {
+        Some("code_chat") => "CODE INPUT> Enter:전송  Tab:/자동완성  ↑↓:이력  ←→/Home/End:커서  Esc:나가기/중단".to_string(),
         Some("prompt") => format!("TASK> {}_   (Enter=run, Esc=cancel)", st.input_buf),
         Some("setting") => format!("EDIT {}> {}_   (Enter=apply, Esc=cancel)", st.input_key, st.input_buf),
         Some("memory") => format!("MEMORY SEARCH> {}_   (Enter=search, Esc=cancel)", st.input_buf),
         _ => {
             let base = match st.tab {
                 0 => format!("o:On/Off  n:Task  /:Mem  p:Pause  r:Reset  v:Theme  +/-:{:.1}s  Tab/1-4  q:Quit", st.interval_ms as f64 / 1000.0),
-                1 => "o:On/Off  n:Task  /:Mem  c:Clear  m:Mode  t:Think  j/k:Scroll  v:Theme  Tab/1-4  q:Quit".to_string(),
+                1 => "Enter/i:Chat  /:Slash  m:Mode  t:Think  z:Fold  u:Undo  K:Compact  j/k:Scroll  Tab/1-4  q:Quit".to_string(),
                 2 => "o:On/Off  d:Doctor  r:Refresh  0:ResetGraphs  p:Pause  v:Theme  Tab/1-4  q:Quit".to_string(),
                 _ => "o:On/Off  j/k:Move  Enter/Space:Edit  s:Save  R:Reload  v:Theme  Tab/1-4  q:Quit".to_string(),
             };
@@ -2910,7 +3065,74 @@ fn spawn_server_toggle(st: &TuiState) {
 }
 
 pub fn handle_tui_key(st: &mut TuiState, key: ConsoleKey) -> bool {
+    // Permission prompt on Tab 2 takes priority over normal/input modes.
+    if st.tab == 1 && st.coding.has_pending_perm() {
+        match key {
+            ConsoleKey::CtrlC => {
+                st.coding.cancel_turn();
+                return false;
+            }
+            ConsoleKey::Char('y') | ConsoleKey::Char('Y') | ConsoleKey::Enter => {
+                st.coding.respond_permission(crate::coding_agent::PermissionDecision::AllowOnce);
+                st.notice = "permission allowed once".to_string();
+                return true;
+            }
+            ConsoleKey::Char('a') | ConsoleKey::Char('A') => {
+                st.coding.respond_permission(crate::coding_agent::PermissionDecision::AlwaysAllowTool);
+                st.notice = "permission always allowed (session)".to_string();
+                return true;
+            }
+            ConsoleKey::Char('n') | ConsoleKey::Char('N') | ConsoleKey::Esc => {
+                st.coding.respond_permission(crate::coding_agent::PermissionDecision::Deny);
+                st.notice = "permission denied".to_string();
+                return true;
+            }
+            _ => return true,
+        }
+    }
+
     if let Some(mode) = st.input_mode {
+        if mode == "code_chat" {
+            match key {
+                ConsoleKey::CtrlC => return false,
+                ConsoleKey::Esc => {
+                    if st.coding.is_running() && st.coding.input_buf.is_empty() {
+                        st.coding.cancel_turn();
+                        st.notice = "cancelling generation…".to_string();
+                    } else {
+                        st.input_mode = None;
+                        st.notice = "composer closed".to_string();
+                    }
+                }
+                ConsoleKey::Enter => {
+                    let text = std::mem::take(&mut st.coding.input_buf);
+                    st.coding.cursor_chars = 0;
+                    if !text.trim().is_empty() {
+                        st.coding.submit(text);
+                    }
+                }
+                ConsoleKey::Tab => {
+                    if st.coding.input_buf.is_empty() {
+                        st.input_mode = None;
+                        st.tab = (st.tab + 1) % 4;
+                    } else {
+                        st.coding.autocomplete_slash();
+                    }
+                }
+                ConsoleKey::Backspace => st.coding.backspace(),
+                ConsoleKey::Delete => st.coding.delete_char(),
+                ConsoleKey::Left => st.coding.move_left(),
+                ConsoleKey::Right => st.coding.move_right(),
+                ConsoleKey::Home => st.coding.move_home(),
+                ConsoleKey::End => st.coding.move_end(),
+                ConsoleKey::Up => st.coding.history_prev(),
+                ConsoleKey::Down => st.coding.history_next(),
+                ConsoleKey::PageUp => st.coding.scroll = (st.coding.scroll + 8).min(400),
+                ConsoleKey::PageDown => st.coding.scroll = st.coding.scroll.saturating_sub(8),
+                ConsoleKey::Char(c) => st.coding.insert_char(c),
+            }
+            return true;
+        }
         match key {
             ConsoleKey::Esc => {
                 st.input_mode = None;
@@ -2981,7 +3203,7 @@ pub fn handle_tui_key(st: &mut TuiState, key: ConsoleKey) -> bool {
     }
 
     match st.tab {
-        0 | 1 => match key {
+        0 => match key {
             ConsoleKey::Char('n') | ConsoleKey::Enter => { st.input_mode = Some("prompt"); st.input_buf.clear(); }
             ConsoleKey::Char('/') => { st.input_mode = Some("memory"); st.input_buf.clear(); }
             ConsoleKey::Char('c') => {
@@ -2991,7 +3213,7 @@ pub fn handle_tui_key(st: &mut TuiState, key: ConsoleKey) -> bool {
                 g.memory_result.clear();
                 st.notice = "cleared".to_string();
             }
-            ConsoleKey::Char('r') | ConsoleKey::Char('0') if st.tab == 0 => {
+            ConsoleKey::Char('r') | ConsoleKey::Char('0') => {
                 reset_graphs(st);
                 st.notice = "graphs reset".to_string();
             }
@@ -3011,6 +3233,51 @@ pub fn handle_tui_key(st: &mut TuiState, key: ConsoleKey) -> bool {
             ConsoleKey::Down | ConsoleKey::Char('j') => st.scroll = st.scroll.saturating_sub(2),
             ConsoleKey::PageUp => st.scroll = (st.scroll + 10).min(240),
             ConsoleKey::PageDown => st.scroll = st.scroll.saturating_sub(10),
+            _ => {}
+        },
+        1 => match key {
+            ConsoleKey::Enter | ConsoleKey::Char('i') | ConsoleKey::Char('n') => {
+                st.input_mode = Some("code_chat");
+            }
+            ConsoleKey::Char('/') => {
+                st.coding.input_buf = "/".to_string();
+                st.coding.cursor_chars = 1;
+                st.input_mode = Some("code_chat");
+            }
+            ConsoleKey::Esc => {
+                if st.coding.is_running() {
+                    st.coding.cancel_turn();
+                    st.notice = "cancelling generation…".to_string();
+                }
+            }
+            ConsoleKey::Char('m') => {
+                let next_m = st.coding.cycle_mode();
+                st.notice = format!("code mode={}", next_m);
+            }
+            ConsoleKey::Char('z') => {
+                st.coding.fold_think = !st.coding.fold_think;
+                st.notice = if st.coding.fold_think { "think folded".to_string() } else { "think expanded".to_string() };
+            }
+            ConsoleKey::Char('u') => st.coding.submit("/undo".to_string()),
+            ConsoleKey::Char('K') => st.coding.submit("/compact".to_string()),
+            ConsoleKey::Char('c') => {
+                st.coding.submit("/clear".to_string());
+                let mut g = st.shared.lock().unwrap();
+                g.last_answer.clear();
+                g.last_error.clear();
+                g.memory_result.clear();
+            }
+            ConsoleKey::Char('t') => {
+                let order = ["auto", "high", "med", "low", "off", "xhigh"];
+                let idx = order.iter().position(|&x| x == st.think).unwrap_or(0);
+                st.think = order[(idx + 1) % order.len()].to_string();
+                st.coding.submit(format!("/think {}", st.think));
+                st.notice = format!("think={}", st.think);
+            }
+            ConsoleKey::Up | ConsoleKey::Char('k') => st.coding.scroll = (st.coding.scroll + 2).min(400),
+            ConsoleKey::Down | ConsoleKey::Char('j') => st.coding.scroll = st.coding.scroll.saturating_sub(2),
+            ConsoleKey::PageUp => st.coding.scroll = (st.coding.scroll + 10).min(400),
+            ConsoleKey::PageDown => st.coding.scroll = st.coding.scroll.saturating_sub(10),
             _ => {}
         },
         2 => match key {
@@ -3137,6 +3404,15 @@ fn find_config_file(explicit: Option<&str>, cfg_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn run_cli_tui(args: &[String]) -> i32 {
+    run_tui_with_options(args, 0, false, None)
+}
+
+pub fn run_tui_with_options(
+    args: &[String],
+    default_tab: usize,
+    focus_code_chat: bool,
+    code_opts: Option<crate::coding_agent::CodeLaunchOpts>,
+) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_tui_help();
         return 0;
@@ -3147,7 +3423,7 @@ pub fn run_cli_tui(args: &[String]) -> i32 {
     let mut live_ovr: Option<String> = None;
     let mut log_ovr: Option<String> = None;
     let mut pid_file: Option<PathBuf> = None;
-    let mut init_tab = 0usize;
+    let mut init_tab = default_tab.min(3);
     let mut interval_ovr: Option<u64> = None;
     let mut width_ovr = 0usize;
     let mut height_ovr = 0usize;
@@ -3235,11 +3511,18 @@ pub fn run_cli_tui(args: &[String]) -> i32 {
     }
     sensor_paths.push(cfg_dir.join("sensors.json"));
 
+    let mut coding_cfg = cfg.clone();
+    if let json::Val::Obj(ref mut cm) = coding_cfg {
+        cm.insert("api_base".to_string(), json::Val::Str(api_base.clone()));
+    }
+    let coding = crate::coding_agent::TuiCodingController::new(coding_cfg, cfg_dir.clone(), code_opts);
+
     let mut st = TuiState {
         tab: init_tab,
         theme: theme_cfg,
         think: cfg.get("think").and_then(|v| v.as_str()).unwrap_or("auto").to_string(),
         mode: cfg.get("quality").and_then(|q| q.get("mode")).and_then(|v| v.as_str()).unwrap_or("strict").to_string(),
+        input_mode: if focus_code_chat && init_tab == 1 { Some("code_chat") } else { None },
         interval_ms,
         vram_total_cfg: vram_gb * GIB,
         log: FerrumLogTail::new(log_path),
@@ -3249,6 +3532,7 @@ pub fn run_cli_tui(args: &[String]) -> i32 {
         status_path: status_path.clone(),
         live_path: live_path.clone(),
         sensor_paths,
+        coding,
         ..Default::default()
     };
 
@@ -3283,6 +3567,7 @@ pub fn run_cli_tui(args: &[String]) -> i32 {
     let _ = write!(io::stdout(), "\x1b[?1049h\x1b[?25l");
     let _ = io::stdout().flush();
 
+    let mut next_stream_draw = Instant::now();
     loop {
         if Instant::now() >= next_poll {
             if !st.paused {
@@ -3292,6 +3577,10 @@ pub fn run_cli_tui(args: &[String]) -> i32 {
             }
             next_poll = Instant::now() + Duration::from_millis(st.interval_ms.max(200));
             dirty = true;
+        }
+        if st.tab == 1 && st.coding.is_running() && Instant::now() >= next_stream_draw {
+            dirty = true;
+            next_stream_draw = Instant::now() + Duration::from_millis(80);
         }
         if dirty {
             let (cols, rows) = terminal_size();
@@ -3469,6 +3758,87 @@ mod tests {
         assert!(handle_tui_key(&mut st, ConsoleKey::Esc));
         assert_eq!(st.input_mode, None);
         assert!(!handle_tui_key(&mut st, ConsoleKey::Char('q')));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tui_code_agent_tab_renders_exact_cjk_width_and_handles_chat_keys() {
+        let tmp = std::env::temp_dir().join(format!("ferrum_tui_code_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = json::parse(&format!(
+            r#"{{"write_root":"{}","continuum":{{"enabled":true,"profile":"16k"}}}}"#,
+            tmp.to_string_lossy().replace('\\', "/")
+        )).unwrap();
+        let mut st = TuiState {
+            tab: 1,
+            coding: crate::coding_agent::TuiCodingController::new(cfg.clone(), tmp.clone(), None),
+            cfg_val: cfg,
+            cfg_dir: tmp.clone(),
+            ..Default::default()
+        };
+        st.coding.submit("/ctm init Unified Ferrum Code Agent".to_string());
+        st.coding.submit("/ctm pin Zero external crates".to_string());
+        st.coding.submit("/ctm deadend Do not use recursive summary".to_string());
+        {
+            let mut lv = st.coding.live.lock().unwrap();
+            lv.entries.push(crate::coding_agent::ChatEntry {
+                kind: crate::coding_agent::EntryKind::User,
+                label: "12:00:00".to_string(),
+                text: "한글 프롬프트 테스트 @src/main.rs".to_string(),
+                ok: true,
+            });
+            lv.entries.push(crate::coding_agent::ChatEntry {
+                kind: crate::coding_agent::EntryKind::Think,
+                label: "step 1".to_string(),
+                text: "line1\nline2\nline3\nline4".to_string(),
+                ok: true,
+            });
+            lv.pending_perm = Some(crate::coding_agent::PermissionPrompt {
+                tool: "edit_file".to_string(),
+                target: "src/main.rs".to_string(),
+            });
+        }
+        st.input_mode = Some("code_chat");
+        st.coding.input_buf = "안녕".to_string();
+        st.coding.cursor_chars = 1;
+
+        let plain = render_tui_frame(&st, 124, 36, true);
+        for (li, ln) in plain.lines().enumerate() {
+            assert_eq!(disp_width(ln), 124, "code tab line={} w={} {:?}", li, disp_width(ln), ln);
+        }
+        assert!(plain.contains("[2] Code Agent"));
+        assert!(plain.contains("CONTINUUM · 4-TIER MEMORY"));
+        assert!(plain.contains("TODOS / LEDGER"));
+        assert!(plain.contains("권한 승인 필요"));
+        assert!(plain.contains("생각 3줄 접음"));
+        let color = render_tui_frame(&st, 124, 36, false);
+        for (li, ln) in strip_ansi(&color).replace("\x1b[H", "").lines().enumerate() {
+            let clean = ln.trim_end_matches('\r');
+            assert_eq!(disp_width(clean), 124, "code tab color line={} w={} {:?}", li, disp_width(clean), clean);
+        }
+
+        // Deny permission prompt via 'n'
+        assert!(handle_tui_key(&mut st, ConsoleKey::Char('n')));
+        st.coding.live.lock().unwrap().pending_perm = None;
+
+        // Cursor editing + slash autocomplete
+        handle_tui_key(&mut st, ConsoleKey::End);
+        handle_tui_key(&mut st, ConsoleKey::Char('!'));
+        assert_eq!(st.coding.input_buf, "안녕!");
+        st.coding.input_buf = "/comp".to_string();
+        st.coding.cursor_chars = 5;
+        handle_tui_key(&mut st, ConsoleKey::Tab);
+        assert_eq!(st.coding.input_buf, "/compact ");
+
+        // Mode cycle & think fold toggle
+        handle_tui_key(&mut st, ConsoleKey::Esc);
+        assert_eq!(st.input_mode, None);
+        handle_tui_key(&mut st, ConsoleKey::Char('m'));
+        assert_eq!(st.coding.snapshot().mode, "PLAN");
+        handle_tui_key(&mut st, ConsoleKey::Char('z'));
+        assert!(!st.coding.fold_think);
 
         let _ = fs::remove_dir_all(&tmp);
     }
