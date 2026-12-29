@@ -53,6 +53,7 @@ const SETTINGS_SCHEMA: &[SettingSpec] = &[
     SettingSpec { path: "default_shell", label: "Default Shell", kind: SettingKind::Enum(&["auto", "lsh", "pwsh", "powershell", "bash", "sh", "direct"]), group: "Connection" },
     SettingSpec { path: "allow_all_commands", label: "Allow All Commands", kind: SettingKind::Bool, group: "Connection" },
     SettingSpec { path: "think", label: "Think Level", kind: SettingKind::Enum(&["auto", "off", "low", "med", "high", "xhigh"]), group: "Quality & Steps" },
+    SettingSpec { path: "output_lang", label: "Output Lang Guard", kind: SettingKind::Enum(&["off", "auto", "ko", "en", "ja", "zh", "ko,ja", "ko,zh"]), group: "Quality & Steps" },
     SettingSpec { path: "temperature", label: "Temperature", kind: SettingKind::Float(0.0, 2.0), group: "Quality & Steps" },
     SettingSpec { path: "top_p", label: "Top-P", kind: SettingKind::Float(0.0, 1.0), group: "Quality & Steps" },
     SettingSpec { path: "top_k", label: "Top-K", kind: SettingKind::Int(1, 200), group: "Quality & Steps" },

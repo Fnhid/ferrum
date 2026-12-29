@@ -172,6 +172,8 @@ pub struct LoadOptions {
     pub draft_model_path: Option<std::path::PathBuf>,
     pub mtp_patch_path: Option<std::path::PathBuf>,
     pub lora_adapters: Vec<crate::lora::LoraSpec>,
+    pub output_lang: String,
+    pub output_lang_strict: bool,
     pub vram_reserve_mb: u64,
     pub preserve_thinking: bool,
 }
@@ -195,6 +197,8 @@ impl Default for LoadOptions {
             draft_model_path: None,
             mtp_patch_path: None,
             lora_adapters: Vec::new(),
+            output_lang: "off".to_string(),
+            output_lang_strict: false,
             vram_reserve_mb: 512,
             preserve_thinking: true,
         }
@@ -910,6 +914,7 @@ pub struct Model {
     pub gguf: Arc<GgufModelFile>,
     pub cfg: ModelConfig,
     pub tok: Tokenizer,
+    pub vocab_lang: crate::lang_guard::VocabLangTable,
     pub engine: HybridEngine,
     pub opts: LoadOptions,
     pub model_alias: String,
@@ -1031,6 +1036,21 @@ impl Model {
         }
         let tok = Tokenizer::from_gguf(&gguf_raw);
         let cfg = ModelConfig::from_gguf(&gguf_raw, tok.vocab_size());
+        let vocab_lang = crate::lang_guard::VocabLangTable::build(&tok, cfg.vocab_size);
+        if opts.output_lang == "off" {
+            if let Ok(ol) = std::env::var("FERRUM_OUTPUT_LANG") {
+                if !ol.trim().is_empty() {
+                    opts.output_lang = ol.trim().to_string();
+                }
+            }
+        }
+        if !opts.output_lang_strict {
+            if let Ok(os) = std::env::var("FERRUM_OUTPUT_LANG_STRICT") {
+                if matches!(os.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                    opts.output_lang_strict = true;
+                }
+            }
+        }
         let mut lora_specs = opts.lora_adapters.clone();
         if lora_specs.is_empty() {
             if let Ok(env_l) = std::env::var("FERRUM_LORA") {
@@ -1381,6 +1401,7 @@ impl Model {
             gguf,
             cfg,
             tok,
+            vocab_lang,
             engine,
             opts,
             model_alias,
@@ -1963,6 +1984,26 @@ impl Model {
             dual.on_slot_released(slot_id);
         } else if let Some(plan) = &self.gpu_stream {
             plan.on_slot_released(slot_id);
+        }
+    }
+
+    pub fn set_slot_vocab_mask(&self, slot_id: usize, bits: Option<&[u32]>) {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.set_slot_vocab_mask(&devs, slot_id, bits);
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            dual.set_slot_vocab_mask(dev0, dev1, slot_id, bits);
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.set_slot_vocab_mask(rocm, slot_id, bits);
+        }
+    }
+
+    pub fn set_slot_vocab_mask_active(&self, slot_id: usize, active: bool) {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.set_slot_vocab_mask_active(slot_id, active);
+        } else if let Some(dual) = &self.dual_stream {
+            dual.set_slot_vocab_mask_active(slot_id, active);
+        } else if let Some(plan) = &self.gpu_stream {
+            plan.set_slot_vocab_mask_active(slot_id, active);
         }
     }
 
@@ -2672,6 +2713,7 @@ impl Model {
         let mut accepted = 0usize;
         let mut out_toks = Vec::with_capacity(b_cnt);
         let mut keep_b = 1usize;
+        let mut hit_stop_spec = false;
         if is_greedy {
             let argmax_ids = &trunk_out.argmax_ids;
             let mut di = 0usize;
@@ -2681,6 +2723,13 @@ impl Model {
                     out_toks.push(drafts[di]);
                     slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
                     keep_b = di + 2;
+                    if params.stop_spec_after_tok == Some(drafts[di]) {
+                        if b_cnt > di + 1 {
+                            rollback_to(di, di);
+                        }
+                        hit_stop_spec = true;
+                        break;
+                    }
                     di += 1;
                 } else {
                     out_toks.push(argmax_ids[di]);
@@ -2690,7 +2739,7 @@ impl Model {
                     break;
                 }
             }
-            if di == drafts.len() {
+            if !hit_stop_spec && di == drafts.len() {
                 out_toks.push(argmax_ids[di]);
             }
         } else if !trunk_out.topk.is_empty() {
@@ -2703,6 +2752,13 @@ impl Model {
                     out_toks.push(tok);
                     slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
                     keep_b = di + 2;
+                    if params.stop_spec_after_tok == Some(tok) {
+                        if b_cnt > di + 1 {
+                            rollback_to(di, di);
+                        }
+                        hit_stop_spec = true;
+                        break;
+                    }
                     di += 1;
                 } else {
                     out_toks.push(tok);
@@ -2712,7 +2768,7 @@ impl Model {
                     break;
                 }
             }
-            if di == drafts.len() {
+            if !hit_stop_spec && di == drafts.len() {
                 let (_, bonus) = sampler.verify_or_sample_from_topk(&tk_rows[di], params, None);
                 out_toks.push(bonus);
             }
@@ -2746,6 +2802,13 @@ impl Model {
                     }
                     slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
                     keep_b = di + 2;
+                    if params.stop_spec_after_tok == Some(tok) {
+                        if b_cnt > di + 1 {
+                            rollback_to(di, di);
+                        }
+                        hit_stop_spec = true;
+                        break;
+                    }
                     di += 1;
                 } else {
                     out_toks.push(tok);
@@ -2755,7 +2818,7 @@ impl Model {
                     break;
                 }
             }
-            if di == drafts.len() {
+            if !hit_stop_spec && di == drafts.len() {
                 let (_, bonus) = sampler.verify_or_sample_draft(
                     &logits_all[di * vocab..(di + 1) * vocab],
                     &tmp_hist,
@@ -4735,6 +4798,9 @@ impl Model {
                     out_toks.push(target_tok);
                     accepted += 1;
                     accepted_b.push(next_b);
+                    if params.stop_spec_after_tok == Some(target_tok) {
+                        break;
+                    }
                     cur_b = next_b;
                 } else {
                     out_toks.push(target_tok);
@@ -4765,6 +4831,9 @@ impl Model {
                 if let Some(next_b) = next_opt {
                     accepted += 1;
                     accepted_b.push(next_b);
+                    if params.stop_spec_after_tok == Some(tok) {
+                        break;
+                    }
                     cur_b = next_b;
                 } else {
                     break;
@@ -4810,6 +4879,9 @@ impl Model {
                     }
                     accepted += 1;
                     accepted_b.push(next_b);
+                    if params.stop_spec_after_tok == Some(tok) {
+                        break;
+                    }
                     cur_b = next_b;
                 } else {
                     break;
@@ -5059,6 +5131,10 @@ impl Model {
                     accepted += 1;
                     keep_b += 1;
                     out_toks.push(dt);
+                    if params.stop_spec_after_tok == Some(dt) {
+                        all_ok = false;
+                        break;
+                    }
                 } else {
                     out_toks.push(ids[i]);
                     all_ok = false;
@@ -5077,6 +5153,10 @@ impl Model {
                 if ok {
                     accepted += 1;
                     keep_b += 1;
+                    if params.stop_spec_after_tok == Some(tok) {
+                        all_ok = false;
+                        break;
+                    }
                 } else {
                     all_ok = false;
                     break;
@@ -5115,6 +5195,10 @@ impl Model {
                     }
                     accepted += 1;
                     keep_b += 1;
+                    if params.stop_spec_after_tok == Some(tok) {
+                        all_ok = false;
+                        break;
+                    }
                 } else {
                     all_ok = false;
                     break;
@@ -6664,6 +6748,165 @@ pub mod tests {
                 vec![crate::lora::LoraSpec { path: lora_p, scale_override: None }],
                 &[1, 3, 2, 6, 4],
             );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn v022_output_lang_allows_chinese_in_think_and_masks_output_across_cpu_gpu_pp2_tp2() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v022_lang_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Vocab layout (16 tokens):
+        // 0: <|im_end|>, 1: <think>, 2: </think>, 3: 中 (Hanzi - highest raw logit!),
+        // 4: 한 (Hangul - second highest raw logit!), 5: a (Latin), 6..15: ASCII filler
+        let vocab_strs = [
+            "<|im_end|>", "<think>", "</think>", "中", "한", "a",
+            "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
+        ];
+        let tok_types: Vec<u32> = vocab_strs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| if i <= 2 { 3 } else { 1 })
+            .collect();
+        let (vocab, embd, ff, n_heads, n_kv, hd) = (16usize, 64usize, 64usize, 4usize, 2usize, 16usize);
+        let q_d = n_heads * hd;
+        let kv_d = n_kv * hd;
+        let ones = vec![1.0f32; embd];
+        let zeros = vec![0.0f32; q_d * embd];
+        // Make all token embeddings identical positive unit-ish vector along dim 0 so output.weight row 3 ("中")
+        // strictly wins raw logit everywhere, and row 4 ("한") strictly wins when row 3 is masked!
+        let mut tok_emb = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            tok_emb[t * embd] = 1.0;
+        }
+        let mut w_out = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            w_out[t * embd] = match t {
+                3 => 8.0, // 中
+                4 => 5.0, // 한
+                5 => 2.0, // a
+                _ => -1.0,
+            };
+        }
+        let z_kv = vec![0.0f32; kv_d * embd];
+        let z_ff = vec![0.0f32; ff * embd];
+        let z_fd = vec![0.0f32; embd * ff];
+        let toks: Vec<GgufValue> = vocab_strs.iter().map(|s| GgufValue::Str(s.to_string())).collect();
+        let raw = GgufBuilder::new()
+            .kv_str("general.architecture", "glm4")
+            .kv_str("general.name", "mini-glm4-lang-v022")
+            .kv_u32("glm4.embedding_length", embd as u32)
+            .kv_u32("glm4.block_count", 2)
+            .kv_u32("glm4.attention.head_count", n_heads as u32)
+            .kv_u32("glm4.attention.head_count_kv", n_kv as u32)
+            .kv_u32("glm4.attention.key_length", hd as u32)
+            .kv_u32("glm4.feed_forward_length", ff as u32)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .kv_arr("tokenizer.ggml.token_type", tok_types.into_iter().map(GgufValue::U32).collect())
+            .kv_u32("tokenizer.ggml.eos_token_id", 0)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output.weight", vec![embd, vocab], &w_out)
+            .tensor_f32("blk.0.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.0.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.0.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_down.weight", vec![ff, embd], &z_fd)
+            .tensor_f32("blk.1.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.1.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.1.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_down.weight", vec![ff, embd], &z_fd)
+            .build();
+        let model_p = dir.join("mini_lang.gguf");
+        std::fs::write(&model_p, raw).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            let pol = crate::lang_guard::OutputLangPolicy::parse("ko", true).unwrap();
+            let c = pol.resolve_for_request("안녕", "", "안녕").unwrap();
+
+            // 1. CPU: unmasked in <think> emits 中 (3); masked post-</think> emits 한 (4)
+            let m_cpu = Model::load(&model_p, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+            let mask = m_cpu.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars);
+            assert!(!crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 3));
+            assert!(crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 4));
+            let mut pool_c = m_cpu.new_kv_pool();
+            let (sc, _, _) = pool_c.acquire_slot(&[1]).unwrap();
+            let lg_unmasked = m_cpu.eval_tokens(&mut pool_c.slots[sc], &[1]);
+            let best_unmasked = lg_unmasked.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(best_unmasked, 3, "CPU inside <think> must emit Hanzi 3 unmasked");
+            let mut lg_masked = lg_unmasked;
+            crate::lang_guard::VocabLangTable::apply_bitmask_to_logits(&mask, &mut lg_masked);
+            let best_masked = lg_masked.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(best_masked, 4, "CPU post-</think> must emit Hangul 4");
+
+            // 2. Single-GPU, PP=2, TP=2: Argmax & TopK parity
+            let eng_gpu = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            if eng_gpu.gpu.is_none() {
+                return;
+            }
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 1;
+            opts.n_ctx = 64;
+            opts.unified_kv = true;
+            let m_gpu = Model::load(&model_p, eng_gpu, opts, None).unwrap();
+            let mut pg = m_gpu.new_kv_pool();
+            let (sg, r0, _) = pg.acquire_slot(&[1]).unwrap();
+            m_gpu.notify_slot_acquired(sg, r0);
+            m_gpu.set_slot_vocab_mask(sg, Some(&mask));
+            m_gpu.set_slot_vocab_mask_active(sg, false);
+            let (u_id, _) = m_gpu.eval_single_argmax(&mut pg.slots[sg], 1);
+            assert_eq!(u_id, Some(3), "single-GPU inside <think> must emit 3");
+            m_gpu.set_slot_vocab_mask_active(sg, true);
+            let (m_id, _) = m_gpu.eval_single_argmax(&mut pg.slots[sg], 2);
+            assert_eq!(m_id, Some(4), "single-GPU post-</think> Argmax must emit 4");
+            let mut tk_sp = crate::sampler::SamplingParams::default();
+            tk_sp.temperature = 0.8;
+            tk_sp.top_k = 4;
+            tk_sp.top_p = 1.0;
+            let mut smp = crate::sampler::Sampler::new(7);
+            let tk_id = m_gpu.eval_single_sampled(&mut pg.slots[sg], 4, &mut smp, &[], &tk_sp);
+            assert_ne!(tk_id, Some(3), "single-GPU post-</think> TopK must never emit masked 3");
+            m_gpu.set_slot_vocab_mask_active(sg, false);
+
+            // Verify PP=2 and TP=2 with DualStreamPlan
+            let mut emb1 = vec![0.0f32; embd];
+            m_cpu.embed_row(1, &mut emb1);
+            let eng_d = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            let dev0 = eng_d.gpu.as_ref().unwrap().as_stream_device().unwrap();
+            let dev1 = eng_d.gpu_peer.as_ref().unwrap_or(eng_d.gpu.as_ref().unwrap()).as_stream_device().unwrap();
+            for (label, mode) in [("PP=2", MultiGpuMode::Pp), ("TP=2", MultiGpuMode::Tp)] {
+                let mut dual = DualStreamPlan::try_build_with_split(
+                    dev0, dev1, &m_cpu.gguf, &m_cpu.cfg,
+                    1, 64, 64, true, KvQuant::F16, KvQuant::F16, 64, 0, mode, None,
+                ).unwrap();
+                dual.on_slot_acquired(0, 0);
+                dual.set_slot_vocab_mask(dev0, dev1, 0, Some(&mask));
+                dual.set_slot_vocab_mask_active(0, false);
+                let out_u = dual.forward_trunk_batch(dev0, dev1, 0, 0, 1, &emb1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                assert_eq!(out_u.argmax_ids, vec![3], "{label} inside <think> must emit 3");
+                dual.set_slot_vocab_mask_active(0, true);
+                let out_m = dual.forward_trunk_batch(dev0, dev1, 0, 1, 1, &emb1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                assert_eq!(out_m.argmax_ids, vec![4], "{label} post-</think> Argmax must emit 4");
+                let out_tk = dual.forward_trunk_batch(dev0, dev1, 0, 2, 1, &emb1, &[], -1, -1, false, LogitMode::TopK(3), true, false, true).unwrap();
+                let ids: Vec<u32> = out_tk.topk[0].iter().map(|&(i, _)| i).collect();
+                assert!(!ids.contains(&3), "{label} post-</think> TopK must exclude masked 3 (got {ids:?})");
+                assert!(ids.contains(&4), "{label} post-</think> TopK must include 4 (got {ids:?})");
+                dual.set_slot_vocab_mask_active(0, false);
+                dual.free_all(dev0, dev1);
+            }
         });
         let _ = std::fs::remove_dir_all(&dir);
         res.unwrap();

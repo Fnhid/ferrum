@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chat::{
@@ -18,6 +18,7 @@ use crate::chat::{
     format_chat_prompt, json,
 };
 use crate::kv_cache::{KvPool, SlotLive, SlotRole};
+use crate::lang_guard::{OutputLangPolicy, ResolvedLangConstraint, VocabLangTable};
 use crate::model::{Model, SpecType};
 use crate::sampler::{Sampler, SamplingParams, ThinkingGuard};
 
@@ -31,6 +32,7 @@ pub struct ServerState {
     pub prefix_tok_cache: Mutex<VecDeque<(u64, String, Vec<u32>)>>,
     pub active_agent_status: Mutex<Option<json::Val>>,
     pub flywheel: Option<Arc<crate::flywheel::FlywheelCollector>>,
+    pub output_lang_policy: RwLock<OutputLangPolicy>,
     pub next_task_id: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
     pub total_gen_tokens: AtomicU64,
@@ -57,6 +59,11 @@ impl ServerState {
             s.live = Some(Arc::clone(&live));
             slot_live.push(live);
         }
+        let init_lang = OutputLangPolicy::parse(&model.opts.output_lang, model.opts.output_lang_strict)
+            .unwrap_or_else(|e| {
+                eprintln!("ferrum: invalid output_lang ({}), defaulting to off", e);
+                OutputLangPolicy::default()
+            });
         Self {
             model,
             kv_pool: Mutex::new(pool),
@@ -67,6 +74,7 @@ impl ServerState {
             prefix_tok_cache: Mutex::new(VecDeque::with_capacity(8)),
             active_agent_status: Mutex::new(None),
             flywheel: None,
+            output_lang_policy: RwLock::new(init_lang),
             next_task_id: AtomicU64::new(1),
             total_prompt_tokens: AtomicU64::new(0),
             total_gen_tokens: AtomicU64::new(0),
@@ -542,6 +550,10 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 } else {
                     root.insert("lora_adapters".to_string(), json::Val::Arr(Vec::new()));
                 }
+                {
+                    let pol = state.output_lang_policy.read().unwrap();
+                    root.insert("output_lang".to_string(), json::Val::Str(pol.label().to_string()));
+                }
                 root.insert("ferrum_prefix_cache_hits".to_string(), json::Val::Num(state.prefix_cache_hits.load(Ordering::Relaxed) as f64));
                 root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
                 root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));
@@ -806,6 +818,44 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 }
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
             }
+            ("GET", "/v1/output-lang") => {
+                let pol = state.output_lang_policy.read().unwrap();
+                let mut m = BTreeMap::new();
+                m.insert("output_lang".to_string(), json::Val::Str(pol.label().to_string()));
+                m.insert("strict".to_string(), json::Val::Bool(pol.strict));
+                m.insert("active".to_string(), json::Val::Bool(pol.is_active()));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("POST", "/v1/output-lang") => {
+                let Ok(v) = json::parse(&body_str) else {
+                    write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"invalid json"}}"#, keep_alive);
+                    if close_after { return Ok(()); }
+                    continue;
+                };
+                let spec = v
+                    .get("output_lang")
+                    .or_else(|| v.get("lang"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("off");
+                let strict = v.get("strict").and_then(|x| x.as_bool()).unwrap_or(false);
+                match OutputLangPolicy::parse(spec, strict) {
+                    Ok(pol) => {
+                        let mut m = BTreeMap::new();
+                        m.insert("output_lang".to_string(), json::Val::Str(pol.label().to_string()));
+                        m.insert("strict".to_string(), json::Val::Bool(pol.strict));
+                        m.insert("active".to_string(), json::Val::Bool(pol.is_active()));
+                        *state.output_lang_policy.write().unwrap() = pol;
+                        write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+                    }
+                    Err(e) => {
+                        let mut em = BTreeMap::new();
+                        em.insert("message".to_string(), json::Val::Str(e));
+                        let mut root = BTreeMap::new();
+                        root.insert("error".to_string(), json::Val::Obj(em));
+                        write_json_conn(&mut writer, 400, "Bad Request", &json::Val::Obj(root), keep_alive);
+                    }
+                }
+            }
             ("POST", "/v1/completions") => {
                 let streamed = handle_completion(&mut writer, &state, &body_str, false, keep_alive);
                 if streamed {
@@ -878,6 +928,77 @@ struct GenResult {
     n_past_end: usize,
     mtp_accept_ema: f32,
     checkpoint_positions: Vec<usize>,
+    output_lang_label: Option<String>,
+}
+
+fn msg_visible_text(msg: &json::Val) -> String {
+    match msg.get("content") {
+        Some(json::Val::Str(s)) => s.clone(),
+        Some(json::Val::Arr(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn resolve_request_output_lang(
+    state: &ServerState,
+    v: &json::Val,
+    is_chat: bool,
+    fallback_prompt: &str,
+) -> Option<ResolvedLangConstraint> {
+    let req_spec = v
+        .get("output_lang")
+        .or_else(|| v.get("chat_template_kwargs").and_then(|k| k.get("output_lang")))
+        .and_then(|x| x.as_str());
+    let req_strict = v
+        .get("output_lang_strict")
+        .or_else(|| v.get("chat_template_kwargs").and_then(|k| k.get("output_lang_strict")))
+        .and_then(|x| x.as_bool());
+    let pol = if let Some(spec) = req_spec {
+        let base_strict = req_strict.unwrap_or_else(|| state.output_lang_policy.read().unwrap().strict);
+        OutputLangPolicy::parse(spec, base_strict).unwrap_or_default()
+    } else {
+        let mut p = state.output_lang_policy.read().unwrap().clone();
+        if let Some(st) = req_strict {
+            p.strict = st;
+        }
+        p
+    };
+    if !pol.is_active() {
+        return None;
+    }
+    if is_chat {
+        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let mut user_text = String::new();
+        let mut system_text = String::new();
+        let mut visible_ctx = String::new();
+        for m in msgs {
+            let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
+            let txt = msg_visible_text(m);
+            if txt.is_empty() {
+                continue;
+            }
+            if role == "system" {
+                system_text.push_str(&txt);
+                system_text.push('\n');
+            } else if role == "user" {
+                user_text = txt.clone();
+            }
+            visible_ctx.push_str(&txt);
+            visible_ctx.push('\n');
+        }
+        pol.resolve_for_request(&user_text, &system_text, &visible_ctx)
+    } else {
+        pol.resolve_for_request(fallback_prompt, "", fallback_prompt)
+    }
 }
 
 fn expert_residency_to_json(er: &crate::gpu_stream::ExpertResidencyStats) -> json::Val {
@@ -916,6 +1037,9 @@ fn build_ferrum_telemetry_json(g: &GenResult) -> json::Val {
         "checkpoint_positions".to_string(),
         json::Val::Arr(g.checkpoint_positions.iter().map(|&p| json::Val::Num(p as f64)).collect()),
     );
+    if let Some(ref ol) = g.output_lang_label {
+        t.insert("output_lang".to_string(), json::Val::Str(ol.clone()));
+    }
     json::Val::Obj(t)
 }
 
@@ -962,6 +1086,7 @@ fn generate_for_prompt(
     started_in_think: bool,
     params: &SamplingParams,
     slot_role: SlotRole,
+    lang_constraint: Option<&ResolvedLangConstraint>,
     mut on_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<GenResult, String> {
     let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
@@ -1112,11 +1237,19 @@ fn generate_for_prompt(
         taken
     };
     let use_gpu_stream = state.model.has_gpu_stream();
+    let lang_mask = lang_constraint.map(|c| state.model.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars));
+    let output_lang_label = lang_constraint.map(|c| c.label.clone());
     let mut res = (|| {
         if let Some(f) = fork.filter(|_| reuse_n > 0) {
             state.model.sync_gpu_slot_after_fork(&slot, f, reuse_n);
         } else {
             state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
+        }
+        if let Some(ref bm) = lang_mask {
+            state.model.set_slot_vocab_mask(slot.id, Some(bm));
+            state.model.set_slot_vocab_mask_active(slot.id, !started_in_think);
+        } else {
+            state.model.set_slot_vocab_mask_active(slot.id, false);
         }
         state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
@@ -1244,6 +1377,11 @@ fn generate_for_prompt(
             } else if !first_topk.is_empty() {
                 sampler.sample_from_topk(&first_topk, params)
             } else {
+                if !guard.in_think {
+                    if let Some(ref bm) = lang_mask {
+                        VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                    }
+                }
                 sampler.sample(&mut logits, &history, params)
             };
             let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
@@ -1254,6 +1392,12 @@ fn generate_for_prompt(
                     return true;
                 }
                 let piece = utf8_dec.push_token(&state.model.tok, tid);
+                if is_muse && !piece.is_empty() {
+                    guard.observe_piece_muse(&piece);
+                }
+                if lang_mask.is_some() {
+                    state.model.set_slot_vocab_mask_active(slot.id, !guard.in_think);
+                }
                 if !piece.is_empty() {
                     raw_text.push_str(&piece);
                     if let Some(cb) = on_delta.as_deref_mut() {
@@ -1280,9 +1424,15 @@ fn generate_for_prompt(
                 let stop0 = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                 record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                 if !stop0 {
+                    let mut step_params = params.clone();
                     while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+                        step_params.stop_spec_after_tok = if lang_mask.is_some() && guard.in_think {
+                            guard.think_end_id
+                        } else {
+                            None
+                        };
                         if let Some(forced) = guard.next_forced() {
-                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &step_params);
                             cur_tok = forced;
                             let stp = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                             record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
@@ -1291,14 +1441,32 @@ fn generate_for_prompt(
                             }
                             continue;
                         }
-                        let step = if want_dflash {
+                        let step = if let (Some(c), true) = (lang_constraint, !guard.in_think && utf8_dec.has_pending()) {
+                            // Mid-character multi-byte UTF-8 continuation (e.g. split Hangul/Emoji):
+                            // temporarily disable the clean-boundary GPU mask so continuation bytes
+                            // can be filtered accurately on CPU against the pending prefix.
+                            state.model.set_slot_vocab_mask_active(slot.id, false);
+                            let cur_pos = slot.n_past;
+                            let mut lg = state.model.forward_token(&mut slot, cur_tok, cur_pos);
+                            slot.tokens.push(cur_tok);
+                            slot.n_past += 1;
+                            state.model.set_slot_vocab_mask_active(slot.id, !guard.in_think);
+                            state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                &state.model.tok,
+                                utf8_dec.pending_bytes(),
+                                c.allowed_scripts,
+                                &c.exempt_chars,
+                                &mut lg,
+                            );
+                            Ok((0, 0, vec![sampler.sample(&mut lg, &history, &step_params)]))
+                        } else if want_dflash {
                             state.model.gpu_dflash_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &step_params,
                             )
                         } else if want_mtp {
                             state.model.gpu_mtp_step_with_sampler(
@@ -1307,7 +1475,7 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &step_params,
                             )
                         } else if want_ngram {
                             state.model.gpu_ngram_step_with_sampler(
@@ -1316,10 +1484,10 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &step_params,
                             )
                         } else {
-                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &step_params);
                             Ok((0, 0, no.into_iter().collect()))
                         };
                         match step {
@@ -1375,6 +1543,7 @@ fn generate_for_prompt(
                 n_past_end: slot.n_past,
                 mtp_accept_ema: slot.mtp_accept_ema,
                 checkpoint_positions: slot.checkpoint_positions(),
+                output_lang_label: output_lang_label.clone(),
             });
         }
 
@@ -1383,6 +1552,21 @@ fn generate_for_prompt(
             let next_id = if let Some(forced) = guard.next_forced() {
                 forced
             } else {
+                if !guard.in_think {
+                    if let (Some(c), Some(ref bm)) = (lang_constraint, &lang_mask) {
+                        if utf8_dec_cpu.has_pending() {
+                            state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                &state.model.tok,
+                                utf8_dec_cpu.pending_bytes(),
+                                c.allowed_scripts,
+                                &c.exempt_chars,
+                                &mut logits,
+                            );
+                        } else {
+                            VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                        }
+                    }
+                }
                 sampler.sample(&mut logits, &history, params)
             };
             guard.observe(next_id);
@@ -1392,6 +1576,9 @@ fn generate_for_prompt(
                 break;
             }
             let piece = utf8_dec_cpu.push_token(&state.model.tok, next_id);
+            if is_muse && !piece.is_empty() {
+                guard.observe_piece_muse(&piece);
+            }
             if !piece.is_empty() {
                 raw_text.push_str(&piece);
                 if let Some(cb) = on_delta.as_deref_mut() {
@@ -1438,6 +1625,21 @@ fn generate_for_prompt(
                         break;
                     }
                     draft_proposed += 1;
+                    if !guard.in_think {
+                        if let (Some(c), Some(ref bm)) = (lang_constraint, &lang_mask) {
+                            if utf8_dec_cpu.has_pending() {
+                                state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                    &state.model.tok,
+                                    utf8_dec_cpu.pending_bytes(),
+                                    c.allowed_scripts,
+                                    &c.exempt_chars,
+                                    &mut logits,
+                                );
+                            } else {
+                                VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                            }
+                        }
+                    }
                     let argmax = logits
                         .iter()
                         .enumerate()
@@ -1446,6 +1648,7 @@ fn generate_for_prompt(
                         .unwrap_or(0);
                     if argmax == d_tok && params.temperature <= 1e-5 {
                         draft_accepted += 1;
+                        let was_in_think = guard.in_think;
                         guard.observe(d_tok);
                         if state.model.tok.is_stop(d_tok) {
                             finish_reason = "stop";
@@ -1465,9 +1668,13 @@ fn generate_for_prompt(
                                 n_past_end: slot.n_past,
                                 mtp_accept_ema: slot.mtp_accept_ema,
                                 checkpoint_positions: slot.checkpoint_positions(),
+                                output_lang_label: output_lang_label.clone(),
                             });
                         }
                         let dp = utf8_dec_cpu.push_token(&state.model.tok, d_tok);
+                        if is_muse && !dp.is_empty() {
+                            guard.observe_piece_muse(&dp);
+                        }
                         if !dp.is_empty() {
                             raw_text.push_str(&dp);
                             if let Some(cb) = on_delta.as_deref_mut() {
@@ -1479,6 +1686,9 @@ fn generate_for_prompt(
                         slot.n_decoded += 1;
                         record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, false);
                         logits = state.model.eval_tokens(&mut slot, &[d_tok]);
+                        if was_in_think && !guard.in_think && lang_mask.is_some() {
+                            break;
+                        }
                     } else {
                         break;
                     }
@@ -1511,6 +1721,7 @@ fn generate_for_prompt(
             n_past_end: slot.n_past,
             mtp_accept_ema: slot.mtp_accept_ema,
             checkpoint_positions: slot.checkpoint_positions(),
+            output_lang_label,
         })
     })();
 
@@ -1571,6 +1782,7 @@ fn generate_for_prompt(
         slot.busy = false;
         slot.last_used_seq = pool.clock;
         pool.slots[slot_id] = slot;
+        state.model.set_slot_vocab_mask_active(slot_id, false);
         state.model.notify_slot_released(slot_id);
         live.busy.store(false, Ordering::Relaxed);
         eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past_final);
@@ -1861,7 +2073,8 @@ pub fn complete_chat_value(
 
     let model_name = primary_alias(&state.model.model_alias);
     let req_id = format!("ferrum-{}", unix_now());
-    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, None)
+    let lang_c = resolve_request_output_lang(state, v, is_chat, &prompt);
+    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, lang_c.as_ref(), None)
         .map_err(|e| (503u16, e))?;
 
     let mut usage = BTreeMap::new();
@@ -2034,7 +2247,8 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
             }
         }
     };
-    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, Some(&mut cb));
+    let lang_c = resolve_request_output_lang(state, &v, is_chat, &prompt);
+    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, lang_c.as_ref(), Some(&mut cb));
     let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
     let mut sse_tc_json = "[]".to_string();
     if is_chat {

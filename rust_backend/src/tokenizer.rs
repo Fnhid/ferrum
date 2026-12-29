@@ -464,6 +464,7 @@ impl Tokenizer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn decode_token(&self, id: u32) -> String {
         String::from_utf8_lossy(&self.decode_token_bytes(id)).into_owned()
     }
@@ -544,6 +545,16 @@ impl Utf8StreamDecoder {
 
     pub fn push_token(&mut self, tok: &Tokenizer, id: u32) -> String {
         self.push_bytes(&tok.decode_token_bytes(id))
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    #[inline]
+    pub fn pending_bytes(&self) -> &[u8] {
+        &self.pending
     }
 
     pub fn flush(&mut self) -> String {

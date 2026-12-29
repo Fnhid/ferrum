@@ -5887,6 +5887,9 @@ fn call_chat_completion(
     }
     if probe.provider == "ferrum" {
         payload.insert("slot_role".to_string(), jstr(slot_role));
+        if let Some(ol) = cfg.get("output_lang").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            payload.insert("output_lang".to_string(), jstr(ol.trim()));
+        }
     }
     if let Some(ts) = tools {
         if !ts.is_empty() {

@@ -300,6 +300,7 @@ pub struct OtaConfig {
     pub flywheel_max_mb: u64,
     pub mtp_patch: Option<String>,
     pub lora: Vec<String>,
+    pub output_lang: Option<String>,
     pub auto_tune: bool,
     pub auto_tune_on_start: bool,
     pub auto_tune_tokens: usize,
@@ -353,6 +354,7 @@ impl OtaConfig {
             flywheel_max_mb: 512,
             mtp_patch: None,
             lora: Vec::new(),
+            output_lang: None,
             auto_tune: true,
             auto_tune_on_start: true,
             auto_tune_tokens: 192,
@@ -530,6 +532,7 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     } else {
         Vec::new()
     };
+    c.output_lang = s("output_lang").filter(|x| !x.trim().is_empty());
     if let Some(x) = b("auto_tune") {
         c.auto_tune = x;
     }
@@ -2819,6 +2822,7 @@ fn backend_command_fw(
     let mut has_fw_arg = false;
     let mut has_mtp_patch_arg = false;
     let mut has_lora_arg = false;
+    let mut has_output_lang_arg = false;
     while i < args.len() {
         if args[i] == "--port" || args[i] == "--host" {
             i += 2;
@@ -2832,6 +2836,9 @@ fn backend_command_fw(
         }
         if args[i] == "--lora" || args[i] == "--lora-scaled" {
             has_lora_arg = true;
+        }
+        if args[i] == "--output-lang" {
+            has_output_lang_arg = true;
         }
         a.push(args[i].clone());
         i += 1;
@@ -2848,6 +2855,13 @@ fn backend_command_fw(
         for lp in &cfg.lora {
             if !lp.trim().is_empty() {
                 a.extend(["--lora".to_string(), lp.trim().to_string()]);
+            }
+        }
+    }
+    if !has_output_lang_arg {
+        if let Some(ref ol) = cfg.output_lang {
+            if !ol.trim().is_empty() {
+                a.extend(["--output-lang".to_string(), ol.trim().to_string()]);
             }
         }
     }

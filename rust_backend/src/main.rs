@@ -16,6 +16,7 @@ mod gguf;
 mod hybrid;
 mod installer;
 mod kv_cache;
+mod lang_guard;
 mod llm_shell;
 mod lora;
 mod lora_gate;
@@ -51,7 +52,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.21.0";
+pub const FERRUM_VERSION: &str = "0.22.0";
 
 fn print_help() {
     println!(
@@ -102,6 +103,9 @@ fn print_help() {
            --kv-ram-cache-mb N       RAM checkpoint cache for evicted KV prefixes in MiB (default: 0 = off)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
+           --output-lang SPEC        Restrict visible output scripts (off|auto|ko|en|ja|zh|...;\n\
+                                     <think> reasoning stays unrestricted; code/math/emoji allowed)\n\
+           --output-lang-strict      Disable dynamic prompt-context character exemptions\n\
            -md, --model-draft PATH   DFlash2 draft GGUF or distilled MTP patch GGUF\n\
            --mtp-patch PATH          Overlay distilled MTP nextn.* GGUF patch on base model\n\
            --lora PATH               Attach native GGUF LoRA adapter (repeatable, stacked)\n\
@@ -335,6 +339,12 @@ fn main() {
                 if let Some(na) = v.get("no_agent").and_then(|x| x.as_bool()) {
                     no_agent = na;
                 }
+                if let Some(ol) = v.get("output_lang").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                    opts.output_lang = ol.trim().to_string();
+                }
+                if let Some(os) = v.get("output_lang_strict").and_then(|x| x.as_bool()) {
+                    opts.output_lang_strict = os;
+                }
                 if let Some(fd) = v.get("flywheel_dir").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     let fp = Path::new(fd);
                     flywheel_dir = Some(if fp.is_absolute() { fp.to_path_buf() } else { cdir.join(fp) });
@@ -422,6 +432,15 @@ fn main() {
             "--kv-ram-cache-mb" => opts.kv_ram_cache_mb = next(&mut i).parse().unwrap_or(0),
             "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
             "--no-reasoning-preserve" => opts.preserve_thinking = false,
+            "--output-lang" => {
+                let spec = next(&mut i);
+                if let Err(e) = lang_guard::OutputLangPolicy::parse(&spec, false) {
+                    eprintln!("ferrum: {}", e);
+                    std::process::exit(2);
+                }
+                opts.output_lang = spec;
+            }
+            "--output-lang-strict" => opts.output_lang_strict = true,
             "--no-mmproj" | "--jinja" => {}
             "-fa" | "--flash-attn" => {
                 if i + 1 < args.len() && !args[i + 1].starts_with('-') {
@@ -688,6 +707,15 @@ fn main() {
             let ids = if ids.is_empty() { vec![0] } else { ids };
             let (sid, reuse_n, _) = pool.acquire_slot(&ids).unwrap();
             model.sync_gpu_slot_after_acquire(&pool.slots[sid], reuse_n);
+            let lang_policy = lang_guard::OutputLangPolicy::parse(&model.opts.output_lang, model.opts.output_lang_strict)
+                .unwrap_or_default();
+            let lang_c = lang_policy.resolve_for_request(&prompt, "", &prompt);
+            let lang_mask = lang_c.as_ref().map(|c| model.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars));
+            let started_in_think_cli = prompt.contains("<think>") && !prompt.contains("</think>");
+            if let Some(ref bm) = lang_mask {
+                model.set_slot_vocab_mask(sid, Some(bm));
+                model.set_slot_vocab_mask_active(sid, !started_in_think_cli);
+            }
             let want_dflash = model.opts.spec_type == SpecType::DraftDFlash
                 && model.has_gpu_dflash()
                 && model.opts.spec_draft_n_max > 0;
@@ -704,16 +732,47 @@ fn main() {
                 let mut dp_tot = 0usize;
                 let mut da_tot = 0usize;
                 let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
+                let mut guard_cli = crate::sampler::ThinkingGuard::new(
+                    started_in_think_cli,
+                    None,
+                    model.tok.think_start_id,
+                    model.tok.think_end_id,
+                    Vec::new(),
+                );
                 let mut greedy_sp = SamplingParams::default();
                 greedy_sp.temperature = 0.0;
                 let mut cli_sampler = Sampler::new(42);
                 let t1 = Instant::now();
                 if let Some(mut cur_tok) = first_opt {
                     if !model.tok.is_stop(cur_tok) && gen < max_tokens {
+                        guard_cli.observe(cur_tok);
+                        if lang_mask.is_some() {
+                            model.set_slot_vocab_mask_active(sid, !guard_cli.in_think);
+                        }
                         print!("{}", utf8_dec.push_token(&model.tok, cur_tok));
                         gen += 1;
                         while gen < max_tokens && pool.slots[sid].n_past < pool.slots[sid].n_ctx {
-                            let step = if want_dflash {
+                            greedy_sp.stop_spec_after_tok = if lang_mask.is_some() && guard_cli.in_think {
+                                guard_cli.think_end_id
+                            } else {
+                                None
+                            };
+                            let step = if let (Some(ref c), true) = (&lang_c, !guard_cli.in_think && utf8_dec.has_pending()) {
+                                model.set_slot_vocab_mask_active(sid, false);
+                                let cur_pos = pool.slots[sid].n_past;
+                                let mut lg = model.forward_token(&mut pool.slots[sid], cur_tok, cur_pos);
+                                model.set_slot_vocab_mask_active(sid, !guard_cli.in_think);
+                                pool.slots[sid].tokens.push(cur_tok);
+                                pool.slots[sid].n_past += 1;
+                                model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                    &model.tok,
+                                    utf8_dec.pending_bytes(),
+                                    c.allowed_scripts,
+                                    &c.exempt_chars,
+                                    &mut lg,
+                                );
+                                Ok((0, 0, vec![cli_sampler.sample(&mut lg, &ids, &greedy_sp)]))
+                            } else if want_dflash {
                                 model.gpu_dflash_step_with_sampler(
                                     &mut pool.slots[sid],
                                     cur_tok,
@@ -723,7 +782,14 @@ fn main() {
                                     &greedy_sp,
                                 )
                             } else if want_mtp {
-                                model.gpu_mtp_step(&mut pool.slots[sid], cur_tok, model.opts.spec_draft_n_max)
+                                model.gpu_mtp_step_with_sampler(
+                                    &mut pool.slots[sid],
+                                    cur_tok,
+                                    model.opts.spec_draft_n_max,
+                                    &mut cli_sampler,
+                                    &ids,
+                                    &greedy_sp,
+                                )
                             } else if model.opts.spec_type == SpecType::Ngram && model.opts.spec_draft_n_max > 0 {
                                 model.gpu_ngram_step_with_sampler(
                                     &mut pool.slots[sid],
@@ -743,6 +809,10 @@ fn main() {
                                     da_tot += da;
                                     let mut stop = false;
                                     for &tid in &toks {
+                                        guard_cli.observe(tid);
+                                        if lang_mask.is_some() {
+                                            model.set_slot_vocab_mask_active(sid, !guard_cli.in_think);
+                                        }
                                         if model.tok.is_stop(tid) || gen >= max_tokens {
                                             stop = true;
                                             break;
@@ -761,6 +831,7 @@ fn main() {
                         }
                     }
                 }
+                model.set_slot_vocab_mask_active(sid, false);
                 print!("{}", utf8_dec.flush());
                 let tg_ms = t1.elapsed().as_secs_f64() * 1000.0;
                 println!();
@@ -777,15 +848,41 @@ fn main() {
                 let mut sp = SamplingParams::default();
                 sp.max_tokens = max_tokens;
                 let mut history = ids;
+                let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
+                let mut guard_cli = crate::sampler::ThinkingGuard::new(
+                    started_in_think_cli,
+                    None,
+                    model.tok.think_start_id,
+                    model.tok.think_end_id,
+                    Vec::new(),
+                );
                 for _ in 0..max_tokens {
+                    if !guard_cli.in_think {
+                        if let (Some(ref c), Some(ref bm)) = (&lang_c, &lang_mask) {
+                            if utf8_dec.has_pending() {
+                                model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                    &model.tok,
+                                    utf8_dec.pending_bytes(),
+                                    c.allowed_scripts,
+                                    &c.exempt_chars,
+                                    &mut logits,
+                                );
+                            } else {
+                                lang_guard::VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                            }
+                        }
+                    }
                     let next = sampler.sample(&mut logits, &history, &sp);
+                    guard_cli.observe(next);
                     if model.tok.is_stop(next) {
                         break;
                     }
-                    print!("{}", model.tok.decode_token(next));
+                    print!("{}", utf8_dec.push_token(&model.tok, next));
                     history.push(next);
                     logits = model.eval_tokens(&mut pool.slots[sid], &[next]);
                 }
+                model.set_slot_vocab_mask_active(sid, false);
+                print!("{}", utf8_dec.flush());
                 println!();
             }
         }
