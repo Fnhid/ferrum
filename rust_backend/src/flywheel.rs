@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::chat::json;
-use crate::quant::f32_to_f16;
+use crate::quant::{f16_to_f32, f32_to_f16};
 
 pub const FLYWHEEL_MAGIC: &[u8; 4] = b"FRMF";
 pub const FLYWHEEL_HARDNEG_VER: u32 = 1;
@@ -435,6 +435,85 @@ fn count_hardneg_records_in_file(path: &Path) -> u64 {
     count
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct HardnegRecord {
+    pub ts: u64,
+    pub ctx_tail: Vec<u32>,
+    pub cur_tok: u32,
+    pub drafts: Vec<u32>,
+    pub verified: Vec<u32>,
+    pub accepted: u8,
+    pub d1_margin: f32,
+    pub d2_margin: f32,
+}
+
+/// Read `FRMF` v1 binary speculative mismatch records from `mtp_hardneg-000..003.bin`,
+/// sorted ascending by timestamp and optionally capped to the most recent `max_records`.
+pub fn read_hardneg_records(dir: &Path, max_records: usize) -> Result<Vec<HardnegRecord>, String> {
+    let mut recs = Vec::new();
+    for i in 0..HARDNEG_SHARDS {
+        let path = hardneg_shard_path(dir, i);
+        if !path.is_file() {
+            continue;
+        }
+        let mut f = File::open(&path).map_err(|e| format!("open {}: {}", path.display(), e))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).map_err(|e| format!("read {}: {}", path.display(), e))?;
+        let mut pos = 0usize;
+        while pos + 30 <= buf.len() {
+            if &buf[pos..pos + 4] != FLYWHEEL_MAGIC {
+                break;
+            }
+            let ver = u32::from_le_bytes(buf[pos + 4..pos + 8].try_into().unwrap());
+            if ver != FLYWHEEL_HARDNEG_VER {
+                break;
+            }
+            let ts = u64::from_le_bytes(buf[pos + 8..pos + 16].try_into().unwrap());
+            let ctx_len = u16::from_le_bytes(buf[pos + 16..pos + 18].try_into().unwrap()) as usize;
+            let n_draft = buf[pos + 18] as usize;
+            let accepted = buf[pos + 19];
+            let n_ver = buf[pos + 20] as usize;
+            let d1_margin = f16_to_f32(u16::from_le_bytes(buf[pos + 22..pos + 24].try_into().unwrap()));
+            let d2_margin = f16_to_f32(u16::from_le_bytes(buf[pos + 24..pos + 26].try_into().unwrap()));
+            let cur_tok = u32::from_le_bytes(buf[pos + 26..pos + 30].try_into().unwrap());
+            let rec_len = 30 + (ctx_len + n_draft + n_ver) * 4;
+            if pos + rec_len > buf.len() {
+                break;
+            }
+            let mut off = pos + 30;
+            let mut read_ids = |n: usize| -> Vec<u32> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    v.push(u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()));
+                    off += 4;
+                }
+                v
+            };
+            let ctx_tail = read_ids(ctx_len);
+            let drafts = read_ids(n_draft);
+            let verified = read_ids(n_ver);
+            recs.push(HardnegRecord {
+                ts,
+                ctx_tail,
+                cur_tok,
+                drafts,
+                verified,
+                accepted,
+                d1_margin,
+                d2_margin,
+            });
+            pos += rec_len;
+        }
+    }
+    recs.sort_by_key(|r| r.ts);
+    if max_records > 0 && recs.len() > max_records {
+        let drop_n = recs.len() - max_records;
+        recs.drain(0..drop_n);
+    }
+    Ok(recs)
+}
+
 fn open_append_writer(path: &Path) -> Option<(BufWriter<File>, u64)> {
     let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let f = OpenOptions::new().create(true).append(true).open(path).ok()?;
@@ -625,6 +704,7 @@ impl FlywheelCollector {
         for &id in toks {
             let idx = id as usize;
             if idx < len {
+                #[allow(deprecated)]
                 let _ = self.shared.vocab_counts[idx].fetch_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,

@@ -294,6 +294,41 @@ impl GgufModelFile {
             .unwrap_or("llama")
             .to_string()
     }
+
+    /// Overlay tensor weights from a patch GGUF (e.g. distilled MTP `blk.<N>.nextn.*` tensors)
+    /// on top of this loaded base GGUF prior to GPU/CPU plan construction.
+    /// Existing tensor shapes must match verbatim; returns the number of overlaid tensors.
+    pub fn overlay_patch<P: AsRef<Path>>(&mut self, patch_path: P) -> Result<usize, String> {
+        let p = patch_path.as_ref();
+        let mm = MmapFile::open(p)?;
+        let new_shard_idx = self.shards.len();
+        let (_ver, kvs, tinfos) = parse_shard(mm.as_slice(), new_shard_idx)?;
+        if tinfos.is_empty() {
+            return Err(format!("patch GGUF {} contains no tensors", p.display()));
+        }
+        for ti in &tinfos {
+            if let Some(existing) = self.tensors.get(&ti.name) {
+                if existing.dims != ti.dims {
+                    return Err(format!(
+                        "patch tensor {} shape mismatch: patch {:?} != base {:?}",
+                        ti.name, ti.dims, existing.dims
+                    ));
+                }
+            }
+        }
+        let count = tinfos.len();
+        self.total_bytes += mm.len() as u64;
+        for (k, v) in kvs {
+            if k.starts_with("ferrum.") {
+                self.metadata.insert(k, v);
+            }
+        }
+        for ti in tinfos {
+            self.tensors.insert(ti.name.clone(), ti);
+        }
+        self.shards.push(mm);
+        Ok(count)
+    }
 }
 
 fn discover_shards(first: &Path) -> Vec<PathBuf> {
@@ -522,6 +557,16 @@ impl GgufBuilder {
 
     pub fn kv_f32(mut self, k: &str, v: f32) -> Self {
         self.kvs.push((k.to_string(), GgufValue::F32(v)));
+        self
+    }
+
+    pub fn kv_bool(mut self, k: &str, v: bool) -> Self {
+        self.kvs.push((k.to_string(), GgufValue::Bool(v)));
+        self
+    }
+
+    pub fn kv_u64(mut self, k: &str, v: u64) -> Self {
+        self.kvs.push((k.to_string(), GgufValue::U64(v)));
         self
     }
 

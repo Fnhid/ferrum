@@ -18,6 +18,7 @@ mod installer;
 mod kv_cache;
 mod llm_shell;
 mod model;
+mod mtp_distill;
 mod os;
 mod ota;
 mod quant;
@@ -48,7 +49,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.18.0";
+pub const FERRUM_VERSION: &str = "0.19.0";
 
 fn print_help() {
     println!(
@@ -66,6 +67,7 @@ fn print_help() {
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
            ferrum flywheel status|export|flush [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
+           ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> [--steps N]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -97,7 +99,8 @@ fn print_help() {
            --kv-ram-cache-mb N       RAM checkpoint cache for evicted KV prefixes in MiB (default: 0 = off)\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
-           -md, --model-draft PATH   DFlash2 draft GGUF model path\n\
+           -md, --model-draft PATH   DFlash2 draft GGUF or distilled MTP patch GGUF\n\
+           --mtp-patch PATH          Overlay distilled MTP nextn.* GGUF patch on base model\n\
            -ngld, --n-gpu-layers-draft N  Draft GPU layers (accepted for compatibility)\n\
            --spec-type T             none | ngram | draft-mtp | draft-dflash[,ngram-mod] (default: none)\n\
            --spec-draft-n-max N      Max speculative draft tokens (default: 0; 15 with -md)\n\
@@ -157,6 +160,9 @@ fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("flywheel") {
         std::process::exit(flywheel::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("mtp-distill") {
+        std::process::exit(mtp_distill::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("dflash-extract") {
         std::process::exit(dflash_extract::run_cli(&args[1..]));
@@ -415,6 +421,12 @@ fn main() {
                     opts.draft_model_path = Some(PathBuf::from(p));
                 }
             }
+            "--mtp-patch" => {
+                let p = next(&mut i);
+                if !p.is_empty() {
+                    opts.mtp_patch_path = Some(PathBuf::from(p));
+                }
+            }
             "--spec-draft-p-min" | "--draft-p-min" => {
                 opts.spec_draft_p_min = next(&mut i).parse().unwrap_or(0.5);
             }
@@ -664,6 +676,15 @@ fn main() {
                                 )
                             } else if want_mtp {
                                 model.gpu_mtp_step(&mut pool.slots[sid], cur_tok, model.opts.spec_draft_n_max)
+                            } else if model.opts.spec_type == SpecType::Ngram && model.opts.spec_draft_n_max > 0 {
+                                model.gpu_ngram_step_with_sampler(
+                                    &mut pool.slots[sid],
+                                    cur_tok,
+                                    model.opts.spec_draft_n_max,
+                                    &mut cli_sampler,
+                                    &ids,
+                                    &greedy_sp,
+                                )
                             } else {
                                 let (no, _) = model.eval_single_argmax(&mut pool.slots[sid], cur_tok);
                                 Ok((0, 0, no.into_iter().collect()))

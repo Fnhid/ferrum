@@ -298,6 +298,7 @@ pub struct OtaConfig {
     pub takeover: bool,
     pub flywheel: bool,
     pub flywheel_max_mb: u64,
+    pub mtp_patch: Option<String>,
     pub auto_tune: bool,
     pub auto_tune_on_start: bool,
     pub auto_tune_tokens: usize,
@@ -349,6 +350,7 @@ impl OtaConfig {
             takeover: true,
             flywheel: true,
             flywheel_max_mb: 512,
+            mtp_patch: None,
             auto_tune: true,
             auto_tune_on_start: true,
             auto_tune_tokens: 192,
@@ -515,6 +517,7 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     if let Some(x) = n("flywheel_max_mb") {
         c.flywheel_max_mb = x.max(8.0) as u64;
     }
+    c.mtp_patch = s("mtp_patch").filter(|x| !x.trim().is_empty());
     if let Some(x) = b("auto_tune") {
         c.auto_tune = x;
     }
@@ -2578,6 +2581,15 @@ fn wait_idle_between_trials(cfg: &OtaConfig, gw: &Arc<Gateway>, base: &str, auth
     }
 }
 
+fn should_restart_autotune_winner(
+    running_ov: &(BTreeMap<String, String>, BTreeMap<String, String>),
+    target_ov: &(BTreeMap<String, String>, BTreeMap<String, String>),
+    cfg_flywheel: bool,
+    running_has_fw: bool,
+) -> bool {
+    running_ov != target_ov || (cfg_flywheel && !running_has_fw)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_autotune(
     cfg: &OtaConfig,
@@ -2606,6 +2618,7 @@ fn run_autotune(
     ));
 
     let mut held_mark = gw.held.load(Ordering::Relaxed);
+    let mut running_has_fw = cfg.flywheel;
     gw.set_mode(GwMode::Hold);
     gw.set_phase(&format!("autotuning ({})", reason));
 
@@ -2614,6 +2627,7 @@ fn run_autotune(
         let b = start_backend_with_overrides_fw(cfg, binary, auth, &BTreeMap::new(), &BTreeMap::new(), false)?;
         *bp = b;
         *running_ov = (BTreeMap::new(), BTreeMap::new());
+        running_has_fw = false;
     }
 
     let (base_tg, base_pp, base_pp_vec) = match benchmark_backend(&base, &cfg.probe_path, auth, cfg.auto_tune_tokens, cfg.probe_timeout_s) {
@@ -2666,6 +2680,7 @@ fn run_autotune(
                 Ok(b) => {
                     *bp = b;
                     *running_ov = (cand_arg.clone(), cand_env.clone());
+                    running_has_fw = false;
                 }
                 Err(e) => {
                     olog(&format!("autotune trial {} failed to start: {}", label, e));
@@ -2703,7 +2718,7 @@ fn run_autotune(
     }
 
     let target_ov = (best.arg_overrides.clone(), best.env_overrides.clone());
-    if *running_ov != target_ov {
+    if should_restart_autotune_winner(running_ov, &target_ov, cfg.flywheel, running_has_fw) {
         gw.set_phase("autotune applying winner");
         stop_backend(bp, cfg);
         match start_backend_with_overrides(cfg, binary, auth, &target_ov.0, &target_ov.1) {
@@ -2784,6 +2799,7 @@ fn backend_command_fw(
     let mut a: Vec<String> = Vec::with_capacity(args.len() + 8);
     let mut i = 0usize;
     let mut has_fw_arg = false;
+    let mut has_mtp_patch_arg = false;
     while i < args.len() {
         if args[i] == "--port" || args[i] == "--host" {
             i += 2;
@@ -2792,10 +2808,20 @@ fn backend_command_fw(
         if args[i] == "--flywheel-dir" {
             has_fw_arg = true;
         }
+        if args[i] == "--mtp-patch" {
+            has_mtp_patch_arg = true;
+        }
         a.push(args[i].clone());
         i += 1;
     }
     let mut eff_env = env.clone();
+    if !has_mtp_patch_arg {
+        if let Some(ref mp) = cfg.mtp_patch {
+            if !mp.trim().is_empty() {
+                a.extend(["--mtp-patch".to_string(), mp.trim().to_string()]);
+            }
+        }
+    }
     if inject_flywheel && cfg.flywheel && !has_fw_arg {
         let fw_dir = cfg
             .state_file
@@ -4406,6 +4432,31 @@ mod tests {
         let cmd_trial = backend_command_fw(&parsed, Path::new("ferrum"), &["serve".into()], &BTreeMap::new(), false);
         let trial_args: Vec<String> = cmd_trial.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(!trial_args.iter().any(|a| a == "--flywheel-dir"), "trial must skip flywheel: {:?}", trial_args);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ota_v019_autotune_last_trial_winner_restarts_for_flywheel() {
+        let mut ov = (BTreeMap::new(), BTreeMap::new());
+        ov.1.insert("FERRUM_PHASE_B_MOE".to_string(), "1".to_string());
+        // Last trial won (running_ov == target_ov) with flywheel enabled but trial ran without flywheel: must restart!
+        assert!(should_restart_autotune_winner(&ov, &ov, true, false));
+        // Same winner already running with flywheel active: no restart needed.
+        assert!(!should_restart_autotune_winner(&ov, &ov, true, true));
+        // Flywheel disabled: no restart needed when already on winning overrides.
+        assert!(!should_restart_autotune_winner(&ov, &ov, false, false));
+        // Different overrides: always restart regardless of flywheel flag.
+        let other = (BTreeMap::new(), BTreeMap::new());
+        assert!(should_restart_autotune_winner(&ov, &other, false, false));
+        assert!(should_restart_autotune_winner(&ov, &other, true, true));
+
+        // Optional mtp_patch config key injects --mtp-patch when absent from backend_args.
+        let d = tmpdir("v019mtp");
+        let parsed = parse_config(&json::parse(r#"{"mtp_patch":"patch.gguf"}"#).unwrap(), &d);
+        assert_eq!(parsed.mtp_patch.as_deref(), Some("patch.gguf"));
+        let cmd = backend_command_fw(&parsed, Path::new("ferrum"), &["serve".into()], &BTreeMap::new(), false);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w[0] == "--mtp-patch" && w[1] == "patch.gguf"), "args={:?}", args);
         let _ = fs::remove_dir_all(&d);
     }
 }

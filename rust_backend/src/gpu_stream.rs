@@ -5152,6 +5152,59 @@ DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_q5_k, 176, sb256_q45_k_u, unp
 DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
 DEFINE_MOE_DOWN_GROUPED_LDS_SB256(moe_down_grp_lds_q6_k, 210, sb256_q6_k_u, unpack_q6_k_one, dot_q6_k_u)
 
+// Direct B=1 LDS-staged MoE down-projection (used heavily inside MTP drafting).
+// Stages one expert's Q8_1 vector (cols <= 1024 -> nb32 <= 32) once per 32 rows.
+#define DEFINE_MOE_DOWN_LDS_SB256(NAME, BLK_BYTES, UNPACK_TY, UNPACK_FN, DOT_U_FN) \
+extern "C" __global__ void NAME( \
+    const uint8_t* __restrict__ w_down, \
+    const uint8_t* __restrict__ w_down_alt, \
+    const int* __restrict__ exp_map, \
+    const block_q8_1* __restrict__ hq, \
+    const int* __restrict__ exp_ids, \
+    float* __restrict__ down_part, \
+    int cols, int rows, int top_k \
+) { \
+    int s = (int)blockIdx.y; \
+    if (s >= top_k) return; \
+    int eid = exp_ids[s]; \
+    if (eid < 0) return; \
+    int tid = (int)threadIdx.x; \
+    int wid = tid >> 5; \
+    int lane = tid & 31; \
+    int sub = lane & 15; \
+    int nb256 = cols / 256; \
+    int nb32 = cols / 32; \
+    int packed = eid; \
+    const uint8_t* bd = w_down; \
+    if (exp_map) { int m = exp_map[eid]; if (m < 0) { packed = ~m; bd = w_down_alt; } else packed = m; } \
+    __shared__ block_q8_1 shq[32]; \
+    int total_i = nb32 * 10; \
+    int* dst_i = (int*)shq; \
+    const int* src_i = (const int*)(hq + (size_t)s * nb32); \
+    for (int li = tid; li < total_i; li += 256) dst_i[li] = src_i[li]; \
+    __syncthreads(); \
+    int r0 = (int)blockIdx.x * 32 + wid * 4; \
+    _Pragma("unroll") \
+    for (int g = 0; g < 4; ++g) { \
+        int r = r0 + g; \
+        if (r < rows) { \
+            const uint8_t* rd = bd + ((size_t)packed * rows + r) * nb256 * BLK_BYTES; \
+            float sd = 0.0f; \
+            for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
+                const UNPACK_TY ud = UNPACK_FN(rd + bi * BLK_BYTES, sub); \
+                sd += DOT_U_FN(ud, shq + bi * 8); \
+            } \
+            sd = warp_sum(sd); \
+            if (lane == 0) down_part[(size_t)s * rows + r] = sd; \
+        } \
+    } \
+}
+
+DEFINE_MOE_DOWN_LDS_SB256(moe_down_lds_q4_k, 144, sb256_q45_k_u, unpack_q4_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_LDS_SB256(moe_down_lds_q5_k, 176, sb256_q45_k_u, unpack_q5_k_one, dot_q45_k_u)
+DEFINE_MOE_DOWN_LDS_SB256(moe_down_lds_iq4_xs, 136, sb256_iq4_xs_u, unpack_iq4_xs_one, dot_iq4_xs_u)
+DEFINE_MOE_DOWN_LDS_SB256(moe_down_lds_q6_k, 210, sb256_q6_k_u, unpack_q6_k_one, dot_q6_k_u)
+
 extern "C" __global__ void q4_gemm_bf16(
     const uint8_t* __restrict__ w,
     const float* __restrict__ x,
@@ -6274,6 +6327,85 @@ extern "C" __global__ void deltanet_ba_prep_k(
     decay_out[(size_t)b * nv + hv] = __expf(softplus_f(bab[nv + hv] + dt) * a);
 }
 
+// Phase C fused DeltaNet prep: conv1d+SiLU + register-resident Q/K L2 norm + BA decay/beta prep in 1 launch!
+// Eliminates 2 kernel launches + 1 global-memory Q/K round-trip per DeltaNet layer (60 launches/step on PC, 120 on TP=2).
+// grid = (2 * nk + nv + 1, 1, 1), block = (32, 1, 1); requires hd <= 256, ks <= 8, conv_dim == (2*nk + nv)*hd.
+extern "C" __global__ void deltanet_prep_fused_k(
+    const float* __restrict__ mixed,
+    const float* __restrict__ cw,
+    float* __restrict__ conv_state,
+    float* __restrict__ snap0,
+    float* __restrict__ snap1,
+    float* __restrict__ conv_out,
+    const float* __restrict__ ba,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt,
+    float* __restrict__ decay_out,
+    float* __restrict__ beta_out,
+    int mixed_stride, int conv_dim, int ks, int nk, int nv, int hd, int b_cnt, int snap0_b, int snap1_b,
+    float* __restrict__ snap_ring, int snap_stride, int snap_n
+) {
+    int h = (int)blockIdx.x;
+    int lane = (int)threadIdx.x;
+    int total_h = 2 * nk + nv;
+    if (h == total_h) {
+        for (int b = 0; b < b_cnt; ++b) {
+            const float* bab = ba + (size_t)b * (nv * 2);
+            for (int hv = lane; hv < nv; hv += 32) {
+                beta_out[(size_t)b * nv + hv] = sigmoid_f(bab[hv]);
+                float dt = ssm_dt ? ssm_dt[hv] : 0.0f;
+                float a = ssm_a ? ssm_a[hv] : -1.0f;
+                decay_out[(size_t)b * nv + hv] = __expf(softplus_f(bab[nv + hv] + dt) * a);
+            }
+        }
+        return;
+    }
+    if (h > total_h) return;
+    int hist = ks - 1;
+    int n_it = (hd + 31) >> 5;
+    int is_qk = (h < 2 * nk);
+    for (int b = 0; b < b_cnt; ++b) {
+        float vals[8];
+        float ss = 0.0f;
+        for (int t = 0; t < n_it; ++t) {
+            int i = lane + t * 32;
+            if (i >= hd) break;
+            int ch = h * hd + i;
+            float* st = conv_state + (size_t)ch * hist;
+            const float* cwc = cw + (size_t)ch * ks;
+            float x = mixed[(size_t)b * mixed_stride + ch];
+            float sum = x * cwc[ks - 1];
+            for (int j = 0; j < hist; ++j) sum += st[j] * cwc[j];
+            for (int j = 0; j < hist - 1; ++j) st[j] = st[j + 1];
+            if (hist > 0) st[hist - 1] = x;
+            if (b == snap0_b && snap0) {
+                for (int j = 0; j < hist; ++j) snap0[(size_t)ch * hist + j] = st[j];
+            }
+            if (b == snap1_b && snap1) {
+                for (int j = 0; j < hist; ++j) snap1[(size_t)ch * hist + j] = st[j];
+            }
+            if (snap_ring && ((snap_n > 0 && b < snap_n) || (snap_n < 0 && b == -snap_n))) {
+                size_t rslot = (snap_n > 0) ? (size_t)b : 0;
+                float* sr = snap_ring + rslot * snap_stride + (size_t)ch * hist;
+                for (int j = 0; j < hist; ++j) sr[j] = st[j];
+            }
+            float y = silu_f(sum);
+            vals[t] = y;
+            if (is_qk) ss += y * y;
+        }
+        float inv = 1.0f;
+        if (is_qk) {
+            ss = warp_sum_all(ss);
+            inv = rsqrtf(ss + 1e-6f);
+        }
+        for (int t = 0; t < n_it; ++t) {
+            int i = lane + t * 32;
+            if (i >= hd) break;
+            conv_out[(size_t)b * conv_dim + h * hd + i] = is_qk ? (vals[t] * inv) : vals[t];
+        }
+    }
+}
+
 // 1 wave (32 lanes) owns 1 independent row `j` of M[hv] (128 floats = float4/lane in VGPRs!).
 // grid = (nv, hd / 8), blockDim = 256 (8 waves / block).
 extern "C" __global__ void gated_deltanet_step_vgpr(
@@ -6347,6 +6479,59 @@ extern "C" __global__ void ssm_norm_gate_k(
     for (int i = lane; i < hd; i += 32) {
         float w = norm_w ? norm_w[i] : 1.0f;
         o[i] = x[i] * inv * w * sigmoid_f(z[i]);
+    }
+}
+
+// Phase C fused DeltaNet gated RMSNorm + Q8_1 quantization (hd % 32 == 0).
+extern "C" __global__ void ssm_norm_gate_q8_1_k(
+    const float* __restrict__ core_out,
+    const float* __restrict__ mixed,
+    const float* __restrict__ norm_w,
+    float* __restrict__ out,
+    block_q8_1* __restrict__ out_q,
+    int mixed_stride, int z_off, int nv, int hd, float eps, int b_cnt
+) {
+    int hv = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    if (hv >= nv || b >= b_cnt) return;
+    int lane = (int)threadIdx.x;
+    int s = hv * hd;
+    const float* x = core_out + (size_t)b * (nv * hd) + s;
+    const float* z = mixed + (size_t)b * mixed_stride + z_off + s;
+    float ss = 0.0f;
+    for (int i = lane; i < hd; i += 32) { float v = x[i]; ss += v * v; }
+    ss = warp_sum_all(ss);
+    float inv = rsqrtf((ss / (float)hd) + eps);
+    float* o = out + (size_t)b * (nv * hd) + s;
+    int nb_h = hd >> 5;
+    int q_base = (b * nv + hv) * nb_h;
+    for (int bi = 0; bi < nb_h; ++bi) {
+        int i = bi * 32 + lane;
+        float w = norm_w ? norm_w[i] : 1.0f;
+        float v = x[i] * inv * w * sigmoid_f(z[i]);
+        o[i] = v;
+        if (out_q) {
+            float amax = warp_max_all(v < 0.0f ? -v : v);
+            float d = amax * (1.0f / 127.0f);
+            float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(v * id);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            int qsum = warp_sum_i_all(q);
+            int g0 = (lane & ~3);
+            int q0 = FERRUM_SHFL(q, g0 + 0);
+            int q1 = FERRUM_SHFL(q, g0 + 1);
+            int q2 = FERRUM_SHFL(q, g0 + 2);
+            int q3 = FERRUM_SHFL(q, g0 + 3);
+            if ((lane & 3) == 0) {
+                out_q[q_base + bi].qs[lane >> 2] =
+                    (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+            }
+            if (lane == 0) {
+                out_q[q_base + bi].d = d;
+                out_q[q_base + bi].s = d * (float)qsum;
+            }
+        }
     }
 }
 
@@ -9109,6 +9294,12 @@ fn phase_b_moe_on() -> bool {
     *ON.get_or_init(|| std::env::var("FERRUM_PHASE_B_MOE").ok().as_deref() == Some("1"))
 }
 
+#[inline]
+pub fn phase_c_dn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_enabled_default_true("FERRUM_PHASE_C_DN"))
+}
+
 fn gpt2_byte_to_unicode_inv() -> [i16; 512] {
     let mut inv = [-1i16; 512];
     let mut present = [false; 256];
@@ -9734,6 +9925,10 @@ struct Kernels {
     moe_down_grp_lds_q4_k: *mut core::ffi::c_void,
     moe_down_grp_lds_q5_k: *mut core::ffi::c_void,
     moe_down_grp_lds_q6_k: *mut core::ffi::c_void,
+    moe_down_lds_iq4_xs: *mut core::ffi::c_void,
+    moe_down_lds_q4_k: *mut core::ffi::c_void,
+    moe_down_lds_q5_k: *mut core::ffi::c_void,
+    moe_down_lds_q6_k: *mut core::ffi::c_void,
     shexp_gu_swiglu_q8_0: *mut core::ffi::c_void,
     shexp_swiglu_dot: *mut core::ffi::c_void,
     moe_combine_shexp: *mut core::ffi::c_void,
@@ -9751,8 +9946,10 @@ struct Kernels {
     deltanet_conv_silu: *mut core::ffi::c_void,
     deltanet_l2norm_qk: *mut core::ffi::c_void,
     deltanet_ba_prep: *mut core::ffi::c_void,
+    deltanet_prep_fused: *mut core::ffi::c_void,
     deltanet_step: *mut core::ffi::c_void,
     ssm_norm_gate: *mut core::ffi::c_void,
+    ssm_norm_gate_q8_1: *mut core::ffi::c_void,
     qkv_prep_imrope_kv: *mut core::ffi::c_void,
     qkv_prep_std_kv: *mut core::ffi::c_void,
     rms_norm_residual_add: *mut core::ffi::c_void,
@@ -10382,6 +10579,10 @@ impl GpuStreamPlan {
             moe_down_grp_lds_q4_k: get_k("moe_down_grp_lds_q4_k")?,
             moe_down_grp_lds_q5_k: get_k("moe_down_grp_lds_q5_k")?,
             moe_down_grp_lds_q6_k: get_k("moe_down_grp_lds_q6_k")?,
+            moe_down_lds_iq4_xs: get_k("moe_down_lds_iq4_xs")?,
+            moe_down_lds_q4_k: get_k("moe_down_lds_q4_k")?,
+            moe_down_lds_q5_k: get_k("moe_down_lds_q5_k")?,
+            moe_down_lds_q6_k: get_k("moe_down_lds_q6_k")?,
             shexp_gu_swiglu_q8_0: get_k("moe_shexp_gu_swiglu_q8_0")?,
             shexp_swiglu_dot: get_k("shexp_swiglu_dot")?,
             moe_combine_shexp: get_k("moe_combine_shexp")?,
@@ -10399,8 +10600,10 @@ impl GpuStreamPlan {
             deltanet_conv_silu: get_k("deltanet_conv_silu_k")?,
             deltanet_l2norm_qk: get_k("deltanet_l2norm_qk_k")?,
             deltanet_ba_prep: get_k("deltanet_ba_prep_k")?,
+            deltanet_prep_fused: get_k("deltanet_prep_fused_k")?,
             deltanet_step: get_k("gated_deltanet_step_vgpr")?,
             ssm_norm_gate: get_k("ssm_norm_gate_k")?,
+            ssm_norm_gate_q8_1: get_k("ssm_norm_gate_q8_1_k")?,
             qkv_prep_imrope_kv: get_k("qkv_prep_imrope_kv_k")?,
             qkv_prep_std_kv: get_k("qkv_prep_std_kv_k")?,
             rms_norm_residual_add: get_k("rms_norm_residual_add_k")?,
@@ -11807,6 +12010,18 @@ impl GpuStreamPlan {
             }
         }
         let _ = rocm.raw_stream_sync();
+    }
+
+    pub fn read_slot_h_trunk(&self, rocm: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
+        let Some(sl) = self.slots.get(sid) else { return false };
+        if sl.h_trunk_ptr.is_null() || out.len() != self.hc_dim || self.hc_dim == 0 {
+            return false;
+        }
+        let _g = self.mu.lock().unwrap();
+        rocm.set_device_active();
+        let rc = unsafe { rocm.raw_d2h_async(out.as_mut_ptr() as *mut _, sl.h_trunk_ptr, self.hc_dim * 4) };
+        let _ = rocm.raw_stream_sync();
+        rc == 0
     }
 
     pub fn restore_slot_recurrent_from_host(&self, rocm: &dyn StreamGpuDevice, slot: &crate::kv_cache::Slot) {
@@ -14172,59 +14387,103 @@ impl GpuStreamPlan {
         let s0_c = if !snap0.is_null() { (snap0 as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { std::ptr::null_mut() };
         let s1_c = if !snap1.is_null() { (snap1 as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { std::ptr::null_mut() };
         let sr_c = if !snap_ring.is_null() { (snap_ring as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { std::ptr::null_mut() };
-        {
+        let use_fused_dn = phase_c_dn_on();
+        let can_fused_prep = use_fused_dn
+            && hd > 0
+            && hd <= 256
+            && cfg.ssm_conv_kernel >= 1
+            && cfg.ssm_conv_kernel <= 8
+            && conv_dim == (2 * nk + nv) * hd;
+        if can_fused_prep {
             let mut mp = self.sc.dn_mixed;
             let mut cw = wconv.ptr;
             let mut st = lkv.conv_ptr;
             let mut sn0 = s0_c;
             let mut sn1 = s1_c;
             let mut co = self.sc.dn_conv;
+            let mut bp = self.sc.dn_ba;
+            let mut sap = rl.dn_ssm_a;
+            let mut sdtp = rl.dn_ssm_dt_bias;
+            let mut dp = self.sc.dn_decay;
+            let mut bep = self.sc.dn_beta;
             let mut ms = mixed_stride as i32;
             let mut cd = conv_dim as i32;
             let mut ks = cfg.ssm_conv_kernel as i32;
+            let mut nki = nk as i32;
+            let mut nvi = nv as i32;
+            let mut hdi = hd as i32;
             let mut bc = b_cnt as i32;
             let mut s0b = snap0_b;
             let mut s1b = snap1_b;
             let mut srp = sr_c;
             let mut srs = snap_ring_stride;
             let mut srn = snap_ring_n;
-            let mut ps: [*mut core::ffi::c_void; 15] = [
+            let mut ps: [*mut core::ffi::c_void; 23] = [
                 &mut mp as *mut _ as *mut _, &mut cw as *mut _ as *mut _, &mut st as *mut _ as *mut _,
                 &mut sn0 as *mut _ as *mut _, &mut sn1 as *mut _ as *mut _, &mut co as *mut _ as *mut _,
+                &mut bp as *mut _ as *mut _, &mut sap as *mut _ as *mut _, &mut sdtp as *mut _ as *mut _,
+                &mut dp as *mut _ as *mut _, &mut bep as *mut _ as *mut _,
                 &mut ms as *mut _ as *mut _, &mut cd as *mut _ as *mut _, &mut ks as *mut _ as *mut _,
+                &mut nki as *mut _ as *mut _, &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _,
                 &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _, &mut s1b as *mut _ as *mut _,
                 &mut srp as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
             ];
-            let _ = rocm.raw_launch(self.k.deltanet_conv_silu, ((conv_dim as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
-        }
-        {
-            let mut co = self.sc.dn_conv;
-            let mut cd = conv_dim as i32;
-            let mut nki = nk as i32;
-            let mut hdi = hd as i32;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 5] = [
-                &mut co as *mut _ as *mut _, &mut cd as *mut _ as *mut _,
-                &mut nki as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
-            ];
-            let _ = rocm.raw_launch(self.k.deltanet_l2norm_qk, (2 * nk) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
-        }
-        {
-            let sa = rl.dn_ssm_a;
-            let sdt = rl.dn_ssm_dt_bias;
-            let mut bp = self.sc.dn_ba;
-            let mut sap = sa;
-            let mut sdtp = sdt;
-            let mut dp = self.sc.dn_decay;
-            let mut bep = self.sc.dn_beta;
-            let mut nvi = nv as i32;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 7] = [
-                &mut bp as *mut _ as *mut _, &mut sap as *mut _ as *mut _, &mut sdtp as *mut _ as *mut _,
-                &mut dp as *mut _ as *mut _, &mut bep as *mut _ as *mut _,
-                &mut nvi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
-            ];
-            let _ = rocm.raw_launch(self.k.deltanet_ba_prep, b_cnt as u32, 1, 1, ((nv as u32) + 31) & !31, 1, 1, 0, &mut ps);
+            let _ = rocm.raw_launch(self.k.deltanet_prep_fused, (2 * nk + nv + 1) as u32, 1, 1, 32, 1, 1, 0, &mut ps);
+        } else {
+            {
+                let mut mp = self.sc.dn_mixed;
+                let mut cw = wconv.ptr;
+                let mut st = lkv.conv_ptr;
+                let mut sn0 = s0_c;
+                let mut sn1 = s1_c;
+                let mut co = self.sc.dn_conv;
+                let mut ms = mixed_stride as i32;
+                let mut cd = conv_dim as i32;
+                let mut ks = cfg.ssm_conv_kernel as i32;
+                let mut bc = b_cnt as i32;
+                let mut s0b = snap0_b;
+                let mut s1b = snap1_b;
+                let mut srp = sr_c;
+                let mut srs = snap_ring_stride;
+                let mut srn = snap_ring_n;
+                let mut ps: [*mut core::ffi::c_void; 15] = [
+                    &mut mp as *mut _ as *mut _, &mut cw as *mut _ as *mut _, &mut st as *mut _ as *mut _,
+                    &mut sn0 as *mut _ as *mut _, &mut sn1 as *mut _ as *mut _, &mut co as *mut _ as *mut _,
+                    &mut ms as *mut _ as *mut _, &mut cd as *mut _ as *mut _, &mut ks as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _, &mut s1b as *mut _ as *mut _,
+                    &mut srp as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.deltanet_conv_silu, ((conv_dim as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+            }
+            {
+                let mut co = self.sc.dn_conv;
+                let mut cd = conv_dim as i32;
+                let mut nki = nk as i32;
+                let mut hdi = hd as i32;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 5] = [
+                    &mut co as *mut _ as *mut _, &mut cd as *mut _ as *mut _,
+                    &mut nki as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.deltanet_l2norm_qk, (2 * nk) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            }
+            {
+                let sa = rl.dn_ssm_a;
+                let sdt = rl.dn_ssm_dt_bias;
+                let mut bp = self.sc.dn_ba;
+                let mut sap = sa;
+                let mut sdtp = sdt;
+                let mut dp = self.sc.dn_decay;
+                let mut bep = self.sc.dn_beta;
+                let mut nvi = nv as i32;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 7] = [
+                    &mut bp as *mut _ as *mut _, &mut sap as *mut _ as *mut _, &mut sdtp as *mut _ as *mut _,
+                    &mut dp as *mut _ as *mut _, &mut bep as *mut _ as *mut _,
+                    &mut nvi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.deltanet_ba_prep, b_cnt as u32, 1, 1, ((nv as u32) + 31) & !31, 1, 1, 0, &mut ps);
+            }
         }
         let s0_s = if !snap0.is_null() { (snap0 as *mut u8).add(lkv.snap_ssm_off) as *mut _ } else { std::ptr::null_mut() };
         let s1_s = if !snap1.is_null() { (snap1 as *mut u8).add(lkv.snap_ssm_off) as *mut _ } else { std::ptr::null_mut() };
@@ -14258,27 +14517,50 @@ impl GpuStreamPlan {
             ];
             let _ = rocm.raw_launch(self.k.deltanet_step, nv as u32, ((hd + 7) / 8) as u32, 1, 256, 1, 1, 0, &mut ps);
         }
-        {
+        if use_fused_dn && hd > 0 && hd % 32 == 0 {
             let nw = rl.dn_ssm_norm;
             let mut core_p = self.sc.dn_core;
             let mut mp = self.sc.dn_mixed;
             let mut nwp = nw;
             let mut op = self.sc.dn_norm;
+            let mut oqp = self.sc.dn_norm_q;
             let mut ms = mixed_stride as i32;
             let mut zoff = conv_dim as i32;
             let mut nvi = nv as i32;
             let mut hdi = hd as i32;
             let mut ep = cfg.rms_eps;
             let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 10] = [
+            let mut ps: [*mut core::ffi::c_void; 11] = [
                 &mut core_p as *mut _ as *mut _, &mut mp as *mut _ as *mut _, &mut nwp as *mut _ as *mut _,
-                &mut op as *mut _ as *mut _, &mut ms as *mut _ as *mut _, &mut zoff as *mut _ as *mut _,
+                &mut op as *mut _ as *mut _, &mut oqp as *mut _ as *mut _,
+                &mut ms as *mut _ as *mut _, &mut zoff as *mut _ as *mut _,
                 &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
                 &mut bc as *mut _ as *mut _,
             ];
-            let _ = rocm.raw_launch(self.k.ssm_norm_gate, nv as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            let _ = rocm.raw_launch(self.k.ssm_norm_gate_q8_1, nv as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+        } else {
+            {
+                let nw = rl.dn_ssm_norm;
+                let mut core_p = self.sc.dn_core;
+                let mut mp = self.sc.dn_mixed;
+                let mut nwp = nw;
+                let mut op = self.sc.dn_norm;
+                let mut ms = mixed_stride as i32;
+                let mut zoff = conv_dim as i32;
+                let mut nvi = nv as i32;
+                let mut hdi = hd as i32;
+                let mut ep = cfg.rms_eps;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 10] = [
+                    &mut core_p as *mut _ as *mut _, &mut mp as *mut _ as *mut _, &mut nwp as *mut _ as *mut _,
+                    &mut op as *mut _ as *mut _, &mut ms as *mut _ as *mut _, &mut zoff as *mut _ as *mut _,
+                    &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.ssm_norm_gate, nv as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            }
+            self.launch_quant(rocm, self.sc.dn_norm, self.sc.dn_norm_q, b_cnt * v_dim);
         }
-        self.launch_quant(rocm, self.sc.dn_norm, self.sc.dn_norm_q, b_cnt * v_dim);
         self.launch_gemm(rocm, wout, self.sc.dn_norm, self.sc.dn_norm_q, self.sc.block_out, b_cnt, cfg.n_embd);
     }
 
@@ -14511,16 +14793,32 @@ impl GpuStreamPlan {
                     let _ = rocm.raw_launch(gu_fn, ((ff as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
                 }
             }
-            let (dn_fn, dn_q8) = match wd.qtype {
-                GgmlType::IQ4XS => (self.k.moe_down_iq4_xs, true),
-                GgmlType::Q4K => (self.k.moe_down_q4_k, true),
-                GgmlType::Q5K => (self.k.moe_down_q5_k, true),
-                GgmlType::Q6K => (self.k.moe_down_q6_k, true),
-                qt if qt.is_generic() && wd.cols % 256 == 0 => {
-                    (self.k.moe_down_gen[gen_index(qt).unwrap()], true)
-                }
-                qt if qt.is_generic() => panic!("generic MoE down requires cols%256==0, got {:?} cols={}", qt, wd.cols),
-                _ => (self.k.moe_down_f32, false),
+            let use_b1_down_lds = phase_b_moe_on()
+                && b_cnt == 1
+                && wd.cols <= 1024
+                && wd.cols % 256 == 0
+                && matches!(wd.qtype, GgmlType::IQ4XS | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K);
+            let (dn_fn, dn_q8, dn_gx, dn_bx) = if use_b1_down_lds {
+                let f = match wd.qtype {
+                    GgmlType::IQ4XS => self.k.moe_down_lds_iq4_xs,
+                    GgmlType::Q4K => self.k.moe_down_lds_q4_k,
+                    GgmlType::Q5K => self.k.moe_down_lds_q5_k,
+                    _ => self.k.moe_down_lds_q6_k,
+                };
+                (f, true, ((wd.rows as u32) + 31) / 32, 256u32)
+            } else {
+                let (f, q8) = match wd.qtype {
+                    GgmlType::IQ4XS => (self.k.moe_down_iq4_xs, true),
+                    GgmlType::Q4K => (self.k.moe_down_q4_k, true),
+                    GgmlType::Q5K => (self.k.moe_down_q5_k, true),
+                    GgmlType::Q6K => (self.k.moe_down_q6_k, true),
+                    qt if qt.is_generic() && wd.cols % 256 == 0 => {
+                        (self.k.moe_down_gen[gen_index(qt).unwrap()], true)
+                    }
+                    qt if qt.is_generic() => panic!("generic MoE down requires cols%256==0, got {:?} cols={}", qt, wd.cols),
+                    _ => (self.k.moe_down_f32, false),
+                };
+                (f, q8, ((wd.rows as u32) + 3) / 4, 128u32)
             };
             if dn_q8 {
                 self.launch_quant(rocm, self.sc.moe_h, self.sc.moe_hq, b_cnt * top_k * ff);
@@ -14542,7 +14840,7 @@ impl GpuStreamPlan {
                         &mut eid as *mut _ as *mut _, &mut out as *mut _ as *mut _,
                         &mut c as *mut _ as *mut _, &mut r as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
                     ];
-                    let _ = rocm.raw_launch(dn_fn, ((wd.rows as u32) + 3) / 4, top_k as u32, b_cnt as u32, 128, 1, 1, 0, &mut ps);
+                    let _ = rocm.raw_launch(dn_fn, dn_gx, top_k as u32, b_cnt as u32, dn_bx, 1, 1, 0, &mut ps);
                 } else {
                     let mut ps: [*mut core::ffi::c_void; 7] = [
                         &mut dp as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut eid as *mut _ as *mut _,
@@ -16686,6 +16984,19 @@ impl DualStreamPlan {
                 p.stage0.restore_gpu_snap_unlocked(dev0, sid, snap_idx);
                 p.stage1.restore_gpu_snap_unlocked(dev1, sid, snap_idx);
             }
+        }
+    }
+
+    pub fn read_slot_h_trunk(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        sid: usize,
+        out: &mut [f32],
+    ) -> bool {
+        match self {
+            Self::Tp2(t) => t.read_slot_h_trunk(dev0, sid, out),
+            Self::Pp2(p) => p.stage1.read_slot_h_trunk(dev1, sid, out),
         }
     }
 
@@ -19466,6 +19777,11 @@ impl Tp2StreamPlan {
         }
     }
 
+    pub fn read_slot_h_trunk(&self, dev0: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
+        let _g = self.mu.lock().unwrap();
+        self.ranks[0].read_slot_h_trunk(dev0, sid, out)
+    }
+
     fn restore_slot_recurrent_from_host(
         &self,
         dev0: &dyn StreamGpuDevice,
@@ -20325,6 +20641,11 @@ impl PpNStreamPlan {
         for (i, s) in self.stages.iter().enumerate() {
             s.restore_gpu_snap_unlocked(devs[i], sid, snap_idx);
         }
+    }
+
+    pub fn read_slot_h_trunk(&self, devs: &[&dyn StreamGpuDevice], sid: usize, out: &mut [f32]) -> bool {
+        let last = self.stages.len() - 1;
+        self.stages[last].read_slot_h_trunk(devs[last], sid, out)
     }
 
     pub fn set_last_h_from_batch(&self, devs: &[&dyn StreamGpuDevice], sid: usize, batch_idx: usize) {
@@ -27994,6 +28315,236 @@ mod tests {
             let _ = std::fs::remove_file(&real_path);
         }
 
+        dev.module_unload(module);
+    }
+
+    #[test]
+    fn v019_phase_c_deltanet_fused_kernels_parity() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let get = |n: &str| dev.module_get_fn(module, n).unwrap();
+        let (nk, nv, hd, ks) = (4usize, 8usize, 64usize, 4usize);
+        let hist = ks - 1;
+        let conv_dim = (2 * nk + nv) * hd;
+        let v_dim = nv * hd;
+        let mixed_stride = conv_dim + v_dim;
+        let mut rng = 0x1357_9bdfu32;
+        let mut next_f = |scale: f32| -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng >> 16) as f32 / 32768.0 - 1.0) * scale
+        };
+        let cw: Vec<f32> = (0..conv_dim * ks).map(|_| next_f(0.4)).collect();
+        let st_init: Vec<f32> = (0..conv_dim * hist).map(|_| next_f(0.5)).collect();
+        let ssm_a: Vec<f32> = (0..nv).map(|_| -0.2 - next_f(0.1).abs()).collect();
+        let ssm_dt: Vec<f32> = (0..nv).map(|_| next_f(0.3)).collect();
+        let norm_w: Vec<f32> = (0..hd).map(|_| 0.8 + next_f(0.2)).collect();
+        let snap_stride = conv_dim * hist;
+        let max_err = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        unsafe {
+            let alloc_copy_f = |v: &[f32]| -> *mut core::ffi::c_void {
+                let p = dev.raw_alloc_dev(v.len() * 4).unwrap();
+                assert_eq!(dev.raw_h2d_async(p, v.as_ptr() as *const _, v.len() * 4), 0);
+                p
+            };
+            let d_cw = alloc_copy_f(&cw);
+            let d_sa = alloc_copy_f(&ssm_a);
+            let d_sdt = alloc_copy_f(&ssm_dt);
+            let d_nw = alloc_copy_f(&norm_w);
+            for (b_cnt, snap_n) in [(1usize, 0i32), (3usize, -2i32), (4usize, 3i32)] {
+                let mixed: Vec<f32> = (0..b_cnt * mixed_stride).map(|_| next_f(0.8)).collect();
+                let ba: Vec<f32> = (0..b_cnt * nv * 2).map(|_| next_f(0.7)).collect();
+                let core_out: Vec<f32> = (0..b_cnt * v_dim).map(|_| next_f(0.9)).collect();
+                let d_mixed = alloc_copy_f(&mixed);
+                let d_ba = alloc_copy_f(&ba);
+                let d_core = alloc_copy_f(&core_out);
+                let d_st0 = alloc_copy_f(&st_init);
+                let d_st1 = alloc_copy_f(&st_init);
+                let ring_slots = if snap_n > 0 { snap_n as usize } else { 1 };
+                let (h_sn0_a, d_sn0_a) = dev.raw_alloc_mapped(snap_stride * 4).unwrap();
+                let (h_sn0_b, d_sn0_b) = dev.raw_alloc_mapped(snap_stride * 4).unwrap();
+                let (h_sn1_a, d_sn1_a) = dev.raw_alloc_mapped(snap_stride * 4).unwrap();
+                let (h_sn1_b, d_sn1_b) = dev.raw_alloc_mapped(snap_stride * 4).unwrap();
+                let (h_sr_a, d_sr_a) = dev.raw_alloc_mapped(ring_slots * snap_stride * 4).unwrap();
+                let (h_sr_b, d_sr_b) = dev.raw_alloc_mapped(ring_slots * snap_stride * 4).unwrap();
+                std::ptr::write_bytes(h_sn0_a as *mut u8, 0, snap_stride * 4);
+                std::ptr::write_bytes(h_sn0_b as *mut u8, 0, snap_stride * 4);
+                std::ptr::write_bytes(h_sn1_a as *mut u8, 0, snap_stride * 4);
+                std::ptr::write_bytes(h_sn1_b as *mut u8, 0, snap_stride * 4);
+                std::ptr::write_bytes(h_sr_a as *mut u8, 0, ring_slots * snap_stride * 4);
+                std::ptr::write_bytes(h_sr_b as *mut u8, 0, ring_slots * snap_stride * 4);
+                let (h_co0, d_co0) = dev.raw_alloc_mapped(b_cnt * conv_dim * 4).unwrap();
+                let (h_co1, d_co1) = dev.raw_alloc_mapped(b_cnt * conv_dim * 4).unwrap();
+                let (h_dec0, d_dec0) = dev.raw_alloc_mapped(b_cnt * nv * 4).unwrap();
+                let (h_dec1, d_dec1) = dev.raw_alloc_mapped(b_cnt * nv * 4).unwrap();
+                let (h_bet0, d_bet0) = dev.raw_alloc_mapped(b_cnt * nv * 4).unwrap();
+                let (h_bet1, d_bet1) = dev.raw_alloc_mapped(b_cnt * nv * 4).unwrap();
+                let (mut ms, mut cd, mut ksi, mut nki, mut nvi, mut hdi, mut bc) =
+                    (mixed_stride as i32, conv_dim as i32, ks as i32, nk as i32, nv as i32, hd as i32, b_cnt as i32);
+                let (mut s0b, mut s1b, mut srs, mut srn) =
+                    (0i32, if b_cnt >= 2 { 1i32 } else { -1i32 }, snap_stride as i32, snap_n);
+                let (mut p_mp, mut p_cw, mut p_st0, mut p_st1) = (d_mixed, d_cw, d_st0, d_st1);
+                let (mut p_s0a, mut p_s1a, mut p_sra, mut p_co0) = (d_sn0_a, d_sn1_a, d_sr_a, d_co0);
+                let mut ps_conv: [*mut core::ffi::c_void; 15] = [
+                    &mut p_mp as *mut _ as *mut _, &mut p_cw as *mut _ as *mut _, &mut p_st0 as *mut _ as *mut _,
+                    &mut p_s0a as *mut _ as *mut _, &mut p_s1a as *mut _ as *mut _, &mut p_co0 as *mut _ as *mut _,
+                    &mut ms as *mut _ as *mut _, &mut cd as *mut _ as *mut _, &mut ksi as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _, &mut s1b as *mut _ as *mut _,
+                    &mut p_sra as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("deltanet_conv_silu_k"), ((conv_dim as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps_conv), 0);
+                let mut ps_l2: [*mut core::ffi::c_void; 5] = [
+                    &mut p_co0 as *mut _ as *mut _, &mut cd as *mut _ as *mut _,
+                    &mut nki as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("deltanet_l2norm_qk_k"), (2 * nk) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps_l2), 0);
+                let (mut p_ba, mut p_sa, mut p_sdt, mut p_dec0, mut p_bet0) = (d_ba, d_sa, d_sdt, d_dec0, d_bet0);
+                let mut ps_ba: [*mut core::ffi::c_void; 7] = [
+                    &mut p_ba as *mut _ as *mut _, &mut p_sa as *mut _ as *mut _, &mut p_sdt as *mut _ as *mut _,
+                    &mut p_dec0 as *mut _ as *mut _, &mut p_bet0 as *mut _ as *mut _,
+                    &mut nvi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("deltanet_ba_prep_k"), b_cnt as u32, 1, 1, 32, 1, 1, 0, &mut ps_ba), 0);
+                let (mut p_s0b, mut p_s1b, mut p_srb, mut p_co1, mut p_dec1, mut p_bet1) =
+                    (d_sn0_b, d_sn1_b, d_sr_b, d_co1, d_dec1, d_bet1);
+                let mut ps_fused: [*mut core::ffi::c_void; 23] = [
+                    &mut p_mp as *mut _ as *mut _, &mut p_cw as *mut _ as *mut _, &mut p_st1 as *mut _ as *mut _,
+                    &mut p_s0b as *mut _ as *mut _, &mut p_s1b as *mut _ as *mut _, &mut p_co1 as *mut _ as *mut _,
+                    &mut p_ba as *mut _ as *mut _, &mut p_sa as *mut _ as *mut _, &mut p_sdt as *mut _ as *mut _,
+                    &mut p_dec1 as *mut _ as *mut _, &mut p_bet1 as *mut _ as *mut _,
+                    &mut ms as *mut _ as *mut _, &mut cd as *mut _ as *mut _, &mut ksi as *mut _ as *mut _,
+                    &mut nki as *mut _ as *mut _, &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _, &mut s1b as *mut _ as *mut _,
+                    &mut p_srb as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("deltanet_prep_fused_k"), (2 * nk + nv + 1) as u32, 1, 1, 32, 1, 1, 0, &mut ps_fused), 0);
+                // Post-scan gated RMSNorm + Q8_1 parity
+                let (h_on0, d_on0) = dev.raw_alloc_mapped(b_cnt * v_dim * 4).unwrap();
+                let (h_on1, d_on1) = dev.raw_alloc_mapped(b_cnt * v_dim * 4).unwrap();
+                let q_bytes = b_cnt * (v_dim / 32) * 40;
+                let (h_oq0, d_oq0) = dev.raw_alloc_mapped(q_bytes).unwrap();
+                let (h_oq1, d_oq1) = dev.raw_alloc_mapped(q_bytes).unwrap();
+                let (mut p_core, mut p_nw, mut p_on0, mut p_on1, mut p_oq0, mut p_oq1) =
+                    (d_core, d_nw, d_on0, d_on1, d_oq0, d_oq1);
+                let (mut zoff, mut eps, mut tb) = (conv_dim as i32, 1e-6f32, (b_cnt * v_dim / 32) as i32);
+                let mut ps_ng: [*mut core::ffi::c_void; 10] = [
+                    &mut p_core as *mut _ as *mut _, &mut p_mp as *mut _ as *mut _, &mut p_nw as *mut _ as *mut _,
+                    &mut p_on0 as *mut _ as *mut _, &mut ms as *mut _ as *mut _, &mut zoff as *mut _ as *mut _,
+                    &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut eps as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("ssm_norm_gate_k"), nv as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps_ng), 0);
+                let mut ps_q: [*mut core::ffi::c_void; 3] = [
+                    &mut p_on0 as *mut _ as *mut _, &mut p_oq0 as *mut _ as *mut _, &mut tb as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("quantize_q8_1"), ((tb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut ps_q), 0);
+                let mut ps_ngq: [*mut core::ffi::c_void; 11] = [
+                    &mut p_core as *mut _ as *mut _, &mut p_mp as *mut _ as *mut _, &mut p_nw as *mut _ as *mut _,
+                    &mut p_on1 as *mut _ as *mut _, &mut p_oq1 as *mut _ as *mut _,
+                    &mut ms as *mut _ as *mut _, &mut zoff as *mut _ as *mut _,
+                    &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut eps as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _,
+                ];
+                assert_eq!(dev.raw_launch(get("ssm_norm_gate_q8_1_k"), nv as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps_ngq), 0);
+                dev.raw_stream_sync().unwrap();
+                let mut st0_out = vec![0.0f32; conv_dim * hist];
+                let mut st1_out = vec![0.0f32; conv_dim * hist];
+                assert_eq!(dev.raw_d2h_async(st0_out.as_mut_ptr() as *mut _, d_st0, st0_out.len() * 4), 0);
+                assert_eq!(dev.raw_d2h_async(st1_out.as_mut_ptr() as *mut _, d_st1, st1_out.len() * 4), 0);
+                dev.raw_stream_sync().unwrap();
+                assert!(max_err(std::slice::from_raw_parts(h_co0 as *const f32, b_cnt * conv_dim), std::slice::from_raw_parts(h_co1 as *const f32, b_cnt * conv_dim)) < 1e-6);
+                assert!(max_err(&st0_out, &st1_out) < 1e-6);
+                assert!(max_err(std::slice::from_raw_parts(h_sn0_a as *const f32, snap_stride), std::slice::from_raw_parts(h_sn0_b as *const f32, snap_stride)) < 1e-6);
+                assert!(max_err(std::slice::from_raw_parts(h_sn1_a as *const f32, snap_stride), std::slice::from_raw_parts(h_sn1_b as *const f32, snap_stride)) < 1e-6);
+                assert!(max_err(std::slice::from_raw_parts(h_sr_a as *const f32, ring_slots * snap_stride), std::slice::from_raw_parts(h_sr_b as *const f32, ring_slots * snap_stride)) < 1e-6);
+                assert!(max_err(std::slice::from_raw_parts(h_dec0 as *const f32, b_cnt * nv), std::slice::from_raw_parts(h_dec1 as *const f32, b_cnt * nv)) < 1e-6);
+                assert!(max_err(std::slice::from_raw_parts(h_bet0 as *const f32, b_cnt * nv), std::slice::from_raw_parts(h_bet1 as *const f32, b_cnt * nv)) < 1e-6);
+                assert!(max_err(std::slice::from_raw_parts(h_on0 as *const f32, b_cnt * v_dim), std::slice::from_raw_parts(h_on1 as *const f32, b_cnt * v_dim)) < 1e-6);
+                assert_eq!(std::slice::from_raw_parts(h_oq0 as *const u8, q_bytes), std::slice::from_raw_parts(h_oq1 as *const u8, q_bytes));
+                for p in [h_sn0_a, h_sn0_b, h_sn1_a, h_sn1_b, h_sr_a, h_sr_b, h_co0, h_co1, h_dec0, h_dec1, h_bet0, h_bet1, h_on0, h_on1, h_oq0, h_oq1] { dev.raw_free_host(p); }
+                for p in [d_mixed, d_ba, d_core, d_st0, d_st1] { dev.raw_free_dev(p); }
+            }
+            for p in [d_cw, d_sa, d_sdt, d_nw] { dev.raw_free_dev(p); }
+        }
+        dev.module_unload(module);
+    }
+
+    #[test]
+    fn v019_moe_b1_lds_down_parity() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        dev.set_device_active();
+        let module = match dev.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let get = |n: &str| dev.module_get_fn(module, n).unwrap();
+        let (n_exp, top_k, cols, rows) = (16usize, 8usize, 512usize, 133usize);
+        let mut rng = 0x2468_ace1u32;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as u8
+        };
+        let nb256 = cols / 256;
+        let nb32 = cols / 32;
+        let mut w_raw = vec![0u8; n_exp * rows * nb256 * 136];
+        for blk in w_raw.chunks_mut(136) {
+            let d = crate::quant::f32_to_f16(0.02);
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            for b in blk[2..].iter_mut() { *b = next_u8(); }
+        }
+        let mut hq = vec![0u8; top_k * nb32 * 40];
+        for blk in hq.chunks_mut(40) {
+            blk[0..4].copy_from_slice(&0.04f32.to_le_bytes());
+            blk[4..8].copy_from_slice(&1.2f32.to_le_bytes());
+            for b in blk[8..].iter_mut() { *b = next_u8(); }
+        }
+        let eids: [i32; 8] = [0, 3, 7, 1, 15, 2, 11, 5];
+        unsafe {
+            let d_w = dev.raw_alloc_dev(w_raw.len()).unwrap();
+            let d_hq = dev.raw_alloc_dev(hq.len()).unwrap();
+            let d_eids = dev.raw_alloc_dev(eids.len() * 4).unwrap();
+            assert_eq!(dev.raw_h2d_async(d_w, w_raw.as_ptr() as *const _, w_raw.len()), 0);
+            assert_eq!(dev.raw_h2d_async(d_hq, hq.as_ptr() as *const _, hq.len()), 0);
+            assert_eq!(dev.raw_h2d_async(d_eids, eids.as_ptr() as *const _, eids.len() * 4), 0);
+            let (h_o0, d_o0) = dev.raw_alloc_mapped(top_k * rows * 4).unwrap();
+            let (h_o1, d_o1) = dev.raw_alloc_mapped(top_k * rows * 4).unwrap();
+            let mut null_p: *mut core::ffi::c_void = std::ptr::null_mut();
+            let (mut pw, mut phq, mut pe, mut po0, mut po1) = (d_w, d_hq, d_eids, d_o0, d_o1);
+            let (mut ci, mut ri, mut tk) = (cols as i32, rows as i32, top_k as i32);
+            let mut p0: [*mut core::ffi::c_void; 9] = [
+                &mut pw as *mut _ as *mut _, &mut null_p as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                &mut phq as *mut _ as *mut _, &mut pe as *mut _ as *mut _, &mut po0 as *mut _ as *mut _,
+                &mut ci as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+            ];
+            let mut p1: [*mut core::ffi::c_void; 9] = [
+                &mut pw as *mut _ as *mut _, &mut null_p as *mut _ as *mut _, &mut null_p as *mut _ as *mut _,
+                &mut phq as *mut _ as *mut _, &mut pe as *mut _ as *mut _, &mut po1 as *mut _ as *mut _,
+                &mut ci as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut tk as *mut _ as *mut _,
+            ];
+            assert_eq!(dev.raw_launch(get("moe_down_iq4_xs"), ((rows + 3) / 4) as u32, top_k as u32, 1, 128, 1, 1, 0, &mut p0), 0);
+            assert_eq!(dev.raw_launch(get("moe_down_lds_iq4_xs"), ((rows + 31) / 32) as u32, top_k as u32, 1, 256, 1, 1, 0, &mut p1), 0);
+            dev.raw_stream_sync().unwrap();
+            let a = std::slice::from_raw_parts(h_o0 as *const f32, top_k * rows);
+            let b = std::slice::from_raw_parts(h_o1 as *const f32, top_k * rows);
+            let ma = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(ma < 1e-5, "moe_down_lds_iq4_xs maxAbs={ma:.3e}");
+            dev.raw_free_host(h_o0);
+            dev.raw_free_host(h_o1);
+            dev.raw_free_dev(d_w);
+            dev.raw_free_dev(d_hq);
+            dev.raw_free_dev(d_eids);
+        }
         dev.module_unload(module);
     }
 }

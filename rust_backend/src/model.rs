@@ -148,6 +148,7 @@ pub struct LoadOptions {
     pub spec_draft_p_min: f32,
     pub spec_ngram_fallback: bool,
     pub draft_model_path: Option<std::path::PathBuf>,
+    pub mtp_patch_path: Option<std::path::PathBuf>,
     pub vram_reserve_mb: u64,
     pub preserve_thinking: bool,
 }
@@ -169,6 +170,7 @@ impl Default for LoadOptions {
             spec_draft_p_min: 0.5,
             spec_ngram_fallback: false,
             draft_model_path: None,
+            mtp_patch_path: None,
             vram_reserve_mb: 512,
             preserve_thinking: true,
         }
@@ -669,6 +671,90 @@ pub fn compute_effective_vram_reserve_bytes(
     )
 }
 
+const SUFFIX_CACHE_SLOTS: usize = 2048;
+
+/// Lock-free 2,048-entry cross-turn trigram -> 2-token continuation cache for speculative drafting.
+/// Enables immediate 2-token drafts on cold code/JSON/tool-call prompts with zero heap locks.
+struct SuffixDraftCache {
+    keys: Box<[std::sync::atomic::AtomicU64]>,
+    vals: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+impl SuffixDraftCache {
+    fn new() -> Self {
+        let mut keys = Vec::with_capacity(SUFFIX_CACHE_SLOTS);
+        let mut vals = Vec::with_capacity(SUFFIX_CACHE_SLOTS);
+        for _ in 0..SUFFIX_CACHE_SLOTS {
+            keys.push(std::sync::atomic::AtomicU64::new(0));
+            vals.push(std::sync::atomic::AtomicU64::new(0));
+        }
+        Self {
+            keys: keys.into_boxed_slice(),
+            vals: vals.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn pack_key(t0: u32, t1: u32, t2: u32) -> (usize, u64) {
+        let key = ((t0 as u64) & 0x1F_FFFF)
+            | (((t1 as u64) & 0x1F_FFFF) << 21)
+            | (((t2 as u64) & 0x1F_FFFF) << 42)
+            | (1u64 << 63);
+        let slot = (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize & (SUFFIX_CACHE_SLOTS - 1);
+        (slot, key)
+    }
+
+    fn record_tokens(&self, toks: &[u32]) {
+        if toks.len() < 4 {
+            return;
+        }
+        for i in 0..=toks.len() - 4 {
+            let (slot, key) = Self::pack_key(toks[i], toks[i + 1], toks[i + 2]);
+            let n0 = toks[i + 3];
+            let n1 = toks.get(i + 4).copied().unwrap_or(u32::MAX);
+            let val = (n0 as u64) | ((n1 as u64) << 32);
+            self.keys[slot].store(key, std::sync::atomic::Ordering::Relaxed);
+            self.vals[slot].store(val, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn lookup(&self, t0: u32, t1: u32, t2: u32, max_draft: usize) -> Vec<u32> {
+        if max_draft == 0 {
+            return Vec::new();
+        }
+        let (slot, key) = Self::pack_key(t0, t1, t2);
+        let k_cur = self.keys[slot].load(std::sync::atomic::Ordering::Relaxed);
+        if k_cur != key {
+            return Vec::new();
+        }
+        let val = self.vals[slot].load(std::sync::atomic::Ordering::Relaxed);
+        let n0 = (val & 0xFFFF_FFFF) as u32;
+        let n1 = (val >> 32) as u32;
+        let mut out = Vec::with_capacity(max_draft.min(2));
+        if n0 != u32::MAX {
+            out.push(n0);
+            if max_draft >= 2 && n1 != u32::MAX {
+                out.push(n1);
+            }
+        }
+        out
+    }
+}
+
+fn is_mtp_patch_gguf(path: &Path) -> bool {
+    let Ok(g) = GgufModelFile::open(path) else {
+        return false;
+    };
+    if g.get_str("ferrum.patch_kind") == Some("mtp_patch")
+        || g.get_str("general.type") == Some("mtp_patch")
+    {
+        return true;
+    }
+    g.tensors.keys().any(|k| k.contains(".nextn."))
+        && !g.tensors.contains_key("fc.weight")
+        && !g.tensors.contains_key("token_embd.weight")
+}
+
 pub struct Model {
     pub gguf: Arc<GgufModelFile>,
     pub cfg: ModelConfig,
@@ -679,6 +765,7 @@ pub struct Model {
     gpu_bufs: HashMap<String, GpuTensorBuf>,
     f32_cache: HashMap<String, Vec<f32>>,
     ple_cache: Option<PleRowCache>,
+    suffix_cache: SuffixDraftCache,
     gpu_stream: Option<GpuStreamPlan>,
     dual_stream: Option<DualStreamPlan>,
     ppn_stream: Option<PpNStreamPlan>,
@@ -761,10 +848,37 @@ impl Model {
     pub fn load<P: AsRef<Path>>(
         path: P,
         engine: HybridEngine,
-        opts: LoadOptions,
+        mut opts: LoadOptions,
         alias: Option<String>,
     ) -> Result<Self, String> {
-        let gguf = Arc::new(GgufModelFile::open(&path)?);
+        let mut gguf_raw = GgufModelFile::open(&path)?;
+        let mut patch_to_apply: Option<std::path::PathBuf> = opts.mtp_patch_path.clone();
+        if patch_to_apply.is_none() {
+            if let Ok(env_p) = std::env::var("FERRUM_MTP_PATCH") {
+                if !env_p.trim().is_empty() {
+                    patch_to_apply = Some(std::path::PathBuf::from(env_p.trim()));
+                }
+            }
+        }
+        if patch_to_apply.is_none() {
+            if let Some(ref dp) = opts.draft_model_path {
+                if is_mtp_patch_gguf(dp) {
+                    patch_to_apply = Some(dp.clone());
+                    opts.draft_model_path = None;
+                    if opts.spec_type == SpecType::None {
+                        opts.spec_type = SpecType::DraftMtp;
+                    }
+                }
+            }
+        }
+        if let Some(ref pp) = patch_to_apply {
+            let n = gguf_raw.overlay_patch(pp)?;
+            eprintln!("ferrum: overlaid {} MTP patch tensor(s) from {}", n, pp.display());
+            if opts.spec_type == SpecType::None {
+                opts.spec_type = SpecType::DraftMtp;
+            }
+        }
+        let gguf = Arc::new(gguf_raw);
         let tok = Tokenizer::from_gguf(&gguf);
         let cfg = ModelConfig::from_gguf(&gguf, tok.vocab_size());
         let model_alias = alias
@@ -1104,6 +1218,7 @@ impl Model {
             gpu_bufs,
             f32_cache,
             ple_cache,
+            suffix_cache: SuffixDraftCache::new(),
             gpu_stream,
             dual_stream,
             ppn_stream,
@@ -2990,6 +3105,106 @@ impl Model {
         }
     }
 
+    pub fn dequant_output_row(&self, tok_id: u32, out: &mut [f32]) -> bool {
+        let ti = self.gguf.tensors.get("output.weight")
+            .or_else(|| self.gguf.tensors.get("token_embd.weight"));
+        let Some(ti) = ti else { return false };
+        let cols = ti.cols();
+        if (tok_id as usize) >= ti.rows() || out.len() < cols {
+            return false;
+        }
+        let rb = ti.qtype.row_bytes(cols);
+        let raw = self.gguf.tensor_bytes(ti);
+        dequantize_row(ti.qtype, &raw[tok_id as usize * rb..(tok_id as usize + 1) * rb], &mut out[..cols]);
+        true
+    }
+
+    /// Run trunk forward on `ctx_tokens` (GPU or CPU), pull `last_h_nextn` back if needed,
+    /// then execute MTP block `blk.{n_layers}` through `hc_combine` right before `nextn.hc_head_*`.
+    pub fn extract_mtp_post_block_res_hc(&self, slot: &mut Slot, ctx_tokens: &[u32], cur_tok: u32) -> Result<Vec<f32>, String> {
+        let c = &self.cfg;
+        if c.n_nextn_layers == 0 || ctx_tokens.is_empty() {
+            return Err("MTP layers unavailable or empty context".to_string());
+        }
+        let mtp_l = c.n_layers;
+        if mtp_l >= slot.layers.len() {
+            return Err("slot missing MTP layer state".to_string());
+        }
+        let pre = format!("blk.{}", mtp_l);
+        let eh_n = format!("{}.nextn.eh_proj.weight", pre);
+        let en_n = format!("{}.nextn.enorm.weight", pre);
+        let hn_n = format!("{}.nextn.hnorm.weight", pre);
+        if self.tinfo(&eh_n).is_none() {
+            return Err(format!("missing tensor {}", eh_n));
+        }
+        slot.reset();
+        self.notify_slot_acquired(slot.id, 0);
+        self.sync_gpu_slot_after_acquire(slot, 0);
+        let _ = self.eval_tokens_prefill(slot, ctx_tokens, false, true);
+        let hc = c.hc_count;
+        let d = c.n_embd;
+        let hc_dim = d * hc;
+        if self.has_gpu_stream() {
+            let mut h_buf = vec![0.0f32; hc_dim];
+            let ok = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                ppn.read_slot_h_trunk(&devs, slot.id, &mut h_buf)
+            } else if let (Some(dual), Some((d0, d1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+                dual.read_slot_h_trunk(d0, d1, slot.id, &mut h_buf)
+            } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+                plan.read_slot_h_trunk(dev, slot.id, &mut h_buf)
+            } else {
+                false
+            };
+            if ok {
+                slot.last_h_nextn = h_buf;
+            }
+        }
+        if slot.last_h_nextn.len() != hc_dim {
+            return Err("failed to read trunk residual last_h_nextn".to_string());
+        }
+        let pos = ctx_tokens.len();
+        let mut e = vec![0.0f32; d];
+        self.embed_row(cur_tok, &mut e);
+        let mut e_norm = vec![0.0f32; d];
+        if let Some(ew) = self.f32_vec(&en_n) {
+            rms_norm(&e, ew, c.rms_eps, &mut e_norm);
+        } else {
+            e_norm.copy_from_slice(&e);
+        }
+        let mut h_norm = vec![0.0f32; hc_dim];
+        if let Some(hw) = self.f32_vec(&hn_n) {
+            if hw.len() == hc_dim {
+                grouped_rms_norm(&slot.last_h_nextn, hw, d, hc, c.rms_eps, &mut h_norm);
+            } else {
+                h_norm.copy_from_slice(&slot.last_h_nextn);
+            }
+        } else {
+            h_norm.copy_from_slice(&slot.last_h_nextn);
+        }
+        let mut eh_in = vec![0.0f32; d * 2];
+        eh_in[..d].copy_from_slice(&e_norm);
+        let mut res_hc = vec![0.0f32; hc_dim];
+        for s in 0..hc {
+            eh_in[d..].copy_from_slice(&h_norm[s * d..(s + 1) * d]);
+            self.linear(&eh_n, &eh_in, &mut res_hc[s * d..(s + 1) * d]);
+        }
+        let mut block_in = vec![0.0f32; d];
+        let mut block_out = vec![0.0f32; d];
+        let mut inject = vec![0.0f32; hc];
+        self.hc_mix(&pre, "attn", &res_hc, &mut block_in, &mut inject);
+        self.run_qwen4_full_attn(mtp_l, &pre, &mut slot.layers[mtp_l], &block_in, pos, &mut block_out);
+        self.hc_combine(&mut res_hc, &block_out, &inject);
+        self.hc_mix(&pre, "ffn", &res_hc, &mut block_in, &mut inject);
+        block_out.fill(0.0);
+        if c.n_experts > 0 && self.tinfo(&format!("{}.ffn_gate_inp.weight", pre)).is_some() {
+            self.run_moe_ffn(&pre, &block_in, &mut block_out);
+        } else {
+            self.run_dense_ffn(&pre, &block_in, &mut block_out);
+        }
+        self.hc_combine(&mut res_hc, &block_out, &inject);
+        Ok(res_hc)
+    }
+
     /// Draft 1 speculative token using Qwen4 `nextn` (MTP) block 40 (`eh_proj` per stream).
     pub fn draft_mtp_token(&self, slot: &mut Slot, last_tok: u32, pos: usize) -> Option<u32> {
         let c = &self.cfg;
@@ -4306,9 +4521,10 @@ impl Model {
         history: &[u32],
         params: &crate::sampler::SamplingParams,
     ) -> Result<(usize, usize, Vec<u32>), String> {
+        let ppn_ctx = self.ppn_stream.as_ref().zip(self.stream_gpu_list());
         let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
         let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
-        if dual_ctx.is_none() && single_ctx.is_none() {
+        if ppn_ctx.is_none() && dual_ctx.is_none() && single_ctx.is_none() {
             return Err("stream engine unavailable".to_string());
         }
         let pos = slot.n_past;
@@ -4319,15 +4535,19 @@ impl Model {
         let eff_max = n_draft.min(max_d_cap).min(slot.n_ctx.saturating_sub(pos + 1));
         let drafts = if eff_max > 0 {
             let tail_start = slot.tokens.len().saturating_sub(8191);
-            let mut lookup = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
-            lookup.extend_from_slice(&slot.tokens[tail_start..]);
-            lookup.push(cur_tok);
-            self.propose_ngram_drafts(&lookup, eff_max)
+            self.propose_ngram_drafts_pair(&slot.tokens[tail_start..], cur_tok, eff_max)
         } else {
             Vec::new()
         };
         if drafts.is_empty() {
             let no = self.eval_single_sampled(slot, cur_tok, sampler, history, params);
+            if let Some(nt) = no {
+                let ts = slot.tokens.len().saturating_sub(4);
+                let mut w = Vec::with_capacity(5);
+                w.extend_from_slice(&slot.tokens[ts..]);
+                w.push(nt);
+                self.suffix_cache.record_tokens(&w);
+            }
             return Ok((0, 0, no.into_iter().collect()));
         }
 
@@ -4362,16 +4582,26 @@ impl Model {
         };
 
         let _dual_guard = if snap0_b >= 0 {
-            dual_ctx.map(|_| self.dual_step_mu.lock().unwrap())
+            if dual_ctx.is_some() || ppn_ctx.is_some() {
+                Some(self.dual_step_mu.lock().unwrap())
+            } else {
+                None
+            }
         } else {
             None
         };
-        let step_guard = if dual_ctx.is_none() && snap0_b >= 0 {
+        let step_guard = if ppn_ctx.is_none() && dual_ctx.is_none() && snap0_b >= 0 {
             single_ctx.map(|(plan, _)| plan.lock_decode_step())
         } else {
             None
         };
-        let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
+        let trunk_res = if let Some((ppn, ref devs)) = ppn_ctx {
+            ppn.forward_trunk_batch(
+                devs, slot.id, pos, b_cnt,
+                &emb_batch, &ple_batch, snap0_b, snap1_b, false,
+                logit_mode, false, false, true,
+            )
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
             dual.forward_trunk_batch(
                 dev0, dev1, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
@@ -4488,7 +4718,9 @@ impl Model {
 
         if slot.has_recurrent && keep_b < b_cnt {
             let snap_idx = keep_b - 1;
-            if let Some((dual, (dev0, dev1))) = dual_ctx {
+            if let Some((ppn, ref devs)) = ppn_ctx {
+                ppn.restore_gpu_snap(devs, slot.id, snap_idx);
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
                 dual.restore_gpu_snap(dev0, dev1, slot.id, snap_idx);
             } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
                 sg.restore_gpu_snap(rocm, slot.id, snap_idx);
@@ -4501,37 +4733,101 @@ impl Model {
         for &dt in drafts.iter().take(keep_b - 1) {
             slot.tokens.push(dt);
         }
+        if let Some(&bonus) = out_toks.last() {
+            let ts = slot.tokens.len().saturating_sub(keep_b + 3);
+            let mut w = Vec::with_capacity(keep_b + 4);
+            w.extend_from_slice(&slot.tokens[ts..]);
+            w.push(bonus);
+            self.suffix_cache.record_tokens(&w);
+        }
         slot.ple_token_hist.truncate(base_hist_len + keep_b);
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))
     }
 
-    /// Adaptive prompt-lookup N-gram speculative drafter (`n = 4 -> 3 -> 2`, recent 8192-token window).
-    /// 100% lossless when verified against target logits.
-    pub fn propose_ngram_drafts(&self, history: &[u32], max_draft: usize) -> Vec<u32> {
-        if max_draft == 0 || history.len() < 4 {
+    /// Zero-allocation 256-bucket rolling 2-token hash jump-table prompt-lookup N-gram drafter
+    /// (`n = 6 -> 5 -> 4 -> 3 -> 2`) with match-length adaptive draft caps and cross-turn
+    /// `SuffixDraftCache` fallback for cold prompts. 100% lossless when verified against target logits.
+    pub fn propose_ngram_drafts_pair(&self, prefix: &[u32], cur_tok: u32, max_draft: usize) -> Vec<u32> {
+        let total = prefix.len() + 1;
+        if max_draft == 0 || total < 3 {
             return Vec::new();
         }
-        let win_start = history.len().saturating_sub(8192);
-        let win = &history[win_start..];
-        for n in [4usize, 3, 2] {
-            if win.len() < n + 2 {
-                continue;
+        let win_len = total.min(8192);
+        let off = total - win_len;
+        let tok_at = |i: usize| -> u32 {
+            let abs = off + i;
+            if abs < prefix.len() { prefix[abs] } else { cur_tok }
+        };
+        if win_len >= 4 {
+            const BUCKETS: usize = 256;
+            const NONE: u16 = u16::MAX;
+            let hash2 = |a: u32, b: u32| -> usize {
+                (((a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca77)) >> 24) & 0xff) as usize
+            };
+            let mut head = [NONE; BUCKETS];
+            let mut prev = [NONE; 8192];
+            let search_end = win_len - 2;
+            for i in 0..search_end {
+                let h = hash2(tok_at(i), tok_at(i + 1));
+                prev[i] = head[h];
+                head[h] = i as u16;
             }
-            let needle = &win[win.len() - n..];
-            let mut i = win.len() - n;
-            while i > 0 {
-                i -= 1;
-                if &win[i..i + n] == needle {
-                    let start = i + n;
-                    let end = (start + max_draft).min(win.len() - n);
-                    if end > start {
-                        return win[start..end].to_vec();
+            let last1 = tok_at(win_len - 2);
+            let last0 = tok_at(win_len - 1);
+            let mut idx = head[hash2(last1, last0)];
+            let mut best_n = 0usize;
+            let mut best_start = 0usize;
+            let mut probes = 0usize;
+            while idx != NONE && probes < 64 {
+                probes += 1;
+                let i = idx as usize;
+                idx = prev[i];
+                if tok_at(i) != last1 || tok_at(i + 1) != last0 {
+                    continue;
+                }
+                let mut mlen = 2usize;
+                let max_ext = 6usize.min(i + 2).min(win_len);
+                while mlen < max_ext && tok_at(i + 1 - mlen) == tok_at(win_len - 1 - mlen) {
+                    mlen += 1;
+                }
+                let start = i + 2;
+                let limit = win_len - mlen;
+                if start < limit && mlen > best_n {
+                    best_n = mlen;
+                    best_start = start;
+                    if best_n == 6 {
+                        break;
                     }
                 }
             }
+            if best_n >= 2 {
+                let cap = match best_n {
+                    5.. => max_draft,
+                    4 => max_draft.min(8),
+                    3 => max_draft.min(5),
+                    _ => max_draft.min(2),
+                };
+                let end = (best_start + cap).min(win_len - best_n);
+                if end > best_start {
+                    return (best_start..end).map(tok_at).collect();
+                }
+            }
         }
-        Vec::new()
+        // Cold-prompt fallback: cross-turn trigram -> 2-token continuation cache.
+        self.suffix_cache.lookup(
+            tok_at(win_len - 3),
+            tok_at(win_len - 2),
+            tok_at(win_len - 1),
+            max_draft.min(2),
+        )
+    }
+
+    pub fn propose_ngram_drafts(&self, history: &[u32], max_draft: usize) -> Vec<u32> {
+        let Some((&last, prefix)) = history.split_last() else {
+            return Vec::new();
+        };
+        self.propose_ngram_drafts_pair(prefix, last, max_draft)
     }
 
     pub fn propose_ngram_strong(&self, history: &[u32], max_draft: usize) -> Option<(usize, Vec<u32>)> {
@@ -5174,5 +5470,39 @@ pub mod tests {
         let mut tiny = vec![mk(10, 0, 1)];
         assert_eq!(graft_ngram_into_tree(&mut tiny, &[10, 20, 30], 2, 1), 0);
         assert_eq!(tiny.len(), 1);
+    }
+
+    #[test]
+    fn v019_ngram_adaptive_hash_and_suffix_cache() {
+        let p = std::env::temp_dir().join(format!("ferrum_v019_ngram_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let m = Model::load(&p, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        // Build history where n=5 match occurs earlier with continuation [101..110],
+        // and a newer n=2 match occurs later with continuation [201, 202, 203, 204].
+        // Longest-match priority must pick the n=5 continuation and draft up to max_draft!
+        let mut hist = vec![
+            10, 20, 30, 40, 50,
+            101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+            99, 98, 97, 96, 95,
+            40, 50, 201, 202, 203, 204,
+            77, 76, 75, 74, 73, 72,
+            10, 20, 30, 40, 50,
+        ];
+        let d5 = m.propose_ngram_drafts(&hist, 10);
+        assert_eq!(d5, vec![101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
+
+        // Only n=2 match -> adaptive cap restricts draft depth to 2 even when max_draft=10.
+        hist = vec![1, 2, 40, 50, 201, 202, 203, 204, 9, 8, 7, 6, 40, 50];
+        let d2 = m.propose_ngram_drafts(&hist, 10);
+        assert_eq!(d2, vec![201, 202]);
+
+        // Cross-turn SuffixDraftCache cold-prompt hit (no intra-prompt repetition).
+        m.suffix_cache.record_tokens(&[31, 32, 33, 88, 89]);
+        let d_cold = m.propose_ngram_drafts(&[31, 32, 33], 8);
+        assert_eq!(d_cold, vec![88, 89]);
+        // Zero-copy pair API agrees with slice API.
+        assert_eq!(m.propose_ngram_drafts_pair(&[31, 32], 33, 8), vec![88, 89]);
     }
 }
