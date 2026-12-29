@@ -1987,7 +1987,13 @@ impl Model {
         if pos == 0 || pos >= slot.n_ctx {
             return Err("invalid slot pos for mtp step".to_string());
         }
-        let mut eff_draft = n_draft.min(2).min(slot.n_ctx.saturating_sub(pos + 1));
+        let max_single_draft = if single_ctx.map(|(p, _)| p.can_draft3()).unwrap_or(false) { 3 } else { 2 };
+        let mut eff_draft = if dual_ctx.is_some() {
+            n_draft.min(2)
+        } else {
+            n_draft.min(max_single_draft)
+        }
+        .min(slot.n_ctx.saturating_sub(pos + 1));
         if crate::spec_adapt::spec_adapt_enabled() && eff_draft > 0 {
             eff_draft = slot
                 .spec_adapt
@@ -2048,10 +2054,10 @@ impl Model {
                     },
                 )
             } else {
-                Ok((Vec::new(), 0.0))
+                Ok((Vec::new(), 0.0, 0.0))
             };
-            let (mut ds, d1_margin) = match draft_res {
-                Ok(pair) => pair,
+            let (mut ds, d1_margin, d2_margin) = match draft_res {
+                Ok(triple) => triple,
                 Err(e) => {
                     drop(step_guard);
                     drop(_dual_guard);
@@ -2059,16 +2065,15 @@ impl Model {
                     return Err(e);
                 }
             };
-            // Confidence-gated adaptive draft depth: when Draft 1 has low logit margin against
-            // competing vocab blocks (`d1_margin < plan.mtp_d2_margin()`), Draft 2 rarely survives
-            // while adding ~8 extra PCIe MoE expert reads across overflow layers. Truncating before
-            // the 40-layer trunk cuts low-acceptance valley latency by ~25-35% with zero extra syncs!
-            let d2_min = if let Some((dual, _)) = dual_ctx {
-                dual.mtp_d2_margin()
+            // Confidence-gated adaptive draft depth: when Draft 1 or Draft 2 has low logit margin
+            // against competing vocab blocks, truncating before the 40-layer trunk avoids wasted
+            // verification work with zero extra syncs.
+            let (d2_min, d3_min) = if let Some((dual, _)) = dual_ctx {
+                (dual.mtp_d2_margin(), dual.mtp_d3_margin())
             } else if let Some((plan, _)) = single_ctx {
-                plan.mtp_d2_margin()
+                (plan.mtp_d2_margin(), plan.mtp_d3_margin())
             } else {
-                0.0
+                (0.0, 0.0)
             };
             if d2_min > 0.0 && !ds.is_empty() {
                 let eff_d2_min = if slot.mtp_accept_ema < 0.42 { d2_min * 1.35 } else { d2_min };
@@ -2077,6 +2082,12 @@ impl Model {
                 }
                 if d1_margin < 0.12 && slot.mtp_accept_ema < 0.30 && params.temperature > 1e-5 {
                     ds.clear();
+                }
+            }
+            if d3_min > 0.0 && ds.len() >= 3 {
+                let eff_d3_min = if slot.mtp_accept_ema < 0.55 { d3_min * 1.25 } else { d3_min };
+                if d2_margin < eff_d3_min {
+                    ds.truncate(2);
                 }
             }
             ds
@@ -2105,7 +2116,7 @@ impl Model {
                 self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[(i + 1) * ple_in_dim..(i + 2) * ple_in_dim]);
             }
         }
-        let (snap0_b, snap1_b) = if b_cnt == 3 {
+        let (snap0_b, snap1_b) = if b_cnt >= 3 {
             (0, 1)
         } else if b_cnt == 2 {
             (0, -1)
@@ -2164,58 +2175,47 @@ impl Model {
         let mut keep_b = 1usize;
         if is_greedy {
             let argmax_ids = &trunk_out.argmax_ids;
-            if !drafts.is_empty() && argmax_ids[0] == drafts[0] {
-                accepted += 1;
-                out_toks.push(drafts[0]);
-                keep_b = 2;
-                if drafts.len() >= 2 && argmax_ids[1] == drafts[1] {
+            let mut di = 0usize;
+            while di < drafts.len() {
+                if argmax_ids[di] == drafts[di] {
                     accepted += 1;
-                    out_toks.push(drafts[1]);
-                    out_toks.push(argmax_ids[2]);
-                    keep_b = 3;
-                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
-                    slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+                    out_toks.push(drafts[di]);
+                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    keep_b = di + 2;
+                    di += 1;
                 } else {
-                    out_toks.push(argmax_ids[1]);
-                    if b_cnt == 3 {
-                        rollback_to(1, 1);
+                    out_toks.push(argmax_ids[di]);
+                    if b_cnt > di + 1 {
+                        rollback_to(di, di);
                     }
-                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                    break;
                 }
-            } else {
-                out_toks.push(argmax_ids[0]);
-                if b_cnt >= 2 {
-                    rollback_to(0, 0);
-                }
+            }
+            if di == drafts.len() {
+                out_toks.push(argmax_ids[di]);
             }
         } else if !trunk_out.topk.is_empty() {
             let tk_rows = &trunk_out.topk;
-            let (ok0, tok0) = sampler.verify_or_sample_from_topk(&tk_rows[0], params, drafts.first().copied());
-            if ok0 && !drafts.is_empty() {
-                accepted += 1;
-                out_toks.push(tok0);
-                keep_b = 2;
-                let (ok1, tok1) = sampler.verify_or_sample_from_topk(&tk_rows[1], params, drafts.get(1).copied());
-                if ok1 && drafts.len() >= 2 {
+            let mut di = 0usize;
+            while di < drafts.len() {
+                let (ok, tok) = sampler.verify_or_sample_from_topk(&tk_rows[di], params, Some(drafts[di]));
+                if ok {
                     accepted += 1;
-                    out_toks.push(tok1);
-                    let (_, bonus) = sampler.verify_or_sample_from_topk(&tk_rows[2], params, None);
-                    out_toks.push(bonus);
-                    keep_b = 3;
-                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
-                    slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+                    out_toks.push(tok);
+                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    keep_b = di + 2;
+                    di += 1;
                 } else {
-                    out_toks.push(tok1);
-                    if b_cnt == 3 {
-                        rollback_to(1, 1);
+                    out_toks.push(tok);
+                    if b_cnt > di + 1 {
+                        rollback_to(di, di);
                     }
-                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                    break;
                 }
-            } else {
-                out_toks.push(tok0);
-                if b_cnt >= 2 {
-                    rollback_to(0, 0);
-                }
+            }
+            if di == drafts.len() {
+                let (_, bonus) = sampler.verify_or_sample_from_topk(&tk_rows[di], params, None);
+                out_toks.push(bonus);
             }
         } else {
             let logits_all = &trunk_out.logits;
@@ -2231,53 +2231,39 @@ impl Model {
             } else {
                 Vec::new()
             };
-            let (ok0, tok0) = sampler.verify_or_sample_draft(
-                &logits_all[..vocab],
-                &tmp_hist,
-                params,
-                drafts.first().copied(),
-            );
-            if ok0 && !drafts.is_empty() {
-                accepted += 1;
-                out_toks.push(tok0);
-                if rp_active {
-                    tmp_hist.push(tok0);
-                }
-                keep_b = 2;
-                let (ok1, tok1) = sampler.verify_or_sample_draft(
-                    &logits_all[vocab..2 * vocab],
+            let mut di = 0usize;
+            while di < drafts.len() {
+                let (ok, tok) = sampler.verify_or_sample_draft(
+                    &logits_all[di * vocab..(di + 1) * vocab],
                     &tmp_hist,
                     params,
-                    drafts.get(1).copied(),
+                    Some(drafts[di]),
                 );
-                if ok1 && drafts.len() >= 2 {
+                if ok {
                     accepted += 1;
-                    out_toks.push(tok1);
+                    out_toks.push(tok);
                     if rp_active {
-                        tmp_hist.push(tok1);
+                        tmp_hist.push(tok);
                     }
-                    let (_, bonus) = sampler.verify_or_sample_draft(
-                        &logits_all[2 * vocab..3 * vocab],
-                        &tmp_hist,
-                        params,
-                        None,
-                    );
-                    out_toks.push(bonus);
-                    keep_b = 3;
-                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
-                    slot.pending_mtp_refresh.push((drafts[1], Vec::new(), pos + 1));
+                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    keep_b = di + 2;
+                    di += 1;
                 } else {
-                    out_toks.push(tok1);
-                    if b_cnt == 3 {
-                        rollback_to(1, 1);
+                    out_toks.push(tok);
+                    if b_cnt > di + 1 {
+                        rollback_to(di, di);
                     }
-                    slot.pending_mtp_refresh.push((drafts[0], Vec::new(), pos));
+                    break;
                 }
-            } else {
-                out_toks.push(tok0);
-                if b_cnt >= 2 {
-                    rollback_to(0, 0);
-                }
+            }
+            if di == drafts.len() {
+                let (_, bonus) = sampler.verify_or_sample_draft(
+                    &logits_all[di * vocab..(di + 1) * vocab],
+                    &tmp_hist,
+                    params,
+                    None,
+                );
+                out_toks.push(bonus);
             }
         }
         drop(step_guard);

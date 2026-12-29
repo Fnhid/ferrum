@@ -1059,6 +1059,9 @@ fn generate_for_prompt(
             use_gpu_stream && want_mtp,
         );
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
+        if use_gpu_stream {
+            state.model.gpu_stream_print_prof(&format!("prefill task={} prompt={}", task_id, prompt_n));
+        }
         let pp_tps_done = calc_pp_tps(prompt_n, reuse_n, prompt_ms);
         live.n_prompt_tokens_processed.store(prompt_n as u64, Ordering::Relaxed);
         live.n_past.store(slot.n_past as u64, Ordering::Relaxed);

@@ -4271,6 +4271,56 @@ extern "C" __global__ void q4_lm_head_q6_k_lds(
     }
 }
 
+// Indexed b=1 shortlist LM head for MTP drafting (`0 MiB` duplicate weight VRAM).
+extern "C" __global__ void q4_lm_head_q6_k_shortlist_lds(
+    const uint8_t* __restrict__ w,
+    const uint32_t* __restrict__ shortlist_ids,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ y,
+    int cols, int n_short
+) {
+    __shared__ block_q8_1 sxq[64];
+    int nb32 = cols / 32; // <= 64
+    int* dst_i = (int*)sxq;
+    const int* src_i = (const int*)xq;
+    for (int i = threadIdx.x; i < nb32 * 10; i += blockDim.x) dst_i[i] = src_i[i];
+    __syncthreads();
+
+    int idx = (int)(blockIdx.x * 8 + (threadIdx.x >> 5));
+    if (idx >= n_short) return;
+    uint32_t r = shortlist_ids[idx];
+    int lane = threadIdx.x & 31;
+    int sub = lane & 15;
+    int nb256 = cols / 256;
+    const uint8_t* row = w + (size_t)r * nb256 * 210;
+    float s0 = 0.0f;
+    for (int bi = (lane >> 4); bi < nb256; bi += 2) {
+        const uint8_t* blk = row + bi * 210;
+        int half = sub >> 3;
+        int k8 = sub & 7;
+        int l0 = k8 * 4;
+        int is = l0 >> 4;
+        const uint8_t* ql_h = blk + half * 64;
+        const uint8_t* qh_h = blk + 128 + half * 32;
+        const int8_t* sc_h = (const int8_t*)(blk + 192 + half * 8);
+        float d = f16_to_f32(rd_u16(blk + 208));
+        uint32_t ql0 = rd_u32_align2(ql_h + l0);
+        uint32_t ql1 = rd_u32_align2(ql_h + 32 + l0);
+        uint32_t qh0 = rd_u32_align2(qh_h + l0);
+        int p0 = pack_q6_sub4(ql0,      qh0);
+        int p1 = pack_q6_sub4(ql1,      qh0 >> 2);
+        int p2 = pack_q6_sub4(ql0 >> 4, qh0 >> 4);
+        int p3 = pack_q6_sub4(ql1 >> 4, qh0 >> 6);
+        const block_q8_1* x0 = sxq + bi * 8 + half * 4;
+        s0 += (d * (float)sc_h[is + 0]) * x0[0].d * (float)dp4a_s8(p0, x0[0].qs[k8], 0)
+            + (d * (float)sc_h[is + 2]) * x0[1].d * (float)dp4a_s8(p1, x0[1].qs[k8], 0)
+            + (d * (float)sc_h[is + 4]) * x0[2].d * (float)dp4a_s8(p2, x0[2].qs[k8], 0)
+            + (d * (float)sc_h[is + 6]) * x0[3].d * (float)dp4a_s8(p3, x0[3].qs[k8], 0);
+    }
+    s0 = warp_sum(s0);
+    if (lane == 0) y[idx] = s0;
+}
+
 extern "C" __global__ void q4_gemm_q8_0(
     const uint8_t* __restrict__ w,
     const block_q8_1* __restrict__ xq,
@@ -5497,8 +5547,9 @@ extern "C" __global__ void ple_conv_add_k(
             float* s1 = snap1 + (size_t)ch * hist_len;
             for (int h = 0; h < hist_len; ++h) s1[h] = st[h];
         }
-        if (snap_ring && b < snap_n) {
-            float* sr = snap_ring + (size_t)b * snap_stride + (size_t)ch * hist_len;
+        if (snap_ring && ((snap_n > 0 && b < snap_n) || (snap_n < 0 && b == -snap_n))) {
+            size_t rslot = (snap_n > 0) ? (size_t)b : 0;
+            float* sr = snap_ring + rslot * snap_stride + (size_t)ch * hist_len;
             for (int h = 0; h < hist_len; ++h) sr[h] = st[h];
         }
         res_hc[(size_t)b * hc_dim + ch] += gated[(size_t)b * hc_dim + ch] + silu_f(sum);
@@ -5533,8 +5584,9 @@ extern "C" __global__ void deltanet_conv_silu_k(
         if (b == snap1_b && snap1) {
             for (int j = 0; j < hist; ++j) snap1[(size_t)ch * hist + j] = st[j];
         }
-        if (snap_ring && b < snap_n) {
-            float* sr = snap_ring + (size_t)b * snap_stride + (size_t)ch * hist;
+        if (snap_ring && ((snap_n > 0 && b < snap_n) || (snap_n < 0 && b == -snap_n))) {
+            size_t rslot = (snap_n > 0) ? (size_t)b : 0;
+            float* sr = snap_ring + rslot * snap_stride + (size_t)ch * hist;
             for (int j = 0; j < hist; ++j) sr[j] = st[j];
         }
         conv_out[(size_t)b * conv_dim + ch] = silu_f(sum);
@@ -5618,7 +5670,10 @@ extern "C" __global__ void gated_deltanet_step_vgpr(
         if (lane == 0) core_out[((size_t)b * nv + hv) * hd + j] = dq * scale;
         if (b == snap0_b && snap0_all) ((f32x4*)(snap0_all + row_off))[lane] = m;
         if (b == snap1_b && snap1_all) ((f32x4*)(snap1_all + row_off))[lane] = m;
-        if (snap_ring && b < snap_n) ((f32x4*)(snap_ring + (size_t)b * snap_stride + row_off))[lane] = m;
+        if (snap_ring && ((snap_n > 0 && b < snap_n) || (snap_n < 0 && b == -snap_n))) {
+            size_t rslot = (snap_n > 0) ? (size_t)b : 0;
+            ((f32x4*)(snap_ring + rslot * snap_stride + row_off))[lane] = m;
+        }
     }
     m_row[lane] = m;
 }
@@ -6989,6 +7044,53 @@ extern "C" __global__ void argmax_stage2_k(
     }
 }
 
+extern "C" __global__ void argmax_stage2_remap_k(
+    const float* __restrict__ part_v,
+    const uint32_t* __restrict__ part_i,
+    const uint32_t* __restrict__ remap_ids,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_margin,
+    int n_blocks, int b_cnt
+) {
+    int b = blockIdx.x;
+    if (b >= b_cnt) return;
+    int lane = threadIdx.x;
+    float bv = -1e30f;
+    float sv = -1e30f;
+    uint32_t bi = 0;
+    for (int i = lane; i < n_blocks; i += 32) {
+        float v = part_v[(size_t)b * n_blocks + i];
+        uint32_t idx = part_i[(size_t)b * n_blocks + i];
+        if (v > bv || (v == bv && idx < bi)) {
+            sv = bv;
+            bv = v;
+            bi = idx;
+        } else if (v > sv) {
+            sv = v;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = FERRUM_SHFL_XOR(bv, off);
+        float osv = FERRUM_SHFL_XOR(sv, off);
+        uint32_t oi = FERRUM_SHFL_XOR(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            sv = (bv > osv) ? bv : osv;
+            bv = ov;
+            bi = oi;
+        } else {
+            float cand = (ov > osv) ? ov : osv;
+            if (cand > sv) sv = cand;
+        }
+    }
+    if (lane == 0) {
+        out_ids[b] = remap_ids ? remap_ids[bi] : bi;
+        if (out_margin != nullptr) {
+            out_margin[b] = bv - sv;
+        }
+    }
+}
+
 // ---- Two-Stage On-GPU Exact Top-K (K <= 64 -> transfers 480 B instead of 3 MB logits!) ----
 struct FERRUM_ALIGN(8) topk_pair_t {
     uint32_t id;
@@ -8067,12 +8169,200 @@ fn load_expert_hist(path: &str, layers: usize, experts: usize) -> Option<Vec<Vec
 /// VRAM byte is proportional to count, since a resident expert saves
 /// its full slot bytes on every routed read). Without counts, spread
 /// evenly across layers.
+fn mtp_exp_boost() -> u64 {
+    std::env::var("FERRUM_MTP_EXP_BOOST")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|v| v.clamp(1, 16))
+        .unwrap_or(2)
+}
+
+fn mtp_shortlist_cap() -> usize {
+    std::env::var("FERRUM_MTP_SHORTLIST")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(65536)
+}
+
+fn mtp_allow_d3_forced() -> bool {
+    std::env::var("FERRUM_MTP_ALLOW_D3")
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn gpt2_byte_to_unicode_inv() -> [i16; 512] {
+    let mut inv = [-1i16; 512];
+    let mut present = [false; 256];
+    let mut bs: Vec<u8> = Vec::with_capacity(256);
+    for b in b'!'..=b'~' {
+        bs.push(b);
+        present[b as usize] = true;
+    }
+    for b in 0xA1u8..=0xACu8 {
+        bs.push(b);
+        present[b as usize] = true;
+    }
+    for b in 0xAEu8..=0xFFu8 {
+        bs.push(b);
+        present[b as usize] = true;
+    }
+    let mut cs: Vec<usize> = bs.iter().map(|&b| b as usize).collect();
+    let mut n = 0usize;
+    for b in 0..256usize {
+        if !present[b] {
+            bs.push(b as u8);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+    for (b, c) in bs.into_iter().zip(cs) {
+        if c < inv.len() {
+            inv[c] = b as i16;
+        }
+    }
+    inv
+}
+
+fn build_mtp_shortlist_from_meta(
+    tokens: &[String],
+    tok_types: Option<&[i32]>,
+    vocab_size: usize,
+    cap: usize,
+) -> Option<Vec<u32>> {
+    let n_tok = tokens.len().min(vocab_size);
+    if cap == 0 || cap >= n_tok || n_tok < 98304 {
+        return None;
+    }
+    let u2b = gpt2_byte_to_unicode_inv();
+    let mut mandatory: Vec<u32> = Vec::with_capacity(8500);
+    let mut ascii_cands: Vec<u32> = Vec::with_capacity(cap);
+    let mut other_cands: Vec<u32> = Vec::with_capacity(cap / 4);
+    let tail_special_start = vocab_size.saturating_sub(512);
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(64);
+    for (id, tok) in tokens.iter().enumerate().take(n_tok) {
+        let tt = tok_types.and_then(|v| v.get(id).copied()).unwrap_or(1);
+        if tt != 1 || id >= tail_special_start {
+            mandatory.push(id as u32);
+            continue;
+        }
+        raw_buf.clear();
+        let mut all_mapped = true;
+        for ch in tok.chars() {
+            let cp = ch as usize;
+            if cp < u2b.len() && u2b[cp] >= 0 {
+                raw_buf.push(u2b[cp] as u8);
+            } else {
+                all_mapped = false;
+                break;
+            }
+        }
+        let decoded = if all_mapped {
+            std::str::from_utf8(&raw_buf).ok()
+        } else {
+            Some(tok.as_str())
+        };
+        match decoded {
+            None => mandatory.push(id as u32),
+            Some(s) => {
+                let has_hangul = s.chars().any(|ch| {
+                    let c = ch as u32;
+                    (0xAC00..=0xD7A3).contains(&c)
+                        || (0x3130..=0x318F).contains(&c)
+                        || (0x1100..=0x11FF).contains(&c)
+                });
+                if has_hangul {
+                    mandatory.push(id as u32);
+                } else if s.is_ascii() {
+                    ascii_cands.push(id as u32);
+                } else {
+                    other_cands.push(id as u32);
+                }
+            }
+        }
+    }
+    let mut sel: Vec<u32> = Vec::with_capacity(cap);
+    for id in mandatory {
+        if sel.len() >= cap {
+            break;
+        }
+        sel.push(id);
+    }
+    let non_ascii_quota = (cap / 12).min(6144).min(cap.saturating_sub(sel.len()));
+    let ascii_target = cap.saturating_sub(sel.len() + non_ascii_quota);
+    let mut a_idx = 0usize;
+    while a_idx < ascii_cands.len() && a_idx < ascii_target {
+        sel.push(ascii_cands[a_idx]);
+        a_idx += 1;
+    }
+    let mut o_idx = 0usize;
+    while o_idx < other_cands.len() && o_idx < non_ascii_quota && sel.len() < cap {
+        sel.push(other_cands[o_idx]);
+        o_idx += 1;
+    }
+    while a_idx < ascii_cands.len() && sel.len() < cap {
+        sel.push(ascii_cands[a_idx]);
+        a_idx += 1;
+    }
+    while o_idx < other_cands.len() && sel.len() < cap {
+        sel.push(other_cands[o_idx]);
+        o_idx += 1;
+    }
+    sel.sort_unstable();
+    sel.dedup();
+    let aligned = (sel.len() / 256) * 256;
+    sel.truncate(aligned);
+    if sel.len() < 4096 {
+        return None;
+    }
+    Some(sel)
+}
+
+fn build_mtp_shortlist(gguf: &GgufModelFile, vocab_size: usize) -> Option<Vec<u32>> {
+    let cap = mtp_shortlist_cap();
+    if cap == 0 || cap >= vocab_size || vocab_size < 98304 {
+        return None;
+    }
+    let tokens = match gguf.metadata.get("tokenizer.ggml.tokens") {
+        Some(crate::gguf::GgufValue::Arr(items)) => {
+            let mut v = Vec::with_capacity(items.len());
+            for it in items {
+                if let crate::gguf::GgufValue::Str(s) = it {
+                    v.push(s.clone());
+                } else {
+                    return None;
+                }
+            }
+            v
+        }
+        _ => return None,
+    };
+    let tok_types = match gguf.metadata.get("tokenizer.ggml.token_type") {
+        Some(crate::gguf::GgufValue::Arr(items)) => {
+            let mut v = Vec::with_capacity(items.len());
+            for it in items {
+                let tt = match it {
+                    crate::gguf::GgufValue::I32(x) => *x,
+                    crate::gguf::GgufValue::U32(x) => *x as i32,
+                    _ => 1,
+                };
+                v.push(tt);
+            }
+            Some(v)
+        }
+        _ => None,
+    };
+    build_mtp_shortlist_from_meta(&tokens, tok_types.as_deref(), vocab_size, cap)
+}
+
 fn plan_expert_residency(
     counts: Option<&[Vec<u64>]>,
     layer_ids: &[usize],
     layer_costs: &[usize],
     n_exp: usize,
     budget_bytes: u64,
+    n_trunk_layers: usize,
+    mtp_boost: u64,
 ) -> Vec<Vec<bool>> {
     let nl = layer_ids.len();
     let mut resident = vec![vec![false; n_exp]; nl];
@@ -8081,9 +8371,10 @@ fn plan_expert_residency(
         let mut cand: Vec<(u64, usize, usize)> = Vec::with_capacity(nl * n_exp);
         for (i, &lid) in layer_ids.iter().enumerate() {
             if let Some(row) = counts.get(lid) {
+                let boost = if lid >= n_trunk_layers { mtp_boost.max(1) } else { 1 };
                 for (eid, &c) in row.iter().enumerate().take(n_exp) {
                     if c > 0 {
-                        cand.push((c, i, eid));
+                        cand.push((c.saturating_mul(boost), i, eid));
                     }
                 }
             }
@@ -8226,14 +8517,28 @@ fn upload_expert_residency(
         .and_then(|path| load_expert_hist(&path, hist_layers, n_exp));
     let map_bytes = (layer_ids.len() * n_exp * 4) as u64;
     let budget = vram_rem.saturating_sub(map_bytes);
+    let boost = mtp_exp_boost();
     let resident = plan_expert_residency(
         counts.as_deref(),
         &layer_ids,
         &layer_costs,
         n_exp,
         budget,
+        cfg.n_layers,
+        boost,
     );
     let resident_slots: usize = resident.iter().flat_map(|r| r.iter()).filter(|&&r| r).count();
+    let (mtp_res, mtp_tot) = {
+        let mut mr = 0usize;
+        let mut mt = 0usize;
+        for (i, &lid) in layer_ids.iter().enumerate() {
+            if lid >= cfg.n_layers {
+                mr += resident[i].iter().filter(|&&r| r).count();
+                mt += n_exp;
+            }
+        }
+        (mr, mt)
+    };
     let covered = counts.as_ref().map(|c| {
         let (mut hit, mut tot) = (0u64, 0u64);
         for (i, &lid) in layer_ids.iter().enumerate() {
@@ -8249,11 +8554,14 @@ fn upload_expert_residency(
         if tot > 0 { hit as f64 / tot as f64 } else { 0.0 }
     });
     eprintln!(
-        "ferrum: expert residency {} slots resident / {} total ({} layers, budget {:.0} MiB, hist {})",
+        "ferrum: expert residency {} slots resident / {} total ({} layers, budget {:.0} MiB, mtp_slots={}/{} boost={}x, hist {})",
         resident_slots,
         layer_ids.len() * n_exp,
         layer_ids.len(),
         budget as f64 / (1024.0 * 1024.0),
+        mtp_res,
+        mtp_tot,
+        boost,
         match covered {
             Some(f) => format!("covered {:.1}% of routed reads", f * 100.0),
             None => "none, even spread".to_string(),
@@ -8411,6 +8719,7 @@ struct Kernels {
     gemm_q6_k: *mut core::ffi::c_void,
     gemm_q6_k_b8: *mut core::ffi::c_void,
     lm_head_q6_k_lds: *mut core::ffi::c_void,
+    lm_head_q6_k_shortlist_lds: *mut core::ffi::c_void,
     gemm_q8_0: *mut core::ffi::c_void,
     gemm_q8_0_row1: *mut core::ffi::c_void,
     gemm_q8_0_b8: *mut core::ffi::c_void,
@@ -8473,6 +8782,7 @@ struct Kernels {
     mtp_concat_eh: *mut core::ffi::c_void,
     argmax_stage1: *mut core::ffi::c_void,
     argmax_stage2: *mut core::ffi::c_void,
+    argmax_stage2_remap: *mut core::ffi::c_void,
     argmax_stage2_dual: *mut core::ffi::c_void,
     topk_stage1: *mut core::ffi::c_void,
     topk_stage2: *mut core::ffi::c_void,
@@ -8653,7 +8963,7 @@ pub struct GpuStreamPlan {
     shared_layers: Vec<SharedLayerPool>,
     slots: Vec<GpuSlot>,
     page_alloc: Mutex<PageAllocState>,
-    snap_bufs: [*mut core::ffi::c_void; 2],
+    snap_bufs: [*mut core::ffi::c_void; 3],
     snap_ring_buf: Mutex<(*mut core::ffi::c_void, usize)>,
     snap_prefill_host: *mut core::ffi::c_void,
     prefill_snap: Mutex<Option<(usize, usize)>>,
@@ -8669,6 +8979,9 @@ pub struct GpuStreamPlan {
     hc_dim: usize,
     mtp_p_min: f32,
     mtp_d2_margin: f32,
+    mtp_d3_margin: f32,
+    mtp_shortlist_dev: *mut core::ffi::c_void,
+    mtp_shortlist_len: usize,
     local_cfg: ModelConfig,
     layer_start: usize,
     layer_end: usize,
@@ -8973,6 +9286,7 @@ impl GpuStreamPlan {
             gemm_q6_k: get_k("q4_gemm_q6_k")?,
             gemm_q6_k_b8: get_k("q4_gemm_q6_k_b8")?,
             lm_head_q6_k_lds: get_k("q4_lm_head_q6_k_lds")?,
+            lm_head_q6_k_shortlist_lds: get_k("q4_lm_head_q6_k_shortlist_lds")?,
             gemm_q8_0: get_k("q4_gemm_q8_0")?,
             gemm_q8_0_row1: get_k("q4_gemm_q8_0_row1")?,
             gemm_q8_0_b8: get_k("q4_gemm_q8_0_b8")?,
@@ -9035,6 +9349,7 @@ impl GpuStreamPlan {
             mtp_concat_eh: get_k("mtp_concat_eh_k")?,
             argmax_stage1: get_k("argmax_stage1_k")?,
             argmax_stage2: get_k("argmax_stage2_k")?,
+            argmax_stage2_remap: get_k("argmax_stage2_remap_k")?,
             argmax_stage2_dual: get_k("argmax_stage2_dual_k")?,
             topk_stage1: get_k("topk_stage1_k")?,
             topk_stage2: get_k("topk_stage2_k")?,
@@ -9235,7 +9550,17 @@ impl GpuStreamPlan {
             rocm.raw_alloc_dev(shared_snap_total)?
         } else { std::ptr::null_mut() };
         let snap1 = if shared_snap_total > 0 { rocm.raw_alloc_dev(shared_snap_total)? } else { std::ptr::null_mut() };
-        let snap_bufs = [snap0, snap1];
+        let snap2 = if shared_snap_total > 0
+            && full_cfg.n_nextn_layers > 0
+            && matches!(shard, ShardSpec::Full)
+            && mtp_allow_d3_forced()
+        {
+            state_bytes_total += shared_snap_total as u64;
+            rocm.raw_alloc_dev(shared_snap_total)?
+        } else {
+            std::ptr::null_mut()
+        };
+        let mut snap_bufs = [snap0, snap1, snap2];
         let snap_prefill_host = if shared_snap_total > 0 {
             let (hp, _dp) = rocm.raw_alloc_mapped(shared_snap_total)?;
             mapped_state_bytes += shared_snap_total as u64;
@@ -9331,7 +9656,7 @@ impl GpuStreamPlan {
         let (logits_host, _) = alloc_mapped_tracked(MAX_LOGIT_B * cfg.vocab_size * 4)?;
         let (argmax_out_host, argmax_out_dev) = alloc_mapped_tracked(mb * 4)?;
         let (topk_out_host, topk_out_dev) = alloc_mapped_tracked(MAX_LOGIT_B * MAX_GPU_TOPK * std::mem::size_of::<TopKPair>())?;
-        let (draft_out_host, draft_out_dev) = alloc_mapped_tracked(4 * 4)?;
+        let (draft_out_host, draft_out_dev) = alloc_mapped_tracked(8 * 4)?;
         let sc = ScratchBufs {
             emb: alloc_f(mb * d)?,
             emb_host,
@@ -9572,6 +9897,20 @@ impl GpuStreamPlan {
         } else {
             0.0
         });
+        // Allocate Draft-3 snapshot slot only when all MoE experts fit in VRAM (or forced via
+        // `FERRUM_MTP_ALLOW_D3=1`), reclaiming ~66 MiB for hot experts on PCIe-spilled GPUs.
+        if snap_bufs[2].is_null()
+            && exps_mapped_bytes == 0
+            && shared_snap_total > 0
+            && full_cfg.n_nextn_layers > 0
+            && matches!(shard, ShardSpec::Full)
+            && vram_rem >= shared_snap_total as u64
+        {
+            if let Ok(p) = rocm.raw_alloc_dev(shared_snap_total) {
+                snap_bufs[2] = p;
+                vram_used_bytes += shared_snap_total as u64;
+            }
+        }
 
         let ev_a = rocm.raw_event_create();
         let ev_b = rocm.raw_event_create();
@@ -9592,6 +9931,50 @@ impl GpuStreamPlan {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.45);
+        let mtp_d3_margin = std::env::var("FERRUM_MTP_D3_MARGIN")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.30);
+        let (mtp_shortlist_dev, mtp_shortlist_len) = if matches!(shard, ShardSpec::Full)
+            && full_cfg.n_nextn_layers > 0
+            && weights
+                .get("output.weight")
+                .map(|w| w.qtype == GgmlType::Q6K && w.cols <= 2048 && w.cols % 256 == 0)
+                .unwrap_or(false)
+        {
+            if let Some(ids) = build_mtp_shortlist(gguf, full_cfg.vocab_size) {
+                let bytes = ids.len() * 4;
+                match rocm.raw_alloc_dev(bytes) {
+                    Ok(ptr) => {
+                        unsafe {
+                            let _ = rocm.raw_h2d_async(
+                                ptr,
+                                ids.as_ptr() as *const core::ffi::c_void,
+                                bytes,
+                            );
+                        }
+                        vram_used_bytes += bytes as u64;
+                        eprintln!(
+                            "ferrum: mtp shortlist active ({} / {} vocab rows = {:.1}%, {:.2} MiB idx)",
+                            ids.len(),
+                            full_cfg.vocab_size,
+                            ids.len() as f64 * 100.0 / full_cfg.vocab_size.max(1) as f64,
+                            bytes as f64 / (1024.0 * 1024.0),
+                        );
+                        (ptr, ids.len())
+                    }
+                    Err(e) => {
+                        eprintln!("ferrum: mtp shortlist alloc failed ({e}), using full head");
+                        (std::ptr::null_mut(), 0)
+                    }
+                }
+            } else {
+                (std::ptr::null_mut(), 0)
+            }
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
         eprintln!(
             "ferrum-{}-stream: ready (vram={:.1} MiB, mapped_pcie={:.1} MiB, reserve_mib={:.1}, ext_wddm_mib={:.1}, moe_layers={} vram / {} pcie, kv={} paged={}x{}tok, qsa_layers={})",
             rocm.backend_tag(),
@@ -9684,7 +10067,8 @@ impl GpuStreamPlan {
             in_ring_seq: AtomicUsize::new(0),
             kv_mode,
             kv_row_bytes,
-            slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin,
+            slot_ctx, hc_dim, mtp_p_min, mtp_d2_margin, mtp_d3_margin,
+            mtp_shortlist_dev, mtp_shortlist_len,
             local_cfg: lcfg_owned,
             layer_start,
             layer_end,
@@ -9719,6 +10103,16 @@ impl GpuStreamPlan {
     #[inline]
     pub fn mtp_d2_margin(&self) -> f32 {
         self.mtp_d2_margin
+    }
+
+    #[inline]
+    pub fn mtp_d3_margin(&self) -> f32 {
+        self.mtp_d3_margin
+    }
+
+    #[inline]
+    pub fn can_draft3(&self) -> bool {
+        !self.snap_bufs[2].is_null()
     }
 
     pub fn moe_mapped_frac(&self) -> f32 {
@@ -10259,8 +10653,9 @@ impl GpuStreamPlan {
 
     fn restore_gpu_snap_unlocked(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
         let Some(sl) = self.slots.get(sid) else { return };
-        if snap_idx >= 2 || self.snap_total_bytes == 0 { return; }
+        if snap_idx >= 3 || self.snap_total_bytes == 0 { return; }
         let snap = self.snap_bufs[snap_idx];
+        if snap.is_null() { return; }
         rocm.set_device_active();
         unsafe {
             for l in &sl.layers {
@@ -10486,7 +10881,11 @@ impl GpuStreamPlan {
     }
 
     pub fn print_profiler(&self, tag: &str) {
-        self.prof.lock().unwrap().print_if_enabled(tag);
+        let mut p = self.prof.lock().unwrap();
+        p.print_if_enabled(tag);
+        if p.enabled {
+            p.reset();
+        }
     }
 
     #[inline]
@@ -13091,6 +13490,8 @@ impl GpuStreamPlan {
             let (snap_ring, snap_ring_stride, snap_ring_n) = if snap1_b == -2 && b_cnt >= 2 {
                 let (sr_p, sr_s, sr_cap) = self.snap_ring_snapshot();
                 (sr_p, sr_s, sr_cap.min((b_cnt - 1) as i32))
+            } else if snap0_b == 0 && snap1_b == 1 && b_cnt >= 4 && !self.snap_bufs[2].is_null() {
+                (self.snap_bufs[2], (self.snap_total_bytes / 4) as i32, -2)
             } else {
                 (std::ptr::null_mut(), 0, 0)
             };
@@ -13339,7 +13740,7 @@ impl GpuStreamPlan {
     }
 
     /// Run `blk.40` (MTP `nextn`) on 1+ queued `(emb, h_trunk, pos)` entries (e.g. KV refresh)
-    /// and chain `n_draft` (1 or 2) greedy draft tokens + Draft-1 logit margin on GPU!
+    /// and chain `n_draft` (1..=3) greedy draft tokens + Draft-1/Draft-2 logit margins on GPU!
     #[allow(dead_code, clippy::too_many_arguments)]
     pub fn mtp_refresh_and_draft<F: FnOnce()>(
         &self,
@@ -13351,9 +13752,9 @@ impl GpuStreamPlan {
         refresh_pos0: usize,
         cur_emb: &[f32],         // [d]
         cur_pos: usize,          // MTP position (`trunk_pos - 1`)
-        n_draft: usize,          // 1 or 2
+        n_draft: usize,          // 1..=3
         on_before_sync: F,
-    ) -> Result<(Vec<u32>, f32), String> {
+    ) -> Result<(Vec<u32>, f32, f32), String> {
         let _g = self.mu.lock().unwrap();
         self.mtp_refresh_and_draft_unlocked(rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft, on_before_sync)
     }
@@ -13371,17 +13772,17 @@ impl GpuStreamPlan {
         cur_pos: usize,
         n_draft: usize,
         on_before_sync: F,
-    ) -> Result<(Vec<u32>, f32), String> {
+    ) -> Result<(Vec<u32>, f32, f32), String> {
         let mut on_before_sync = Some(on_before_sync);
         if cfg.n_nextn_layers == 0 || n_draft == 0 {
             if let Some(cb) = on_before_sync.take() { cb(); }
-            return Ok((Vec::new(), 0.0));
+            return Ok((Vec::new(), 0.0, 0.0));
         }
         let mtp_l = cfg.n_layers;
         let pre = format!("blk.{}", mtp_l);
         if !self.weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
             if let Some(cb) = on_before_sync.take() { cb(); }
-            return Ok((Vec::new(), 0.0));
+            return Ok((Vec::new(), 0.0, 0.0));
         }
         rocm.set_device_active();
         let sl = &self.slots[slot_id];
@@ -13391,9 +13792,10 @@ impl GpuStreamPlan {
 
         let p_mtp = self.prof_start(rocm);
         unsafe {
+            std::ptr::write_bytes(self.sc.draft_out_host as *mut u8, 0, 32);
             let r_cnt = refresh_h_idx.len();
             let max_mtp_tok = (if r_cnt > 0 { refresh_pos0 + r_cnt } else { 0 })
-                .max(cur_pos + n_draft.min(2))
+                .max(cur_pos + n_draft.min(3))
                 .min(self.slot_ctx);
             self.ensure_and_sync_slot_pt(rocm, slot_id, max_mtp_tok)?;
 
@@ -13413,10 +13815,10 @@ impl GpuStreamPlan {
                 self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_h_in, refresh_pos0, r_cnt, false, std::ptr::null_mut(), std::ptr::null_mut());
             }
 
-            // Draft 1 using `cur_emb` and `sl.h_trunk_ptr` + zero-sync Draft-1 logit margin at `draft_out_dev + 8`!
+            // Draft 1 using `cur_emb` and `sl.h_trunk_ptr` + zero-sync Draft-1 logit margin at `draft_out_dev + 12`!
             let _ = self.stage_chunk_inputs(rocm, 1, d, cur_emb, &[]);
             let gate_d2 = self.mtp_p_min > 0.0 && n_draft >= 2 && cur_pos + 2 < self.slot_ctx;
-            let d1_margin_dev = (self.sc.draft_out_dev as *mut u8).add(8) as *mut _;
+            let d1_margin_dev = (self.sc.draft_out_dev as *mut u8).add(12) as *mut _;
             self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, sl.h_trunk_ptr, cur_pos, 1, true, self.sc.draft_out_dev, d1_margin_dev);
 
             let want_d2 = if n_draft >= 2 && cur_pos + 2 < self.slot_ctx {
@@ -13439,8 +13841,9 @@ impl GpuStreamPlan {
                 false
             };
 
-            // Draft 2 chained 100% on GPU from `*draft_out_dev` + `mtp_res_hc` (zero host sync!)
-            let actual_draft = if want_d2 {
+            // Draft 2 (& optional Draft 3) chained 100% on GPU with zero extra host sync!
+            let mut actual_draft = 1usize;
+            if want_d2 {
                 if let Some(&wemb) = self.weights.get("token_embd.weight") {
                     let emb_fn = match wemb.qtype {
                         GgmlType::Q5K => self.k.embed_tok_q5_k,
@@ -13459,22 +13862,39 @@ impl GpuStreamPlan {
                     ];
                     let _ = rocm.raw_launch(emb_fn, 1, 1, 1, 256, 1, 1, 0, &mut ps);
                     let d2_out = (self.sc.draft_out_dev as *mut u8).add(4) as *mut _;
-                    self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 1, 1, true, d2_out, std::ptr::null_mut());
-                    2usize
-                } else {
-                    1usize
+                    let d2_margin_dev = (self.sc.draft_out_dev as *mut u8).add(16) as *mut _;
+                    self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 1, 1, true, d2_out, d2_margin_dev);
+                    actual_draft = 2;
+
+                    if n_draft >= 3 && cur_pos + 3 < self.slot_ctx && !self.snap_bufs[2].is_null() {
+                        let mut wp3 = wemb.ptr;
+                        let mut tp3 = d2_out;
+                        let mut ci3 = d as i32;
+                        let mut op3 = self.sc.emb;
+                        let mut ps3: [*mut core::ffi::c_void; 4] = [
+                            &mut wp3 as *mut _ as *mut _, &mut tp3 as *mut _ as *mut _,
+                            &mut ci3 as *mut _ as *mut _, &mut op3 as *mut _ as *mut _,
+                        ];
+                        let _ = rocm.raw_launch(emb_fn, 1, 1, 1, 256, 1, 1, 0, &mut ps3);
+                        let d3_out = (self.sc.draft_out_dev as *mut u8).add(8) as *mut _;
+                        self.launch_mtp_block(rocm, cfg, mtp_l, &pre, sl.pt_dev, self.sc.emb, self.sc.mtp_res_hc, cur_pos + 2, 1, true, d3_out, std::ptr::null_mut());
+                        actual_draft = 3;
+                    }
                 }
-            } else {
-                1usize
-            };
+            }
 
             self.prof_end(rocm, p_mtp, 7);
             if let Some(cb) = on_before_sync.take() { cb(); }
             rocm.raw_stream_sync()?;
             let mut out = vec![0u32; actual_draft];
             std::ptr::copy_nonoverlapping(self.sc.draft_out_host as *const u32, out.as_mut_ptr(), actual_draft);
-            let d1_margin = *((self.sc.draft_out_host as *const u8).add(8) as *const f32);
-            Ok((out, if d1_margin.is_finite() { d1_margin } else { 10.0 }))
+            let d1_margin = *((self.sc.draft_out_host as *const u8).add(12) as *const f32);
+            let d2_margin = *((self.sc.draft_out_host as *const u8).add(16) as *const f32);
+            Ok((
+                out,
+                if d1_margin.is_finite() { d1_margin } else { 10.0 },
+                if actual_draft >= 2 && d2_margin.is_finite() { d2_margin } else { 10.0 },
+            ))
         }
     }
 
@@ -13597,10 +14017,62 @@ impl GpuStreamPlan {
                 last_res, self.sc.block_in, self.sc.block_in_q, 1,
             );
             if let Some(&wout) = self.weights.get("output.weight") {
-                self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, 1, cfg.vocab_size);
-                self.launch_argmax_with_margin(
-                    rocm, cfg.vocab_size, 1, cfg.logit_scale, cfg.final_logit_softcap, tok_out_dev, margin_out_dev,
-                );
+                if !self.mtp_shortlist_dev.is_null()
+                    && self.mtp_shortlist_len > 0
+                    && wout.qtype == GgmlType::Q6K
+                    && wout.cols <= 2048
+                    && wout.cols % 256 == 0
+                {
+                    let n_short = self.mtp_shortlist_len;
+                    let mut wp = wout.ptr;
+                    let mut sp = self.mtp_shortlist_dev;
+                    let mut xp = self.sc.block_in_q;
+                    let mut yp = self.sc.logits;
+                    let mut ci = wout.cols as i32;
+                    let mut ns = n_short as i32;
+                    let mut lps: [*mut core::ffi::c_void; 6] = [
+                        &mut wp as *mut _ as *mut _,
+                        &mut sp as *mut _ as *mut _,
+                        &mut xp as *mut _ as *mut _,
+                        &mut yp as *mut _ as *mut _,
+                        &mut ci as *mut _ as *mut _,
+                        &mut ns as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(
+                        self.k.lm_head_q6_k_shortlist_lds,
+                        ((n_short as u32) + 7) / 8,
+                        1, 1, 256, 1, 1, 0, &mut lps,
+                    );
+                    let n_blk = (((n_short as u32) + 255) / 256).clamp(1, 256);
+                    let mut lp = self.sc.logits;
+                    let mut pv = self.sc.argmax_pv;
+                    let mut pi = self.sc.argmax_pi;
+                    let mut vi = n_short as i32;
+                    let mut nbi = n_blk as i32;
+                    let mut bc = 1i32;
+                    let mut sc = cfg.logit_scale;
+                    let mut cap = cfg.final_logit_softcap;
+                    let mut ps1: [*mut core::ffi::c_void; 8] = [
+                        &mut lp as *mut _ as *mut _, &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                        &mut vi as *mut _ as *mut _, &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                        &mut sc as *mut _ as *mut _, &mut cap as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(self.k.argmax_stage1, n_blk, 1, 1, 256, 1, 1, 0, &mut ps1);
+                    let mut oi = tok_out_dev;
+                    let mut om = margin_out_dev;
+                    let mut ps2: [*mut core::ffi::c_void; 7] = [
+                        &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                        &mut sp as *mut _ as *mut _,
+                        &mut oi as *mut _ as *mut _, &mut om as *mut _ as *mut _,
+                        &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(self.k.argmax_stage2_remap, 1, 1, 1, 32, 1, 1, 0, &mut ps2);
+                } else {
+                    self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, 1, cfg.vocab_size);
+                    self.launch_argmax_with_margin(
+                        rocm, cfg.vocab_size, 1, cfg.logit_scale, cfg.final_logit_softcap, tok_out_dev, margin_out_dev,
+                    );
+                }
             }
         }
     }
@@ -13629,6 +14101,12 @@ impl GpuStreamPlan {
         }
         rocm.raw_free_dev(self.snap_bufs[0]);
         rocm.raw_free_dev(self.snap_bufs[1]);
+        if !self.snap_bufs[2].is_null() {
+            rocm.raw_free_dev(self.snap_bufs[2]);
+        }
+        if !self.mtp_shortlist_dev.is_null() {
+            rocm.raw_free_dev(self.mtp_shortlist_dev);
+        }
         {
             let mut sg = self.snap_ring_buf.lock().unwrap();
             if !sg.0.is_null() {
@@ -13682,7 +14160,7 @@ impl<'a> DecodeStepGuard<'a> {
         cur_pos: usize,
         n_draft: usize,
         on_before_sync: F,
-    ) -> Result<(Vec<u32>, f32), String> {
+    ) -> Result<(Vec<u32>, f32, f32), String> {
         self.plan.mtp_refresh_and_draft_unlocked(
             rocm, cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft, on_before_sync,
         )
@@ -14328,6 +14806,13 @@ impl DualStreamPlan {
         }
     }
 
+    pub fn mtp_d3_margin(&self) -> f32 {
+        match self {
+            Self::Tp2(t) => t.ranks[0].mtp_d3_margin,
+            Self::Pp2(p) => p.stage1.mtp_d3_margin,
+        }
+    }
+
     pub fn moe_mapped_frac(&self) -> f32 {
         match self {
             Self::Tp2(t) => t.ranks[0].moe_mapped_frac(),
@@ -14760,13 +15245,13 @@ impl DualStreamPlan {
         cur_pos: usize,
         n_draft: usize,
         on_before_sync: F,
-    ) -> Result<(Vec<u32>, f32), String> {
+    ) -> Result<(Vec<u32>, f32, f32), String> {
         match self {
             Self::Tp2(t) => t.mtp_refresh_and_draft(
                 dev0, dev1, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft, on_before_sync,
             ),
             Self::Pp2(p) => p.stage1.mtp_refresh_and_draft(
-                dev1, &p.stage1.local_cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft, on_before_sync,
+                dev1, &p.stage1.local_cfg, slot_id, refresh_embs, refresh_h_idx, refresh_pos0, cur_emb, cur_pos, n_draft.min(2), on_before_sync,
             ),
         }
     }
@@ -16070,17 +16555,17 @@ impl Tp2StreamPlan {
         cur_pos: usize,
         n_draft: usize,
         on_before_sync: F,
-    ) -> Result<(Vec<u32>, f32), String> {
+    ) -> Result<(Vec<u32>, f32, f32), String> {
         let mut cb_opt = Some(on_before_sync);
         if self.full_cfg.n_nextn_layers == 0 || n_draft == 0 {
             if let Some(cb) = cb_opt.take() { cb(); }
-            return Ok((Vec::new(), 0.0));
+            return Ok((Vec::new(), 0.0, 0.0));
         }
         let mtp_l = self.full_cfg.n_layers;
         let pre = format!("blk.{}", mtp_l);
         if !self.ranks[0].weights.contains_key(&format!("{}.nextn.eh_proj.weight", pre)) {
             if let Some(cb) = cb_opt.take() { cb(); }
-            return Ok((Vec::new(), 0.0));
+            return Ok((Vec::new(), 0.0, 0.0));
         }
         let _g = self.mu.lock().unwrap();
         let d = self.full_cfg.n_embd;
@@ -16091,6 +16576,7 @@ impl Tp2StreamPlan {
             .min(self.ranks[0].slot_ctx);
 
         unsafe {
+            std::ptr::write_bytes(self.ranks[0].sc.draft_out_host as *mut u8, 0, 32);
             for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                 dev.set_device_active();
                 self.ranks[idx].ensure_and_sync_slot_pt(dev, slot_id, max_mtp_tok)?;
@@ -16122,7 +16608,7 @@ impl Tp2StreamPlan {
                 let r = &self.ranks[idx];
                 let _ = r.stage_chunk_inputs(dev, 1, d, cur_emb, &[]);
             }
-            let d1_margin_dev = (self.ranks[0].sc.draft_out_dev as *mut u8).add(8) as *mut _;
+            let d1_margin_dev = (self.ranks[0].sc.draft_out_dev as *mut u8).add(12) as *mut _;
             self.launch_dual_mtp_block(
                 dev0, dev1, mtp_l, &pre, slot_id,
                 [self.ranks[0].sc.emb, self.ranks[1].sc.emb],
@@ -16182,8 +16668,8 @@ impl Tp2StreamPlan {
             dev1.raw_stream_sync()?;
             let mut out = vec![0u32; actual_draft];
             std::ptr::copy_nonoverlapping(self.ranks[0].sc.draft_out_host as *const u32, out.as_mut_ptr(), actual_draft);
-            let d1_margin = *((self.ranks[0].sc.draft_out_host as *const u8).add(8) as *const f32);
-            Ok((out, if d1_margin.is_finite() { d1_margin } else { 10.0 }))
+            let d1_margin = *((self.ranks[0].sc.draft_out_host as *const u8).add(12) as *const f32);
+            Ok((out, if d1_margin.is_finite() { d1_margin } else { 10.0 }, 10.0))
         }
     }
 
@@ -19398,7 +19884,7 @@ mod tests {
         // 2 layers x 4 experts, slot cost 10, budget 30 -> 3 slots.
         // Counts: layer0 hot experts 1,3; layer1 hot expert 2.
         let counts = vec![vec![1, 100, 2, 90], vec![3, 4, 80, 5]];
-        let r = plan_expert_residency(Some(&counts), &[0, 1], &[10, 10], 4, 30);
+        let r = plan_expert_residency(Some(&counts), &[0, 1], &[10, 10], 4, 30, 40, 2);
         assert_eq!(r[0], vec![false, true, false, true]);
         assert_eq!(r[1], vec![false, false, true, false]);
     }
@@ -19412,7 +19898,7 @@ mod tests {
         let ids: Vec<usize> = (0..nl).collect();
         let costs = vec![100usize; nl];
         let budget = (23 * 256 * 100) as u64;
-        let r = plan_expert_residency(None, &ids, &costs, 256, budget);
+        let r = plan_expert_residency(None, &ids, &costs, 256, budget, 40, 2);
         let per_layer: Vec<usize> = r.iter().map(|row| row.iter().filter(|&&x| x).count()).collect();
         let total: usize = per_layer.iter().sum();
         assert_eq!(total, 23 * 256);
@@ -19435,7 +19921,7 @@ mod tests {
         let ids: Vec<usize> = (0..nl).collect();
         let costs = vec![100usize; nl];
         let budget = (23 * 256 * 100) as u64;
-        let r = plan_expert_residency(Some(&counts), &ids, &costs, ne, budget);
+        let r = plan_expert_residency(Some(&counts), &ids, &costs, ne, budget, 40, 2);
         let (mut hit, mut tot) = (0u64, 0u64);
         for l in 0..nl {
             for e in 0..ne {
@@ -19453,13 +19939,45 @@ mod tests {
     fn expert_residency_budget_never_exceeded() {
         let counts = vec![vec![10, 9, 8], vec![7, 6, 5]];
         // Uneven slot costs; budget fits only part.
-        let r = plan_expert_residency(Some(&counts), &[0, 1], &[30, 7], 3, 44);
+        let r = plan_expert_residency(Some(&counts), &[0, 1], &[30, 7], 3, 44, 40, 2);
         let spent: usize = r
             .iter()
             .zip([30usize, 7])
             .map(|(row, c)| row.iter().filter(|&&x| x).count() * c)
             .sum();
         assert!(spent <= 44, "spent {spent}");
+    }
+
+    #[test]
+    fn expert_residency_mtp_boost_prioritizes_nextn() {
+        // Trunk layer 0 has count 12, nextn layer 1 has count 8.
+        // Without boost (1x), budget 100 takes trunk layer 0 first.
+        // With boost (2x), nextn effective count is 16 > 12 so nextn wins.
+        let counts = vec![vec![12u64], vec![8u64]];
+        let r_base = plan_expert_residency(Some(&counts), &[0, 1], &[100, 100], 1, 100, 1, 1);
+        assert!(r_base[0][0] && !r_base[1][0]);
+        let r_boost = plan_expert_residency(Some(&counts), &[0, 1], &[100, 100], 1, 100, 1, 2);
+        assert!(!r_boost[0][0] && r_boost[1][0]);
+    }
+
+    #[test]
+    fn mtp_shortlist_includes_hangul_special_and_is_sorted() {
+        let vocab = 100_000usize;
+        let mut tokens: Vec<String> = (0..vocab).map(|i| format!("tok{}", i)).collect();
+        let mut types = vec![1i32; vocab];
+        // Place a Hangul token deep in the tail (past cap) and a special token inside normal range.
+        tokens[90_000] = "한글".to_string();
+        tokens[95_000] = "<|tool|>".to_string();
+        types[95_000] = 3;
+        // Place a tail-range token (> vocab - 512)
+        tokens[99_800] = "tail_sp".to_string();
+        let sl = build_mtp_shortlist_from_meta(&tokens, Some(&types), vocab, 16384).unwrap();
+        assert_eq!(sl.len() % 256, 0);
+        assert!(sl.len() <= 16384 && sl.len() >= 16000);
+        assert!(sl.windows(2).all(|w| w[0] < w[1]), "shortlist must be strictly sorted");
+        assert!(sl.binary_search(&90_000).is_ok(), "Hangul token must be included");
+        assert!(sl.binary_search(&95_000).is_ok(), "special token must be included");
+        assert!(sl.binary_search(&99_800).is_ok(), "tail special token must be included");
     }
 
     #[test]
@@ -19950,7 +20468,7 @@ mod tests {
             "q4_qkvg_q4_k_b1_lds", "q4_qkvg_q4_k_b4", "q4_qkvg_q4_k_b8", "q4_qkvg_q4_k_b16", "q4_qkvg_q4_k_b32",
             "q4_ffn_gate_up_swiglu_q4_k_b1_lds", "q4_ffn_gate_up_swiglu_q4_k_b8", "logit_scale_softcap_k",
             "q4_gemm_q5_k", "q4_gemm_q5_k_b8", "q4_gemm_q6_k", "q4_gemm_q6_k_b8",
-            "q4_lm_head_q6_k_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
+            "q4_lm_head_q6_k_lds", "q4_lm_head_q6_k_shortlist_lds", "q4_gemm_q8_0", "q4_gemm_q8_0_row1", "q4_gemm_q8_0_b8",
             "q4_gemm_bf16", "q4_gemm_bf16_b8", "q4_gemm_bf16_b16", "q4_gemm_f16", "q4_gemm_f32", "q4_gemm_f32_row1",
             "moe_topk_softmax", "moe_build_unique_k",
             "moe_gu_iq4_xs", "moe_gu_q4_k", "moe_gu_q5_k", "moe_gu_q6_k", "moe_gu_f32",
@@ -19976,7 +20494,7 @@ mod tests {
             "qsa_score_pools_tiled_k", "qsa_select_topk_k",
             "gqa_paged_shared_decode_k", "gqa_splitk_reduce_gate_k",
             "mtp_concat_eh_k",
-            "argmax_stage1_k", "argmax_stage2_k",
+            "argmax_stage1_k", "argmax_stage2_k", "argmax_stage2_remap_k",
             "topk_stage1_k", "topk_stage2_k",
             "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k",
         ] {
@@ -22002,6 +22520,48 @@ mod tests {
         let (dp_s, da_s, mtp_s) = m_s.gpu_mtp_step(&mut pool_s.slots[ss], seq[17], 2).unwrap();
         assert_eq!(dp_s, 2, "single-gpu expected 2 proposed MTP drafts");
         let _ = da_s;
+
+        // Draft-3 single-GPU parity check against exact 1-token greedy decode!
+        {
+            std::env::set_var("FERRUM_MTP_D3_MARGIN", "0");
+            std::env::set_var("FERRUM_MTP_ALLOW_D3", "1");
+            let m_d3 = Model::load(&path, HybridEngine::init(BackendChoice::Auto, None, 2, None), make_opts(), None).unwrap();
+            let mut p_d3 = m_d3.new_kv_pool();
+            let (s3, r3, _) = p_d3.acquire_slot(&seq[..16]).unwrap();
+            m_d3.notify_slot_acquired(s3, r3);
+            let (first3, _, _) = m_d3.eval_tokens_prefill_with_params(&mut p_d3.slots[s3], &seq[..16], None, false, false);
+            let mut gen3 = vec![first3.unwrap()];
+            let mut cur3 = gen3[0];
+            let mut saw_dp3 = false;
+            while gen3.len() < 16 {
+                let (dp3, _da3, toks3) = m_d3.gpu_mtp_step(&mut p_d3.slots[s3], cur3, 3).unwrap();
+                if dp3 == 3 { saw_dp3 = true; }
+                for t in toks3 {
+                    cur3 = t;
+                    gen3.push(t);
+                    if gen3.len() >= 16 { break; }
+                }
+            }
+            std::env::remove_var("FERRUM_MTP_D3_MARGIN");
+            std::env::remove_var("FERRUM_MTP_ALLOW_D3");
+            let m_ref = Model::load(&path, HybridEngine::init(BackendChoice::Auto, None, 2, None), make_opts(), None).unwrap();
+            let mut p_ref = m_ref.new_kv_pool();
+            let (sr, rr, _) = p_ref.acquire_slot(&seq[..16]).unwrap();
+            m_ref.notify_slot_acquired(sr, rr);
+            let (firstr, _, _) = m_ref.eval_tokens_prefill_with_params(&mut p_ref.slots[sr], &seq[..16], None, false, false);
+            let mut gen_ref = vec![firstr.unwrap()];
+            let mut curr = gen_ref[0];
+            while gen_ref.len() < 16 {
+                let pos_r = p_ref.slots[sr].n_past;
+                let ls = m_ref.forward_token(&mut p_ref.slots[sr], curr, pos_r);
+                p_ref.slots[sr].tokens.push(curr);
+                p_ref.slots[sr].n_past += 1;
+                curr = ls.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap().0 as u32;
+                gen_ref.push(curr);
+            }
+            assert!(saw_dp3, "expected draft-3 step (dp3==3) to run");
+            assert_eq!(gen3, gen_ref, "draft-3 greedy parity mismatch vs 1-tok decode");
+        }
 
         for mode in [MultiGpuMode::Tp, MultiGpuMode::Pp] {
             let eng_d = HybridEngine::init_multi(
