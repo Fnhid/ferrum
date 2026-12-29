@@ -206,7 +206,8 @@ pub fn f32_to_f16(v: f32) -> u16 {
         let mant = (m | 0x0080_0000) >> (1 - exp);
         return s | (((mant + 0x1000) >> 13) as u16);
     }
-    s | ((exp as u16) << 10) | (((m + 0x1000) >> 13) as u16)
+    let rounded = (((exp as u16) << 10) + (((m + 0x1000) >> 13) as u16)).min(0x7c00);
+    s | rounded
 }
 
 #[inline(always)]
@@ -1635,5 +1636,14 @@ mod tests {
             assert!((sum - es).abs() <= 1e-4 + es.abs() * 1e-6, "{:?} sum {} want {}", qt, sum, es);
             assert!((wsum - ew).abs() <= 1e-3 + ew.abs() * 1e-6, "{:?} wsum {} want {}", qt, wsum, ew);
         }
+    }
+
+    #[test]
+    fn f32_to_f16_odd_exponent_rounding_carry() {
+        assert!((f16_to_f32(f32_to_f16(0.0078105927_f32)) - 0.0078125_f32).abs() < 1e-7);
+        assert!((f16_to_f32(f32_to_f16(-0.0078105927_f32)) + 0.0078125_f32).abs() < 1e-7);
+        assert_eq!(f32_to_f16(65520.0_f32), 0x7c00);
+        let sub = f16_to_f32(f32_to_f16(6.103e-5_f32));
+        assert!((sub - 6.1035156e-5_f32).abs() < 1e-7, "subnormal carry got {}", sub);
     }
 }

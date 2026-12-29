@@ -17259,7 +17259,7 @@ impl DFlash2CpuData {
                     .and_then(|v| v.parse::<f32>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
             })
-            .unwrap_or(if self.is_moe_target { 1.0 } else { 1.25 })
+            .unwrap_or(1.0)
         };
         let eff_temp = if stochastic { temp } else { sel_temp };
         let mut rng = if rng_seed == 0 { 0x85eb_ca6b_c2b2_ae35 } else { rng_seed ^ 0x85eb_ca6b };
@@ -17440,12 +17440,42 @@ impl DFlash2CpuData {
                     .unwrap_or(0.42)
             })
         };
+        let mut greedy_tables: Vec<(usize, usize, f32, f32, Vec<(u32, f32, f32)>)> = Vec::with_capacity(8);
         let mut node_probs: Vec<f32> = Vec::with_capacity(target_cap);
+        let mut node_t1_probs: Vec<f32> = Vec::with_capacity(target_cap);
+        let mut probs_t1: Vec<f32> = Vec::with_capacity(self.cfg.selector_top_k);
+        let mut root_p1: f32 = 0.0;
+        let to_t1_probs = |src: &[f32], best_p_eff: f32, out: &mut Vec<f32>| {
+            out.clear();
+            if (eff_temp - 1.0).abs() <= 1e-5 {
+                out.extend_from_slice(src);
+                return;
+            }
+            if best_p_eff <= 0.0 {
+                out.resize(src.len(), 0.0);
+                return;
+            }
+            let mut sum = 0.0f32;
+            for &pr in src {
+                let w = (pr / best_p_eff).powf(eff_temp);
+                out.push(w);
+                sum += w;
+            }
+            if sum.is_finite() && sum > 0.0 {
+                let inv = 1.0 / sum;
+                for w in out.iter_mut() {
+                    *w *= inv;
+                }
+            } else {
+                out.fill(0.0);
+            }
+        };
 
         if spine_on {
             let mut cur_prev = cur_tok;
             let mut parent_b = 0usize;
             let mut cum_p = 1.0f32;
+            let mut cum_t1_p = 1.0f32;
             for dep in 1..=max_d {
                 let row_cands = &cands[dep - 1];
                 if row_cands.is_empty() {
@@ -17459,21 +17489,15 @@ impl DFlash2CpuData {
                 if best_p_eff <= 0.0 {
                     break;
                 }
-                let raw_best_p = if (eff_temp - 1.0).abs() <= 1e-5 {
-                    best_p_eff
-                } else {
-                    let mut raw_sum = 0.0f32;
-                    for &pr in &probs {
-                        raw_sum += (pr / best_p_eff).powf(eff_temp);
-                    }
-                    if raw_sum.is_finite() && raw_sum > 0.0 { 1.0 / raw_sum } else { 0.0 }
-                };
+                to_t1_probs(&probs, best_p_eff, &mut probs_t1);
+                let raw_best_p = probs_t1[best_k];
                 let mut dist = Vec::with_capacity(row_cands.len());
                 for k in 0..row_cands.len() {
-                    dist.push((row_cands[k].0, probs[k]));
+                    dist.push((row_cands[k].0, probs[k], probs_t1[k]));
                 }
-                expanded_tables.push((parent_b, dep, cum_p, dist));
+                greedy_tables.push((parent_b, dep, cum_p, cum_t1_p, dist));
                 if nodes.is_empty() {
+                    root_p1 = raw_best_p;
                     if raw_best_p <= 0.0 || raw_best_p < first_thresh {
                         return nodes;
                     }
@@ -17482,6 +17506,7 @@ impl DFlash2CpuData {
                 }
                 let tok = row_cands[best_k].0;
                 cum_p *= probs[best_k];
+                cum_t1_p *= probs_t1[best_k];
                 nodes.push(DraftTreeNode {
                     tok,
                     parent: parent_b,
@@ -17490,6 +17515,7 @@ impl DFlash2CpuData {
                     q_dist: Vec::new(),
                 });
                 node_probs.push(cum_p);
+                node_t1_probs.push(cum_t1_p);
                 parent_b = nodes.len();
                 cur_prev = tok;
             }
@@ -17502,24 +17528,30 @@ impl DFlash2CpuData {
             if best_p0 <= 0.0 {
                 return nodes;
             }
+            to_t1_probs(&probs, best_p0, &mut probs_t1);
+            root_p1 = probs_t1.iter().copied().fold(0.0f32, f32::max);
             let mut dist = Vec::with_capacity(cands[0].len());
             for k in 0..cands[0].len() {
-                dist.push((cands[0][k].0, probs[k]));
+                dist.push((cands[0][k].0, probs[k], probs_t1[k]));
             }
-            expanded_tables.push((0usize, 1usize, 1.0f32, dist));
+            greedy_tables.push((0usize, 1usize, 1.0f32, 1.0f32, dist));
         }
 
         while nodes.len() < target_cap {
             let min_thresh = if nodes.is_empty() { first_thresh } else { node_min };
-            let mut best_cand: Option<(f32, f32, usize, usize, u32)> = None;
-            for &(pb, dep, cp, ref dist) in &expanded_tables {
+            let mut best_cand: Option<(f32, f32, f32, usize, usize, u32)> = None;
+            for &(pb, dep, cp, t1_cp_par, ref dist) in &greedy_tables {
                 if dep > max_d {
                     continue;
                 }
                 let cp_rank = if (depth_gamma - 1.0).abs() > 1e-6 { cp.powf(depth_gamma) } else { cp };
-                for &(cid, pr) in dist {
+                for &(cid, pr, pr_t1) in dist {
                     let raw_cp = cp * pr;
+                    let raw_t1_cp = t1_cp_par * pr_t1;
                     if raw_cp <= 0.0 || raw_cp < min_thresh {
+                        continue;
+                    }
+                    if nodes.len() >= 7 && raw_t1_cp < 0.032 {
                         continue;
                     }
                     if nodes.iter().any(|n| n.parent == pb && n.tok == cid) {
@@ -17527,11 +17559,11 @@ impl DFlash2CpuData {
                     }
                     let score = cp_rank * pr;
                     if best_cand.map_or(true, |b| score > b.0) {
-                        best_cand = Some((score, raw_cp, pb, dep, cid));
+                        best_cand = Some((score, raw_cp, raw_t1_cp, pb, dep, cid));
                     }
                 }
             }
-            let Some((_, raw_cp, pb, dep, cid)) = best_cand else { break };
+            let Some((_, raw_cp, raw_t1_cp, pb, dep, cid)) = best_cand else { break };
             nodes.push(DraftTreeNode {
                 tok: cid,
                 parent: pb,
@@ -17540,20 +17572,22 @@ impl DFlash2CpuData {
                 q_dist: Vec::new(),
             });
             node_probs.push(raw_cp);
+            node_t1_probs.push(raw_t1_cp);
             let new_b = nodes.len();
             if dep < max_d && nodes.len() < target_cap {
                 let gate = &gates[dep * rank..(dep + 1) * rank];
                 let row_cands = &cands[dep];
                 if !row_cands.is_empty() {
-                    let (_, _) = self.score_selector_step(
+                    let (_, best_p_child) = self.score_selector_step(
                         cid, row_cands, gate, eff_temp,
                         &mut pred_vec, &mut succ_vec, &mut cond, &mut probs,
                     );
+                    to_t1_probs(&probs, best_p_child, &mut probs_t1);
                     let mut dist = Vec::with_capacity(row_cands.len());
                     for k in 0..row_cands.len() {
-                        dist.push((row_cands[k].0, probs[k]));
+                        dist.push((row_cands[k].0, probs[k], probs_t1[k]));
                     }
-                    expanded_tables.push((new_b, dep + 1, raw_cp, dist));
+                    greedy_tables.push((new_b, dep + 1, raw_cp, raw_t1_cp, dist));
                 }
             }
         }
@@ -17567,10 +17601,11 @@ impl DFlash2CpuData {
             }
         } else if nodes.len() > 7 {
             // Crossing 7 -> 8..15 drafts switches B8_LDS -> B16_LDS; only pay for the wider tile
-            // when the extra nodes lift expected accepted tokens by at least `b16_gain` (default 1.10x).
-            let e7: f32 = 1.0 + node_probs[..7].iter().sum::<f32>();
-            let en: f32 = 1.0 + node_probs.iter().sum::<f32>();
-            if en / e7 < b16_gain {
+            // when un-softened (temp=1.0) expected accepted tokens improve by at least `b16_gain`
+            // (default 1.20x) AND the B8 tree is not already high-confidence/peaked.
+            let e7_t1: f32 = 1.0 + node_t1_probs[..7].iter().sum::<f32>();
+            let en_t1: f32 = 1.0 + node_t1_probs.iter().sum::<f32>();
+            if en_t1 / e7_t1 < b16_gain || (e7_t1 >= 4.15 && root_p1 >= 0.72) {
                 nodes.truncate(7);
             }
         }
@@ -19097,7 +19132,7 @@ impl DFlash2Engine {
             })
         };
         let default_d_cap = if !is_moe_target && !self.linear_only {
-            Some(if eff_d <= 7 { 6usize } else { 7usize })
+            Some(7usize)
         } else {
             None
         };
@@ -19277,6 +19312,85 @@ mod tests {
         assert_eq!(c1.target_layers, vec![1, 13, 25, 37, 49]);
         let c0 = make("df2_layers_0based.gguf", vec![0, 12, 24, 36, 48]);
         assert_eq!(c0.target_layers, vec![0, 12, 24, 36, 48]);
+    }
+
+    #[test]
+    fn dflash2_calibrated_b16_gate_prunes_peaked_and_expands_branching() {
+        let rank = 4usize;
+        let vocab = 16usize;
+        let zero_tab = || SelectorTable {
+            bytes: vec![0u8; vocab * rank * 4].into_boxed_slice(),
+            qtype: GgmlType::F32,
+            cols: rank,
+            rows: vocab,
+            row_bytes: rank * 4,
+        };
+        let cfg = DFlash2Config {
+            n_layers: 1,
+            n_embd: 16,
+            n_ff: 32,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 8,
+            rope_freq_base: 10000.0,
+            rms_eps: 1e-5,
+            block_size: 16,
+            conv_kernel_size: 2,
+            conv_group_size: 4,
+            selector_rank: rank,
+            selector_top_k: 4,
+            swa_win: 64,
+            ring_cap: 64,
+            mask_token_id: 0,
+            target_layers: vec![0],
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+            softcap_post: false,
+            causal: true,
+        };
+        let cpu = DFlash2CpuData {
+            prev_tab: zero_tab(),
+            next_tab: zero_tab(),
+            mask_emb: vec![0.0f32; 16],
+            cfg,
+            is_moe_target: false,
+        };
+        let gates = vec![0.0f32; 7 * rank];
+
+        // Case 1: High-confidence peaked root (p1 ~ 0.90 >= 0.72) & strong primary chain
+        // (e7_t1 >= 4.15) with plausible side branches -> must truncate to 7 nodes (B8_LDS).
+        let peaked_cands: Vec<Vec<(u32, f32)>> = (0..7)
+            .map(|d| {
+                if d == 0 {
+                    vec![(1, 3.0), (2, 0.2), (3, -1.0)]
+                } else {
+                    vec![(1, 2.0), (2, 0.5), (3, 0.3)]
+                }
+            })
+            .collect();
+        let n_peaked = cpu.build_draft_tree(0, &peaked_cands, &gates, 0.0, 0.0, 0, false, 15);
+        assert_eq!(n_peaked.len(), 7, "peaked high-conf tree should stay at B8 (7), got {}", n_peaked.len());
+
+        // Case 2: Balanced branching tree (root_p1 ~ 0.35 < 0.72, tail >= 0.032,
+        // en_t1 / e7_t1 >= 1.20) -> must expand into B16 (> 7 nodes).
+        let branch_cands: Vec<Vec<(u32, f32)>> = (0..7)
+            .map(|_| vec![(1, 0.0), (2, -0.05), (3, -0.10)])
+            .collect();
+        let n_branch = cpu.build_draft_tree(0, &branch_cands, &gates, 0.0, 0.0, 0, false, 15);
+        assert!(n_branch.len() > 7, "branching uncertain tree should expand to B16 (> 7), got {}", n_branch.len());
+
+        // Case 3: Weak tail candidates (t1_cp < 0.032) -> must not append past 7 nodes.
+        let tail_cands: Vec<Vec<(u32, f32)>> = (0..7)
+            .map(|d| {
+                if d == 0 {
+                    vec![(1, 0.0), (2, -3.8), (3, -6.0)]
+                } else {
+                    vec![(1, 0.0), (2, -3.8)]
+                }
+            })
+            .collect();
+        let n_tail = cpu.build_draft_tree(0, &tail_cands, &gates, 0.0, 0.0, 0, false, 15);
+        assert!(n_tail.len() <= 7, "weak tail tree should stay <= 7, got {}", n_tail.len());
     }
 
     #[test]
