@@ -30,6 +30,7 @@ pub struct ServerState {
     pub agent_cfg_dir: Option<std::path::PathBuf>,
     pub prefix_tok_cache: Mutex<VecDeque<(u64, String, Vec<u32>)>>,
     pub active_agent_status: Mutex<Option<json::Val>>,
+    pub flywheel: Option<Arc<crate::flywheel::FlywheelCollector>>,
     pub next_task_id: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
     pub total_gen_tokens: AtomicU64,
@@ -65,12 +66,19 @@ impl ServerState {
             agent_cfg_dir,
             prefix_tok_cache: Mutex::new(VecDeque::with_capacity(8)),
             active_agent_status: Mutex::new(None),
+            flywheel: None,
             next_task_id: AtomicU64::new(1),
             total_prompt_tokens: AtomicU64::new(0),
             total_gen_tokens: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             prefix_cache_hits: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_flywheel(mut self, fw: Arc<crate::flywheel::FlywheelCollector>) -> Self {
+        let _ = self.model.flywheel.set(Arc::clone(&fw));
+        self.flywheel = Some(fw);
+        self
     }
 
     /// Cache BPE tokenization for the static leading system+tools prompt block.
@@ -510,9 +518,23 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 root.insert("inprocess_agent".to_string(), json::Val::Bool(!state.no_agent));
                 root.insert("ferrum_backend".to_string(), json::Val::Str(state.model.engine.summary()));
                 root.insert("ferrum_multi_gpu".to_string(), json::Val::Str(state.model.multi_gpu_mode_tag().to_string()));
-                root.insert("ferrum_gpu_count".to_string(), json::Val::Num(if state.model.engine.gpu_peer.is_some() { 2.0 } else if state.model.engine.gpu.is_some() { 1.0 } else { 0.0 }));
+                let gpu_cnt = state.model.multi_gpu_gpu_count();
+                root.insert("ferrum_gpu_count".to_string(), json::Val::Num(gpu_cnt as f64));
                 root.insert("ferrum_gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
                 root.insert("ferrum_cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
+                let mut mgd = BTreeMap::new();
+                mgd.insert("mode".to_string(), json::Val::Str(state.model.multi_gpu_mode_tag().to_string()));
+                mgd.insert("gpu_count".to_string(), json::Val::Num(gpu_cnt as f64));
+                mgd.insert("can_draft3".to_string(), json::Val::Bool(state.model.multi_gpu_can_draft3()));
+                mgd.insert("gpu_mb".to_string(), json::Val::Num((state.model.gpu_bytes_uploaded / (1024 * 1024)) as f64));
+                mgd.insert("cpu_mb".to_string(), json::Val::Num((state.model.cpu_bytes_resident / (1024 * 1024)) as f64));
+                root.insert("multi_gpu_detail".to_string(), json::Val::Obj(mgd));
+                if let Some(er) = state.model.expert_residency_stats() {
+                    root.insert("expert_residency".to_string(), expert_residency_to_json(&er));
+                }
+                if let Some(ref fw) = state.flywheel {
+                    root.insert("flywheel".to_string(), fw.status_json());
+                }
                 root.insert("ferrum_prefix_cache_hits".to_string(), json::Val::Num(state.prefix_cache_hits.load(Ordering::Relaxed) as f64));
                 root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
                 root.insert("reasoning_effort_levels".to_string(), json::Val::Arr(effort_levels));
@@ -745,6 +767,38 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 m.insert("content".to_string(), json::Val::Str(state.model.tok.decode(&ids)));
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
             }
+            ("GET", "/v1/flywheel/status") => {
+                let mut m = BTreeMap::new();
+                if let Some(ref fw) = state.flywheel {
+                    m.insert("flywheel".to_string(), fw.status_json());
+                } else {
+                    let mut off = BTreeMap::new();
+                    off.insert("enabled".to_string(), json::Val::Bool(false));
+                    m.insert("flywheel".to_string(), json::Val::Obj(off));
+                }
+                if let Some(er) = state.model.expert_residency_stats() {
+                    m.insert("expert_residency".to_string(), expert_residency_to_json(&er));
+                }
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("POST", "/v1/flywheel/flush") => {
+                if let Some(ref fw) = state.flywheel {
+                    fw.flush();
+                }
+                state.model.flush_expert_hist();
+                let mut m = BTreeMap::new();
+                if let Some(ref fw) = state.flywheel {
+                    m.insert("flywheel".to_string(), fw.status_json());
+                } else {
+                    let mut off = BTreeMap::new();
+                    off.insert("enabled".to_string(), json::Val::Bool(false));
+                    m.insert("flywheel".to_string(), json::Val::Obj(off));
+                }
+                if let Some(er) = state.model.expert_residency_stats() {
+                    m.insert("expert_residency".to_string(), expert_residency_to_json(&er));
+                }
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
             ("POST", "/v1/completions") => {
                 let streamed = handle_completion(&mut writer, &state, &body_str, false, keep_alive);
                 if streamed {
@@ -817,6 +871,27 @@ struct GenResult {
     n_past_end: usize,
     mtp_accept_ema: f32,
     checkpoint_positions: Vec<usize>,
+}
+
+fn expert_residency_to_json(er: &crate::gpu_stream::ExpertResidencyStats) -> json::Val {
+    let mut m = BTreeMap::new();
+    m.insert("resident_slots".to_string(), json::Val::Num(er.resident_slots as f64));
+    m.insert("total_slots".to_string(), json::Val::Num(er.total_slots as f64));
+    m.insert("boot_covered_pct".to_string(), json::Val::Num((er.boot_covered_pct * 100.0).round() / 100.0));
+    m.insert("live_covered_pct".to_string(), json::Val::Num((er.live_covered_pct * 100.0).round() / 100.0));
+    m.insert("optimal_covered_pct".to_string(), json::Val::Num((er.optimal_covered_pct * 100.0).round() / 100.0));
+    m.insert("drift_pct".to_string(), json::Val::Num((er.drift_pct * 100.0).round() / 100.0));
+    m.insert("dump_count".to_string(), json::Val::Num(er.dump_count as f64));
+    json::Val::Obj(m)
+}
+
+fn conv_prefix_hash_for_msgs(msgs: &[json::Val], fallback: &str) -> String {
+    if msgs.len() >= 2 {
+        let prefix = json::Val::Arr(msgs[..msgs.len() - 1].to_vec()).to_json();
+        crate::flywheel::fnv1a_hex(&prefix)
+    } else {
+        crate::flywheel::fnv1a_hex(fallback)
+    }
 }
 
 fn build_ferrum_telemetry_json(g: &GenResult) -> json::Val {
@@ -1786,26 +1861,68 @@ pub fn complete_chat_value(
 
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
-    if is_chat {
+    let (reasoning_out, content_out, tool_calls_json_out, final_fr) = if is_chat {
         let (reasoning, content, tcs) =
             extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
         let mut msg = BTreeMap::new();
         msg.insert("role".to_string(), json::Val::Str("assistant".to_string()));
-        msg.insert("content".to_string(), json::Val::Str(content));
+        msg.insert("content".to_string(), json::Val::Str(content.clone()));
         if !reasoning.is_empty() {
-            msg.insert("reasoning_content".to_string(), json::Val::Str(reasoning));
+            msg.insert("reasoning_content".to_string(), json::Val::Str(reasoning.clone()));
         }
+        let tc_vals: Vec<json::Val> = tcs.iter().map(|t| t.to_openai_json()).collect();
+        let tc_json = if tc_vals.is_empty() {
+            "[]".to_string()
+        } else {
+            json::Val::Arr(tc_vals.clone()).to_json()
+        };
         let fr = if !tcs.is_empty() {
-            msg.insert("tool_calls".to_string(), json::Val::Arr(tcs.iter().map(|t| t.to_openai_json()).collect()));
+            msg.insert("tool_calls".to_string(), json::Val::Arr(tc_vals));
             "tool_calls"
         } else {
             gen.finish_reason
         };
         choice.insert("message".to_string(), json::Val::Obj(msg));
         choice.insert("finish_reason".to_string(), json::Val::Str(fr.to_string()));
+        (reasoning, content, tc_json, fr)
     } else {
-        choice.insert("text".to_string(), json::Val::Str(gen.text));
+        choice.insert("text".to_string(), json::Val::Str(gen.text.clone()));
         choice.insert("finish_reason".to_string(), json::Val::Str(gen.finish_reason.to_string()));
+        (String::new(), gen.text.clone(), "[]".to_string(), gen.finish_reason)
+    };
+    if let Some(ref fw) = state.flywheel {
+        let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let messages_json = if is_chat {
+            json::Val::Arr(msgs_slice.to_vec()).to_json()
+        } else {
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), json::Val::Str("user".to_string()));
+            um.insert("content".to_string(), json::Val::Str(prompt.clone()));
+            json::Val::Arr(vec![json::Val::Obj(um)]).to_json()
+        };
+        fw.try_record_turn(crate::flywheel::FlywheelTurnRecord {
+            req_id: req_id.clone(),
+            model: model_name.clone(),
+            arch: state.model.cfg.arch_str.clone(),
+            multi_gpu: state.model.multi_gpu_mode_tag().to_string(),
+            conv_prefix_hash: conv_prefix_hash_for_msgs(msgs_slice, &prompt),
+            prompt_hash: crate::flywheel::fnv1a_hex(&prompt),
+            messages_json,
+            has_tools: raw_tools.map(|t| !t.is_empty()).unwrap_or(false),
+            prompt_tokens: gen.prompt_n,
+            completion_tokens: gen.eval_n,
+            cache_tokens: gen.reuse_n,
+            reasoning_content: reasoning_out,
+            content: content_out,
+            tool_calls_json: tool_calls_json_out,
+            finish_reason: final_fr.to_string(),
+            pp_tps: calc_pp_tps(gen.prompt_n, gen.reuse_n, gen.prompt_ms),
+            tg_tps: calc_ev_tps(gen.eval_n, gen.eval_ms, gen.use_gpu_stream),
+            draft_proposed: gen.draft_proposed,
+            draft_accepted: gen.draft_accepted,
+            started_in_think,
+            rescued_tool_call: false,
+        });
     }
 
     let mut root = BTreeMap::new();
@@ -1906,6 +2023,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     };
     let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, Some(&mut cb));
     let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
+    let mut sse_tc_json = "[]".to_string();
     if is_chat {
         if let Some(ref mut s) = sock_clone {
             let tcs = splitter.finish(|r, c| {
@@ -1927,10 +2045,50 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
                         json::Val::Obj(obj)
                     })
                     .collect();
+                sse_tc_json = json::Val::Arr(tc_vals.clone()).to_json();
                 write_sse_delta(s, &req_id, &model_name, true, None, None, Some(tc_vals));
                 fr = "tool_calls";
             }
         }
+    }
+    if let (Some(ref fw), Ok(ref g)) = (&state.flywheel, &gen) {
+        let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let (reasoning_s, content_s, _) = if is_chat {
+            extract_reasoning_and_tools_with_known(&g.text, started_in_think, &collect_tool_names(raw_tools))
+        } else {
+            (String::new(), g.text.clone(), Vec::new())
+        };
+        let messages_json = if is_chat {
+            json::Val::Arr(msgs_slice.to_vec()).to_json()
+        } else {
+            let mut um = BTreeMap::new();
+            um.insert("role".to_string(), json::Val::Str("user".to_string()));
+            um.insert("content".to_string(), json::Val::Str(prompt.clone()));
+            json::Val::Arr(vec![json::Val::Obj(um)]).to_json()
+        };
+        fw.try_record_turn(crate::flywheel::FlywheelTurnRecord {
+            req_id: req_id.clone(),
+            model: model_name.clone(),
+            arch: state.model.cfg.arch_str.clone(),
+            multi_gpu: state.model.multi_gpu_mode_tag().to_string(),
+            conv_prefix_hash: conv_prefix_hash_for_msgs(msgs_slice, &prompt),
+            prompt_hash: crate::flywheel::fnv1a_hex(&prompt),
+            messages_json,
+            has_tools: raw_tools.map(|t| !t.is_empty()).unwrap_or(false),
+            prompt_tokens: g.prompt_n,
+            completion_tokens: g.eval_n,
+            cache_tokens: g.reuse_n,
+            reasoning_content: reasoning_s,
+            content: content_s,
+            tool_calls_json: sse_tc_json,
+            finish_reason: fr.to_string(),
+            pp_tps: calc_pp_tps(g.prompt_n, g.reuse_n, g.prompt_ms),
+            tg_tps: calc_ev_tps(g.eval_n, g.eval_ms, g.use_gpu_stream),
+            draft_proposed: g.draft_proposed,
+            draft_accepted: g.draft_accepted,
+            started_in_think,
+            rescued_tool_call: false,
+        });
     }
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));

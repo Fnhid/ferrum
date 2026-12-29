@@ -285,6 +285,7 @@ pub struct OtaConfig {
     pub probe_path: String,
     pub load_timeout_s: u64,
     pub hold_timeout_s: u64,
+    pub hold_after_s: u64,
     pub drain_window_s: u64,
     pub max_defer_s: u64,
     pub respect_agent_status: bool,
@@ -295,6 +296,8 @@ pub struct OtaConfig {
     pub verify_version: bool,
     pub require_checksum: bool,
     pub takeover: bool,
+    pub flywheel: bool,
+    pub flywheel_max_mb: u64,
     pub auto_tune: bool,
     pub auto_tune_on_start: bool,
     pub auto_tune_tokens: usize,
@@ -333,6 +336,7 @@ impl OtaConfig {
             probe_path: "/v1/chat/completions".to_string(),
             load_timeout_s: 900,
             hold_timeout_s: 1800,
+            hold_after_s: 45,
             drain_window_s: 1800,
             max_defer_s: 21600,
             respect_agent_status: true,
@@ -343,6 +347,8 @@ impl OtaConfig {
             verify_version: true,
             require_checksum: true,
             takeover: true,
+            flywheel: true,
+            flywheel_max_mb: 512,
             auto_tune: true,
             auto_tune_on_start: true,
             auto_tune_tokens: 192,
@@ -497,8 +503,17 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     if let Some(x) = b("require_checksum") {
         c.require_checksum = x;
     }
+    if let Some(x) = n("hold_after_s") {
+        c.hold_after_s = x.max(1.0) as u64;
+    }
     if let Some(x) = b("takeover") {
         c.takeover = x;
+    }
+    if let Some(x) = b("flywheel") {
+        c.flywheel = x;
+    }
+    if let Some(x) = n("flywheel_max_mb") {
+        c.flywheel_max_mb = x.max(8.0) as u64;
     }
     if let Some(x) = b("auto_tune") {
         c.auto_tune = x;
@@ -1438,6 +1453,7 @@ pub struct Gateway {
     reinstall_now: AtomicBool,
     handoff_now: AtomicBool,
     autotune_now: AtomicBool,
+    drain_now: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -1473,6 +1489,7 @@ impl Gateway {
             reinstall_now: AtomicBool::new(false),
             handoff_now: AtomicBool::new(false),
             autotune_now: AtomicBool::new(false),
+            drain_now: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
     }
@@ -1585,7 +1602,7 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
     let local = peer.ip().is_loopback();
     match (method, path) {
         ("GET", "/ota/status") => write_simple(client, 200, "OK", &gw.status_json()),
-        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") if !local => {
+        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") | ("POST", "/ota/drain") if !local => {
             write_simple(client, 403, "Forbidden", r#"{"error":"control endpoints are loopback-only"}"#)
         }
         ("POST", "/ota/check") => {
@@ -1603,6 +1620,10 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
         ("POST", "/ota/autotune") => {
             gw.autotune_now.store(true, Ordering::SeqCst);
             write_simple(client, 202, "Accepted", r#"{"queued":"autotune"}"#)
+        }
+        ("POST", "/ota/drain") => {
+            gw.drain_now.store(true, Ordering::SeqCst);
+            write_simple(client, 202, "Accepted", r#"{"queued":"drain"}"#)
         }
         _ => write_simple(client, 404, "Not Found", r#"{"error":"unknown ota endpoint"}"#),
     }
@@ -2590,7 +2611,7 @@ fn run_autotune(
 
     if force_base_restart && (!running_ov.0.is_empty() || !running_ov.1.is_empty()) {
         stop_backend(bp, cfg);
-        let b = start_backend_with_overrides(cfg, binary, auth, &BTreeMap::new(), &BTreeMap::new())?;
+        let b = start_backend_with_overrides_fw(cfg, binary, auth, &BTreeMap::new(), &BTreeMap::new(), false)?;
         *bp = b;
         *running_ov = (BTreeMap::new(), BTreeMap::new());
     }
@@ -2641,7 +2662,7 @@ fn run_autotune(
             olog(&format!("autotune trial {}: arg_ov={:?} env_ov={:?}", label, cand_arg, cand_env));
 
             stop_backend(bp, cfg);
-            match start_backend_with_overrides(cfg, binary, auth, &cand_arg, &cand_env) {
+            match start_backend_with_overrides_fw(cfg, binary, auth, &cand_arg, &cand_env, false) {
                 Ok(b) => {
                     *bp = b;
                     *running_ov = (cand_arg.clone(), cand_env.clone());
@@ -2752,22 +2773,49 @@ fn open_append(p: Option<&Path>) -> Stdio {
         .unwrap_or_else(Stdio::null)
 }
 
-fn backend_command(cfg: &OtaConfig, binary: &Path, args: &[String], env: &BTreeMap<String, String>) -> Command {
+fn backend_command_fw(
+    cfg: &OtaConfig,
+    binary: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    inject_flywheel: bool,
+) -> Command {
     // Strip any host/port from the configured args: the gateway owns the public port.
-    let mut a: Vec<String> = Vec::with_capacity(args.len() + 4);
+    let mut a: Vec<String> = Vec::with_capacity(args.len() + 8);
     let mut i = 0usize;
+    let mut has_fw_arg = false;
     while i < args.len() {
         if args[i] == "--port" || args[i] == "--host" {
             i += 2;
             continue;
         }
+        if args[i] == "--flywheel-dir" {
+            has_fw_arg = true;
+        }
         a.push(args[i].clone());
         i += 1;
+    }
+    let mut eff_env = env.clone();
+    if inject_flywheel && cfg.flywheel && !has_fw_arg {
+        let fw_dir = cfg
+            .state_file
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("flywheel");
+        let fw_s = fw_dir.to_string_lossy().into_owned();
+        a.extend([
+            "--flywheel-dir".to_string(),
+            fw_s.clone(),
+            "--flywheel-max-mb".to_string(),
+            cfg.flywheel_max_mb.max(8).to_string(),
+        ]);
+        eff_env.entry("FERRUM_FLYWHEEL_DIR".to_string()).or_insert(fw_s);
     }
     a.extend(["--host".to_string(), cfg.backend_host.clone(), "--port".to_string(), cfg.backend_port.to_string()]);
     let mut cmd = headless_command(&binary.to_string_lossy());
     cmd.args(&a)
-        .envs(env)
+        .envs(&eff_env)
         .stdin(Stdio::null())
         .stdout(open_append(cfg.backend_stdout.as_deref()))
         .stderr(open_append(cfg.backend_stderr.as_deref()));
@@ -2801,13 +2849,24 @@ fn start_backend_with_overrides(
     arg_ov: &BTreeMap<String, String>,
     env_ov: &BTreeMap<String, String>,
 ) -> Result<BackendProc, String> {
+    start_backend_with_overrides_fw(cfg, binary, auth, arg_ov, env_ov, true)
+}
+
+fn start_backend_with_overrides_fw(
+    cfg: &OtaConfig,
+    binary: &Path,
+    auth: &[(String, String)],
+    arg_ov: &BTreeMap<String, String>,
+    env_ov: &BTreeMap<String, String>,
+    inject_flywheel: bool,
+) -> Result<BackendProc, String> {
     let (primary_args, effective_env) = apply_overrides(&cfg.backend_args, &cfg.backend_env, arg_ov, env_ov);
     let mut variants: Vec<Vec<String>> = vec![primary_args];
     variants.extend(cfg.backend_args_alt.iter().cloned());
     let mut last = String::from("no variants");
     for (i, args) in variants.iter().enumerate() {
         olog(&format!("starting backend variant {} ({})", i, binary.display()));
-        let mut child = match backend_command(cfg, binary, args, &effective_env).spawn() {
+        let mut child = match backend_command_fw(cfg, binary, args, &effective_env, inject_flywheel).spawn() {
             Ok(c) => c,
             Err(e) => {
                 last = format!("spawn {}: {}", binary.display(), e);
@@ -3140,15 +3199,44 @@ fn update_cycle(
         };
         if !idle {
             let since = *drain_since.get_or_insert_with(Instant::now);
-            gw.set_phase(&format!("update {} waiting for idle: {}", rel.tag, why));
-            if since.elapsed() > Duration::from_secs(cfg.drain_window_s) {
-                *drain_since = None;
-                olog(&format!("update {} deferred to next poll ({})", rel.tag, why));
-                return Cycle::DeferToNextPoll;
+            let force_drain = gw.drain_now.load(Ordering::SeqCst)
+                || since.elapsed() >= Duration::from_secs(cfg.hold_after_s.max(1));
+            if force_drain {
+                gw.set_mode(GwMode::Hold);
+                gw.set_phase(&format!("draining (holding new requests) for {}", rel.tag));
+                let hold_deadline = Instant::now() + Duration::from_secs(30);
+                let mut drained = false;
+                while Instant::now() < hold_deadline {
+                    if gw.in_flight() == 0 && backend_idle_at(cfg, &base, false, auth).0 {
+                        drained = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                if drained {
+                    gw.drain_now.store(false, Ordering::SeqCst);
+                } else {
+                    gw.set_mode(GwMode::Run);
+                    gw.set_phase(&format!("update {} waiting for idle: {}", rel.tag, why));
+                    if since.elapsed() > Duration::from_secs(cfg.drain_window_s) {
+                        *drain_since = None;
+                        olog(&format!("update {} deferred to next poll ({})", rel.tag, why));
+                        return Cycle::DeferToNextPoll;
+                    }
+                    return Cycle::Defer;
+                }
+            } else {
+                gw.set_phase(&format!("update {} waiting for idle: {}", rel.tag, why));
+                if since.elapsed() > Duration::from_secs(cfg.drain_window_s) {
+                    *drain_since = None;
+                    olog(&format!("update {} deferred to next poll ({})", rel.tag, why));
+                    return Cycle::DeferToNextPoll;
+                }
+                return Cycle::Defer;
             }
-            return Cycle::Defer;
         }
         *drain_since = None;
+        gw.drain_now.store(false, Ordering::SeqCst);
         gw.set_mode(GwMode::Hold);
         gw.set_phase(&format!("draining for {}", rel.tag));
         if !gw.wait_drained(Duration::from_secs(10)) || !backend_idle_at(cfg, &base, false, auth).0 {
@@ -4298,6 +4386,26 @@ mod tests {
             .into_iter().map(String::from).collect();
         let names_pp: Vec<String> = default_tune_axes(&pp_cfg).into_iter().map(|a| a.name).collect();
         assert!(!names_pp.contains(&"tp_ar".into()) && !names_pp.contains(&"tp_moe".into()));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ota_v018_drain_config_and_flywheel_injection() {
+        let d = tmpdir("v018fw");
+        let parsed = parse_config(
+            &json::parse(r#"{"hold_after_s":12,"flywheel":true,"flywheel_max_mb":128}"#).unwrap(),
+            &d,
+        );
+        assert_eq!(parsed.hold_after_s, 12);
+        assert!(parsed.flywheel);
+        assert_eq!(parsed.flywheel_max_mb, 128);
+        let cmd_live = backend_command_fw(&parsed, Path::new("ferrum"), &["serve".into()], &BTreeMap::new(), true);
+        let live_args: Vec<String> = cmd_live.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(live_args.iter().any(|a| a == "--flywheel-dir"), "missing --flywheel-dir: {:?}", live_args);
+        assert!(live_args.iter().any(|a| a == "--flywheel-max-mb"));
+        let cmd_trial = backend_command_fw(&parsed, Path::new("ferrum"), &["serve".into()], &BTreeMap::new(), false);
+        let trial_args: Vec<String> = cmd_trial.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!trial_args.iter().any(|a| a == "--flywheel-dir"), "trial must skip flywheel: {:?}", trial_args);
         let _ = fs::remove_dir_all(&d);
     }
 }

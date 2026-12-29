@@ -1132,6 +1132,11 @@ pub struct TuiState {
     pub model_size: Option<u64>,
     pub ferrum_gpu_mb: u64,
     pub ferrum_cpu_mb: u64,
+    pub multi_gpu_summary: String,
+    pub expert_residency: Option<json::Val>,
+    pub flywheel_status: Option<json::Val>,
+    pub ota_status: Option<json::Val>,
+    ota_at: Option<Instant>,
     pub vram_total_cfg: f64,
     pub slots: Vec<SlotView>,
     prev_slots: HashMap<usize, SlotView>,
@@ -1222,6 +1227,11 @@ impl Default for TuiState {
             model_size: None,
             ferrum_gpu_mb: 0,
             ferrum_cpu_mb: 0,
+            multi_gpu_summary: String::new(),
+            expert_residency: None,
+            flywheel_status: None,
+            ota_status: None,
+            ota_at: None,
             vram_total_cfg: 16.0 * GIB,
             slots: Vec::new(),
             prev_slots: HashMap::new(),
@@ -1652,6 +1662,14 @@ pub fn poll_once(
                     st.ferrum_gpu_mb = v.get("ferrum_gpu_mb").and_then(|x| x.as_usize()).unwrap_or(0) as u64;
                     st.ferrum_cpu_mb = v.get("ferrum_cpu_mb").and_then(|x| x.as_usize()).unwrap_or(0) as u64;
                     st.inprocess_agent = v.get("inprocess_agent").and_then(|x| x.as_bool()).unwrap_or(false);
+                    if let Some(mgd) = v.get("multi_gpu_detail") {
+                        let md = mgd.get("mode").and_then(|x| x.as_str()).unwrap_or("single");
+                        let gc = mgd.get("gpu_count").and_then(|x| x.as_usize()).unwrap_or(1);
+                        let d3 = mgd.get("can_draft3").and_then(|x| x.as_bool()).unwrap_or(false);
+                        st.multi_gpu_summary = format!("{} ({}g{})", md, gc, if d3 { "·d3" } else { "" });
+                    }
+                    st.expert_residency = v.get("expert_residency").cloned();
+                    st.flywheel_status = v.get("flywheel").cloned();
                     if let Some(ts) = v.get("total_slots").and_then(|x| x.as_usize()).filter(|&n| n > 0) {
                         st.total_slots = ts;
                     }
@@ -1677,6 +1695,18 @@ pub fn poll_once(
             }
         }
         st.props_at = Some(now);
+    }
+
+    let need_ota = st.ota_at.map(|t| t.elapsed().as_secs() >= 10).unwrap_or(true);
+    if st.online && need_ota {
+        if let Ok(r) = http_request("GET", &format!("{}/ota/status", root), &hdrs, None, 1) {
+            if r.status < 400 {
+                if let Ok(v) = json::parse(&String::from_utf8_lossy(&r.body)) {
+                    st.ota_status = Some(v);
+                }
+            }
+        }
+        st.ota_at = Some(now);
     }
 
     // Read status.json & live-output.txt
@@ -2157,6 +2187,32 @@ fn panel_last_llm(st: &TuiState, width: usize, height: usize, pal: Palette) -> V
     if let Some(np) = st.n_params {
         let sz_s = st.model_size.map(|s| format!(" · {}", fmt_gb(Some(s as f64)))).unwrap_or_default();
         p.kv("모델", &format!("{:.1}B{}", np as f64 / 1e9, sz_s), 12, "fg");
+    }
+    if !st.multi_gpu_summary.is_empty() {
+        p.kv("병렬", &st.multi_gpu_summary, 12, "cyan");
+    }
+    if let Some(ref er) = st.expert_residency {
+        let rs = er.get("resident_slots").and_then(|v| v.as_usize()).unwrap_or(0);
+        let ts = er.get("total_slots").and_then(|v| v.as_usize()).unwrap_or(0);
+        let live_c = er.get("live_covered_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let dr = er.get("drift_pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        p.kv("Residency", &format!("{}/{} · live {:.1}% (Δ{:.1}%)", rs, ts, live_c, dr), 12, "ok");
+    }
+    if let Some(ref ota) = st.ota_status {
+        let dv = ota.get("backend_version").and_then(|v| v.as_str()).unwrap_or("?");
+        let at_g = ota
+            .get("autotune")
+            .and_then(|a| a.get("gain_pct"))
+            .and_then(|v| v.as_f64())
+            .map(|g| format!(" · {:+.1}%", g))
+            .unwrap_or_default();
+        let win = ota
+            .get("autotune")
+            .and_then(|a| a.get("winner_label"))
+            .and_then(|v| v.as_str())
+            .map(|w| format!(" ({})", w))
+            .unwrap_or_default();
+        p.kv("OTA", &format!("v{}{}{}", dv, at_g, win), 12, "fg");
     }
     p.render(height)
 }
@@ -2658,6 +2714,21 @@ pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool)
                 lp.text(&format!("[Doctor] {}", clean_inline(doc_txt.lines().next().unwrap_or(""))), "cyan");
             }
             lp.text(&format!("[Fine-Tuning Dataset] SFT={} DPO={}", st.sft_count, st.dpo_count), "ok");
+            if let Some(ref fw) = st.flywheel_status {
+                if fw.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let tp = fw.get("tokens_prompt").and_then(|v| v.as_usize()).unwrap_or(0) as u64;
+                    let tc = fw.get("tokens_completion").and_then(|v| v.as_usize()).unwrap_or(0) as u64;
+                    let g = fw.get("gold_turns").and_then(|v| v.as_usize()).unwrap_or(0);
+                    let rj = fw.get("rejected_turns").and_then(|v| v.as_usize()).unwrap_or(0);
+                    let hn = fw.get("hardneg_records").and_then(|v| v.as_usize()).unwrap_or(0);
+                    let mb = fw.get("disk_bytes").and_then(|v| v.as_f64()).unwrap_or(0.0) / (1024.0 * 1024.0);
+                    let cap = fw.get("max_mb").and_then(|v| v.as_usize()).unwrap_or(0);
+                    lp.text(
+                        &format!("[Flywheel] tok {}/{} gold={} rej={} hn={} ({:.1}/{}MB)", fmt_int(Some(tp)), fmt_int(Some(tc)), g, rj, hn, mb, cap),
+                        "cyan",
+                    );
+                }
+            }
             if let Some(arr) = st.benchmark.as_ref().and_then(|b| b.get("models")).and_then(|v| v.as_arr()) {
                 for bm in arr.iter().take(3) {
                     let mk = bm.get("model_key").and_then(|v| v.as_str()).unwrap_or("-");

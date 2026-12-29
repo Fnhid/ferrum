@@ -685,6 +685,7 @@ pub struct Model {
     dflash: Option<DFlash2Engine>,
     dual_step_mu: std::sync::Mutex<()>,
     ram_cache: std::sync::Mutex<Option<crate::ram_cache::RamKvCache>>,
+    pub flywheel: std::sync::OnceLock<Arc<crate::flywheel::FlywheelCollector>>,
     pub gpu_bytes_uploaded: u64,
     pub cpu_bytes_resident: u64,
     pub n_gpu_tensors: usize,
@@ -1109,6 +1110,7 @@ impl Model {
             dflash,
             dual_step_mu: std::sync::Mutex::new(()),
             ram_cache: std::sync::Mutex::new(None),
+            flywheel: std::sync::OnceLock::new(),
             gpu_bytes_uploaded,
             cpu_bytes_resident,
             n_gpu_tensors,
@@ -1239,6 +1241,40 @@ impl Model {
             "hybrid_sharded2"
         } else {
             "single"
+        }
+    }
+
+    pub fn multi_gpu_gpu_count(&self) -> usize {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.stage_count()
+        } else if self.engine.gpu_peer.is_some() {
+            2
+        } else if self.engine.gpu.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn multi_gpu_can_draft3(&self) -> bool {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.can_draft3()
+        } else if let Some(dual) = &self.dual_stream {
+            dual.can_draft3()
+        } else if let Some(plan) = &self.gpu_stream {
+            plan.can_draft3()
+        } else {
+            false
+        }
+    }
+
+    pub fn expert_residency_stats(&self) -> Option<crate::gpu_stream::ExpertResidencyStats> {
+        self.gpu_stream.as_ref().and_then(|p| p.expert_residency_stats())
+    }
+
+    pub fn flush_expert_hist(&self) {
+        if let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) {
+            plan.dump_expert_hist(dev);
         }
     }
 
@@ -2171,7 +2207,7 @@ impl Model {
         slot.ple_token_hist.push(cur_tok);
         let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
         let ple_hist_for_overlap = &slot.ple_token_hist;
-        let mut drafts = if eff_draft > 0 {
+        let (mut drafts, mtp_d1_margin, mtp_d2_margin) = if eff_draft > 0 {
             let draft_res = if let Some((ppn, devs)) = ppn_ctx {
                 ppn.mtp_refresh_and_draft(
                     devs, slot.id,
@@ -2245,12 +2281,12 @@ impl Model {
                     ds.truncate(2);
                 }
             }
-            ds
+            (ds, d1_margin, d2_margin)
         } else {
             if has_ple {
                 self.gather_ple_row(ple_hist_for_overlap, &mut cur_ple);
             }
-            Vec::new()
+            (Vec::new(), 0.0, 0.0)
         };
         let _ = &mut drafts;
 
@@ -2438,6 +2474,21 @@ impl Model {
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
         }
         slot.spec_adapt.record(draft_proposed, accepted);
+        if let Some(fw) = self.flywheel.get() {
+            fw.record_spec_stats(draft_proposed, accepted, &out_toks);
+            if draft_proposed > 0 && accepted < draft_proposed {
+                let tail_start = slot.tokens.len().saturating_sub(32);
+                fw.try_record_spec_mismatch(
+                    slot.tokens[tail_start..].to_vec(),
+                    cur_tok,
+                    drafts.clone(),
+                    out_toks.clone(),
+                    accepted.min(255) as u8,
+                    mtp_d1_margin,
+                    mtp_d2_margin,
+                );
+            }
+        }
         if let Some((plan, dev)) = single_ctx {
             plan.maybe_dump_expert_hist(dev);
         }
@@ -4210,6 +4261,22 @@ impl Model {
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
         }
         slot.spec_adapt.record(draft_depth_max, accepted);
+        if let Some(fw) = self.flywheel.get() {
+            fw.record_spec_stats(draft_proposed, accepted, &out_toks);
+            if draft_proposed > 0 && accepted < draft_proposed {
+                let tail_start = slot.tokens.len().saturating_sub(32);
+                let d_ids: Vec<u32> = tree_nodes.iter().take(draft_proposed).map(|n| n.tok).collect();
+                fw.try_record_spec_mismatch(
+                    slot.tokens[tail_start..].to_vec(),
+                    cur_tok,
+                    d_ids,
+                    out_toks.clone(),
+                    accepted.min(255) as u8,
+                    0.0,
+                    0.0,
+                );
+            }
+        }
         if let Some((plan, dev)) = single_ctx {
             plan.maybe_dump_expert_hist(dev);
         }

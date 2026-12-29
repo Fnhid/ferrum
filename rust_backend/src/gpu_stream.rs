@@ -8946,6 +8946,80 @@ pub fn expert_hist_path() -> Option<String> {
         .clone()
 }
 
+pub fn vocab_freq_path() -> Option<String> {
+    if let Ok(p) = std::env::var("FERRUM_VOCAB_FREQ") {
+        if !p.trim().is_empty() {
+            return Some(p.trim().to_string());
+        }
+    }
+    if let Ok(dir) = std::env::var("FERRUM_FLYWHEEL_DIR") {
+        if !dir.trim().is_empty() {
+            let p = std::path::PathBuf::from(dir.trim()).join("vocab_freq.txt");
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(hp) = expert_hist_path() {
+        if let Some(par) = std::path::Path::new(&hp).parent() {
+            let p = par.join("vocab_freq.txt");
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExpertResidencyStats {
+    pub resident_slots: usize,
+    pub total_slots: usize,
+    pub boot_covered_pct: f64,
+    pub live_covered_pct: f64,
+    pub optimal_covered_pct: f64,
+    pub drift_pct: f64,
+    pub dump_count: u64,
+}
+
+struct ExpertResidencyMeta {
+    resident_flat: Vec<bool>,
+    resident_slots: usize,
+    total_slots: usize,
+    boot_covered: f64,
+    layer_ids: Vec<usize>,
+    layer_costs: Vec<usize>,
+    budget_bytes: u64,
+    mtp_boost: u64,
+}
+
+/// Blend cumulative GPU routing counts since process boot (`raw - prev_raw`) into the persisted
+/// long-term EMA histogram (`merged`). On the first dump after loading a prior histogram, decays
+/// the prior once by `7/8` so short restarts/probes never wipe out historical hot experts.
+fn blend_expert_hist_ema(merged: &mut [u64], prev_raw: &mut [u32], raw: &[u32], apply_decay: bool) {
+    if apply_decay {
+        for v in merged.iter_mut() {
+            *v = (*v * 7) / 8;
+        }
+    }
+    let n = merged.len().min(prev_raw.len()).min(raw.len());
+    let mut max_val = 0u64;
+    for i in 0..n {
+        let delta = raw[i].saturating_sub(prev_raw[i]) as u64;
+        prev_raw[i] = raw[i];
+        let nv = merged[i].saturating_add(delta);
+        merged[i] = nv;
+        if nv > max_val {
+            max_val = nv;
+        }
+    }
+    if max_val > 1_000_000 {
+        for v in merged.iter_mut() {
+            *v >>= 1;
+        }
+    }
+}
+
 /// Load a router histogram written by `dump_expert_hist`:
 /// whitespace-separated u32 counts, row-major [layer][expert],
 /// `#` comment lines ignored. Returns None on any shape mismatch.
@@ -9068,11 +9142,22 @@ fn gpt2_byte_to_unicode_inv() -> [i16; 512] {
     inv
 }
 
+#[cfg(test)]
 fn build_mtp_shortlist_from_meta(
     tokens: &[String],
     tok_types: Option<&[i32]>,
     vocab_size: usize,
     cap: usize,
+) -> Option<Vec<u32>> {
+    build_mtp_shortlist_from_meta_with_freq(tokens, tok_types, vocab_size, cap, None)
+}
+
+fn build_mtp_shortlist_from_meta_with_freq(
+    tokens: &[String],
+    tok_types: Option<&[i32]>,
+    vocab_size: usize,
+    cap: usize,
+    freq_map: Option<&HashMap<u32, u64>>,
 ) -> Option<Vec<u32>> {
     let n_tok = tokens.len().min(vocab_size);
     if cap == 0 || cap >= n_tok || n_tok < 98304 {
@@ -9124,6 +9209,22 @@ fn build_mtp_shortlist_from_meta(
                 }
             }
         }
+    }
+    if let Some(fm) = freq_map {
+        ascii_cands.sort_by(|a, b| {
+            fm.get(b)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&fm.get(a).copied().unwrap_or(0))
+                .then_with(|| a.cmp(b))
+        });
+        other_cands.sort_by(|a, b| {
+            fm.get(b)
+                .copied()
+                .unwrap_or(0)
+                .cmp(&fm.get(a).copied().unwrap_or(0))
+                .then_with(|| a.cmp(b))
+        });
     }
     let mut sel: Vec<u32> = Vec::with_capacity(cap);
     for id in mandatory {
@@ -9196,7 +9297,16 @@ fn build_mtp_shortlist(gguf: &GgufModelFile, vocab_size: usize) -> Option<Vec<u3
         }
         _ => None,
     };
-    build_mtp_shortlist_from_meta(&tokens, tok_types.as_deref(), vocab_size, cap)
+    let freq_map = vocab_freq_path()
+        .and_then(|p| crate::flywheel::load_vocab_freq(std::path::Path::new(&p)))
+        .map(|rows| {
+            let mut m = HashMap::with_capacity(rows.len());
+            for (id, c) in rows {
+                m.insert(id, c);
+            }
+            m
+        });
+    build_mtp_shortlist_from_meta_with_freq(&tokens, tok_types.as_deref(), vocab_size, cap, freq_map.as_ref())
 }
 
 fn plan_expert_residency(
@@ -9281,7 +9391,7 @@ fn upload_expert_residency(
     exps_mapped_bytes: &mut u64,
     vram_moe_set: &mut std::collections::HashSet<usize>,
     pcie_moe_set: &mut std::collections::HashSet<usize>,
-) -> Result<Option<f32>, String> {
+) -> Result<(Option<f32>, Option<ExpertResidencyMeta>), String> {
     let n_exp = cfg.n_experts;
     // Group tensors by layer, preserving deferred (tier, layer) order.
     let mut layer_ids: Vec<usize> = Vec::new();
@@ -9353,7 +9463,7 @@ fn upload_expert_residency(
             });
             owned_bufs.push(wbuf);
         }
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let hist_layers = cfg.n_layers + cfg.n_nextn_layers;
@@ -9495,7 +9605,25 @@ fn upload_expert_residency(
     }
     // Effective mapped *read* fraction (1 - covered routing mass) for
     // the adaptive spec cost model; byte fraction would overstate it.
-    Ok(covered.map(|c| (1.0 - c) as f32))
+    let mut resident_flat = vec![false; hist_layers * n_exp];
+    for (i, &lid) in layer_ids.iter().enumerate() {
+        if lid < hist_layers {
+            for eid in 0..n_exp {
+                resident_flat[lid * n_exp + eid] = resident[i][eid];
+            }
+        }
+    }
+    let meta = ExpertResidencyMeta {
+        resident_flat,
+        resident_slots,
+        total_slots: layer_ids.len() * n_exp,
+        boot_covered: covered.unwrap_or(0.0),
+        layer_ids,
+        layer_costs,
+        budget_bytes: budget,
+        mtp_boost: boost,
+    };
+    Ok((covered.map(|c| (1.0 - c) as f32), Some(meta)))
 }
 
 struct Kernels {
@@ -9922,6 +10050,11 @@ pub struct GpuStreamPlan {
     exp_hist_experts: usize,
     exp_hist_path: Option<String>,
     exp_hist_steps: AtomicUsize,
+    exp_hist_merged: Mutex<Vec<u64>>,
+    exp_hist_prev_raw: Mutex<Vec<u32>>,
+    exp_hist_need_decay: std::sync::atomic::AtomicBool,
+    exp_hist_dump_count: std::sync::atomic::AtomicU64,
+    exp_residency: Option<ExpertResidencyMeta>,
     prof: Mutex<StageProfiler>,
     mu: Mutex<()>,
 }
@@ -10796,14 +10929,17 @@ impl GpuStreamPlan {
         }
 
         let mut residency_read_frac: Option<f32> = None;
+        let mut residency_meta: Option<ExpertResidencyMeta> = None;
         if residency && !deferred_exps.is_empty() {
-            residency_read_frac = upload_expert_residency(
+            let (rf, rm) = upload_expert_residency(
                 rocm, gguf, cfg, deferred_exps, &mut vram_rem,
                 &mut weights, &mut owned_bufs,
                 &mut vram_used_bytes, &mut mapped_used_bytes,
                 &mut exps_total_bytes, &mut exps_mapped_bytes,
                 &mut vram_moe_set, &mut pcie_moe_set,
             )?;
+            residency_read_frac = rf;
+            residency_meta = rm;
         }
         for (_tier, _lidx, name) in deferred_embd {
             let ti: &TensorInfo = &gguf.tensors[&name];
@@ -11058,6 +11194,19 @@ impl GpuStreamPlan {
         let w_out_hc_di = gw("output_hc_down.weight");
         let w_out_hc_up = gw("output_hc_up.weight");
 
+        let prior_hist = exp_hist_path
+            .as_deref()
+            .and_then(|p| load_expert_hist(p, exp_hist_layers, exp_hist_experts));
+        let exp_hist_need_decay = prior_hist.is_some();
+        let mut exp_hist_merged = vec![0u64; exp_hist_layers * exp_hist_experts];
+        if let Some(ph) = prior_hist {
+            for (l, row) in ph.iter().enumerate() {
+                for (e, &v) in row.iter().enumerate() {
+                    exp_hist_merged[l * exp_hist_experts + e] = v;
+                }
+            }
+        }
+        let exp_hist_prev_raw = vec![0u32; exp_hist_layers * exp_hist_experts];
         let plan = Self {
             module, k, weights, resolved_layers,
             w_token_embd, w_output, w_out_hc_norm, w_out_hc_di, w_out_hc_up,
@@ -11092,6 +11241,11 @@ impl GpuStreamPlan {
             exp_hist_experts,
             exp_hist_path,
             exp_hist_steps: AtomicUsize::new(0),
+            exp_hist_merged: Mutex::new(exp_hist_merged),
+            exp_hist_prev_raw: Mutex::new(exp_hist_prev_raw),
+            exp_hist_need_decay: std::sync::atomic::AtomicBool::new(exp_hist_need_decay),
+            exp_hist_dump_count: std::sync::atomic::AtomicU64::new(0),
+            exp_residency: residency_meta,
             prof: Mutex::new(StageProfiler::new()),
             mu: Mutex::new(()),
         };
@@ -11163,8 +11317,17 @@ impl GpuStreamPlan {
         };
         let _ = dev.raw_stream_sync();
         let total = self.exp_hist_layers * self.exp_hist_experts;
-        let counts = unsafe {
+        let raw = unsafe {
             std::slice::from_raw_parts(self.exp_hist_host as *const u32, total)
+        };
+        let apply_decay = self
+            .exp_hist_need_decay
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let merged_snapshot = {
+            let mut merged = self.exp_hist_merged.lock().unwrap();
+            let mut prev = self.exp_hist_prev_raw.lock().unwrap();
+            blend_expert_hist_ema(&mut merged, &mut prev, raw, apply_decay);
+            merged.clone()
         };
         let mut out = format!(
             "# ferrum expert hist v1 layers={} experts={}\n",
@@ -11175,7 +11338,7 @@ impl GpuStreamPlan {
                 if e > 0 {
                     out.push(' ');
                 }
-                out.push_str(&counts[l * self.exp_hist_experts + e].to_string());
+                out.push_str(&merged_snapshot[l * self.exp_hist_experts + e].to_string());
             }
             out.push('\n');
         }
@@ -11183,7 +11346,78 @@ impl GpuStreamPlan {
         let tmp = format!("{path}.tmp");
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(&tmp, path);
+            self.exp_hist_dump_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    pub fn expert_residency_stats(&self) -> Option<ExpertResidencyStats> {
+        let meta = self.exp_residency.as_ref()?;
+        let n_exp = self.exp_hist_experts;
+        let total = self.exp_hist_layers * n_exp;
+        let merged = self.exp_hist_merged.lock().ok()?;
+        let prev = self.exp_hist_prev_raw.lock().ok()?;
+        let mut live_flat = merged.clone();
+        if !self.exp_hist_host.is_null() && total == live_flat.len() {
+            let raw = unsafe { std::slice::from_raw_parts(self.exp_hist_host as *const u32, total) };
+            for i in 0..total {
+                live_flat[i] = live_flat[i].saturating_add(raw[i].saturating_sub(prev[i]) as u64);
+            }
+        }
+        drop(prev);
+        drop(merged);
+        let mut hit = 0u64;
+        let mut tot = 0u64;
+        let mut counts_2d = vec![vec![0u64; n_exp]; self.exp_hist_layers];
+        for &lid in &meta.layer_ids {
+            if lid >= self.exp_hist_layers {
+                continue;
+            }
+            for eid in 0..n_exp {
+                let idx = lid * n_exp + eid;
+                let c = live_flat.get(idx).copied().unwrap_or(0);
+                counts_2d[lid][eid] = c;
+                tot += c;
+                if meta.resident_flat.get(idx).copied().unwrap_or(false) {
+                    hit += c;
+                }
+            }
+        }
+        let live_cov = if tot > 0 { (hit as f64 / tot as f64) * 100.0 } else { meta.boot_covered * 100.0 };
+        let opt_cov = if tot > 0 {
+            let opt = plan_expert_residency(
+                Some(&counts_2d),
+                &meta.layer_ids,
+                &meta.layer_costs,
+                n_exp,
+                meta.budget_bytes,
+                self.local_cfg.n_layers,
+                meta.mtp_boost,
+            );
+            let mut ohit = 0u64;
+            for (i, &lid) in meta.layer_ids.iter().enumerate() {
+                if lid >= self.exp_hist_layers {
+                    continue;
+                }
+                for eid in 0..n_exp {
+                    if opt[i][eid] {
+                        ohit += counts_2d[lid][eid];
+                    }
+                }
+            }
+            (ohit as f64 / tot as f64) * 100.0
+        } else {
+            live_cov
+        };
+        Some(ExpertResidencyStats {
+            resident_slots: meta.resident_slots,
+            total_slots: meta.total_slots,
+            boot_covered_pct: meta.boot_covered * 100.0,
+            live_covered_pct: live_cov,
+            optimal_covered_pct: opt_cov,
+            drift_pct: (opt_cov - live_cov).max(0.0),
+            dump_count: self.exp_hist_dump_count.load(std::sync::atomic::Ordering::Relaxed),
+        })
     }
 
     pub fn min_swa_chunk_limit(&self) -> usize {
@@ -17927,7 +18161,7 @@ impl Tp2StreamPlan {
         }
 
         let (snap0, snap1, snap_ring, snap_ring_stride, snap_ring_n) = if snap0_b == 0 && snap1_b == 1 && b_cnt >= 4 && !r.snap_bufs[2].is_null() {
-            (r.snap_bufs[0], r.snap_bufs[1], r.snap_bufs[2], (r.snap_total_bytes / 4) as i32, (b_cnt - 1).min(3) as i32)
+            (r.snap_bufs[0], r.snap_bufs[1], r.snap_bufs[2], (r.snap_total_bytes / 4) as i32, -2)
         } else {
             (
                 if snap0_b >= 0 { r.snap_bufs[0] } else { std::ptr::null_mut() },
@@ -18306,7 +18540,7 @@ impl Tp2StreamPlan {
             let snap0_1 = if snap0_b >= 0 { self.ranks[1].snap_bufs[0] } else { std::ptr::null_mut() };
             let snap1_1 = if snap1_b >= 0 { self.ranks[1].snap_bufs[1] } else { std::ptr::null_mut() };
             let (sr0, srs0, srn0) = if snap0_b == 0 && snap1_b == 1 && b_cnt >= 4 && !self.ranks[0].snap_bufs[2].is_null() {
-                (self.ranks[0].snap_bufs[2], (self.ranks[0].snap_total_bytes / 4) as i32, (b_cnt - 1).min(3) as i32)
+                (self.ranks[0].snap_bufs[2], (self.ranks[0].snap_total_bytes / 4) as i32, -2)
             } else if snap1_b == -2 && b_cnt >= 2 {
                 let (p, s, cap) = self.ranks[0].snap_ring_snapshot();
                 (p, s, cap.min((b_cnt - 1) as i32))
@@ -18314,7 +18548,7 @@ impl Tp2StreamPlan {
                 (std::ptr::null_mut(), 0, 0)
             };
             let (sr1, srs1, srn1) = if snap0_b == 0 && snap1_b == 1 && b_cnt >= 4 && !self.ranks[1].snap_bufs[2].is_null() {
-                (self.ranks[1].snap_bufs[2], (self.ranks[1].snap_total_bytes / 4) as i32, (b_cnt - 1).min(3) as i32)
+                (self.ranks[1].snap_bufs[2], (self.ranks[1].snap_total_bytes / 4) as i32, -2)
             } else if snap1_b == -2 && b_cnt >= 2 {
                 let (p, s, cap) = self.ranks[1].snap_ring_snapshot();
                 (p, s, cap.min((b_cnt - 1) as i32))
@@ -19446,7 +19680,7 @@ unsafe fn run_pp_stage_layers(
     let hc = cfg.hc_count;
     let (snap0, snap1, snap_ring, snap_ring_stride, snap_ring_n) =
         if snap0_b == 0 && snap1_b == 1 && b_cnt >= 4 && !stage.snap_bufs[2].is_null() {
-            (stage.snap_bufs[0], stage.snap_bufs[1], stage.snap_bufs[2], (stage.snap_total_bytes / 4) as i32, (b_cnt - 1).min(3) as i32)
+            (stage.snap_bufs[0], stage.snap_bufs[1], stage.snap_bufs[2], (stage.snap_total_bytes / 4) as i32, -2)
         } else {
             (
                 if snap0_b >= 0 { stage.snap_bufs[0] } else { std::ptr::null_mut() },
@@ -19984,6 +20218,10 @@ impl PpNStreamPlan {
             stages, p2p_links, handoff_host, handoff_src, handoff_dst,
             ev_handoff, ev_handoff_done, decode_waiters: AtomicUsize::new(0), vram_used_bytes, mapped_used_bytes,
         })
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.stages.len()
     }
 
     pub fn min_swa_chunk_limit(&self) -> usize {
@@ -23023,6 +23261,115 @@ mod tests {
         let h = load_expert_hist(&path, 2, 3).unwrap();
         assert_eq!(h, vec![vec![1, 2, 3], vec![4, 5, 6]]);
         assert!(load_expert_hist(&path, 3, 3).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn expert_hist_ema_and_vocab_freq_shortlist_boost() {
+        let mut merged = vec![800u64, 80, 0];
+        let mut prev_raw = vec![0u32, 0, 0];
+        let raw1 = vec![100u32, 0, 20];
+        blend_expert_hist_ema(&mut merged, &mut prev_raw, &raw1, true);
+        assert_eq!(merged, vec![800, 70, 20]);
+        let raw2 = vec![115u32, 5, 20];
+        blend_expert_hist_ema(&mut merged, &mut prev_raw, &raw2, false);
+        assert_eq!(merged, vec![815, 75, 20]);
+        let raw3 = vec![1_000_500u32, 5, 20];
+        blend_expert_hist_ema(&mut merged, &mut prev_raw, &raw3, false);
+        assert!(merged[0] <= 501_000 && merged[1] > 0);
+
+        let vocab = 100_000usize;
+        let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        let mut fm = HashMap::new();
+        fm.insert(95_000u32, 9999u64);
+        let sl_base = build_mtp_shortlist_from_meta_with_freq(&tokens, None, vocab, 16_384, None).unwrap();
+        let sl_boost = build_mtp_shortlist_from_meta_with_freq(&tokens, None, vocab, 16_384, Some(&fm)).unwrap();
+        assert!(sl_base.binary_search(&95_000).is_err());
+        assert!(sl_boost.binary_search(&95_000).is_ok());
+        assert!(sl_boost.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn v018_multigpu_draft3_mismatch_greedy_parity() {
+        use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+        use crate::model::{LoadOptions, Model};
+        let eng0 = HybridEngine::init(BackendChoice::Auto, Some(0), 2, None);
+        if eng0.gpu.is_none() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("ferrum_v018_d3_parity_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_qwen4_dual_gpu_gguf(64)).unwrap();
+        let make_o = || {
+            let mut o = LoadOptions::default();
+            o.n_slots = 2; o.unified_kv = true; o.n_ctx = 512;
+            o
+        };
+        let seq: Vec<u32> = (0..16).map(|i| ((i * 7 + 3) % 64) as u32).collect();
+        let run_ref = |m: &Model| -> Vec<u32> {
+            let mut p = m.new_kv_pool();
+            let (s, r, _) = p.acquire_slot(&seq).unwrap();
+            m.notify_slot_acquired(s, r);
+            let (first, _) = m.eval_tokens_prefill(&mut p.slots[s], &seq, false, false);
+            let mut cur = first.unwrap();
+            let mut out = vec![cur];
+            while out.len() < 14 {
+                let (nxt, _) = m.eval_single_argmax(&mut p.slots[s], cur);
+                cur = nxt.unwrap();
+                out.push(cur);
+            }
+            out
+        };
+        let run_d3 = |m: &Model| -> (Vec<u32>, bool) {
+            let mut p = m.new_kv_pool();
+            let (s, r, _) = p.acquire_slot(&seq).unwrap();
+            m.notify_slot_acquired(s, r);
+            let (first, _) = m.eval_tokens_prefill(&mut p.slots[s], &seq, false, true);
+            let mut cur = first.unwrap();
+            let mut out = vec![cur];
+            let mut saw_d3 = false;
+            while out.len() < 14 {
+                let (dp, da, toks) = m.gpu_mtp_step(&mut p.slots[s], cur, 3).unwrap();
+                if dp == 3 && da < 3 { saw_d3 = true; }
+                for t in toks {
+                    out.push(t);
+                    cur = t;
+                    if out.len() >= 14 { break; }
+                }
+            }
+            (out, saw_d3)
+        };
+        std::env::set_var("FERRUM_TP_AR", "fp32");
+        std::env::set_var("FERRUM_TP_MOE", "tp");
+        std::env::set_var("FERRUM_MTP_ALLOW_D3", "1");
+        std::env::set_var("FERRUM_MTP_D3_MARGIN", "0");
+        let m_s = Model::load(&path, eng0, make_o(), None).unwrap();
+        let ref_toks = run_ref(&m_s);
+
+        let eng_tp = HybridEngine::init_multi(BackendChoice::Auto, DeviceSpec::Pair(0, 0), MultiGpuMode::Tp, None, 2, None);
+        let m_tp = Model::load(&path, eng_tp, make_o(), None).unwrap();
+        let (tp_toks, tp_d3) = run_d3(&m_tp);
+        assert!(tp_d3, "expected Draft-3 mismatch during TP=2 test");
+        assert_eq!(tp_toks, ref_toks, "TP=2 Draft-3 parity mismatch: got {tp_toks:?} vs {ref_toks:?}");
+
+        let eng_pp = HybridEngine::init_multi(BackendChoice::Auto, DeviceSpec::Pair(0, 0), MultiGpuMode::Pp, None, 2, None);
+        let m_pp = Model::load(&path, eng_pp, make_o(), None).unwrap();
+        let (pp_toks, pp_d3) = run_d3(&m_pp);
+        assert!(pp_d3, "expected Draft-3 mismatch during PP=2 test");
+        assert_eq!(pp_toks, ref_toks, "PP=2 Draft-3 parity mismatch: got {pp_toks:?} vs {ref_toks:?}");
+
+        let has_2gpus = crate::backend_cuda::enumerate_cuda_devices().len() >= 2
+            || crate::backend_rocm::enumerate_rocm_devices().len() >= 2;
+        if has_2gpus {
+            let eng_tp2 = HybridEngine::init_multi(BackendChoice::Auto, DeviceSpec::Pair(0, 1), MultiGpuMode::Tp, None, 2, None);
+            let m_tp2 = Model::load(&path, eng_tp2, make_o(), None).unwrap();
+            let (tp2_toks, tp2_d3) = run_d3(&m_tp2);
+            assert!(tp2_d3, "expected Draft-3 mismatch during real 2-GPU TP=2 test");
+            assert_eq!(tp2_toks, ref_toks, "real 2-GPU TP=2 Draft-3 parity mismatch: got {tp2_toks:?} vs {ref_toks:?}");
+        }
+        std::env::remove_var("FERRUM_TP_AR");
+        std::env::remove_var("FERRUM_TP_MOE");
+        std::env::remove_var("FERRUM_MTP_ALLOW_D3");
+        std::env::remove_var("FERRUM_MTP_D3_MARGIN");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -11,6 +11,7 @@ mod backend_vulkan;
 mod chat;
 mod dflash_extract;
 mod fast_index;
+mod flywheel;
 mod gguf;
 mod hybrid;
 mod installer;
@@ -47,7 +48,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.17.0";
+pub const FERRUM_VERSION: &str = "0.18.0";
 
 fn print_help() {
     println!(
@@ -64,6 +65,7 @@ fn print_help() {
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
+           ferrum flywheel status|export|flush [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -103,7 +105,9 @@ fn print_help() {
            --auto                    Hardware-aware auto-select: quant candidate, ctx, slots, KV type,\n\
                                      draft n-max, VRAM reserve, prefill path, RAM cache (explicit flags win)\n\
            --auto-candidate PATH     Extra model GGUF candidate for --auto (repeatable)\n\
-           --auto-dry-run            Print the --auto recommendation with reasons and exit",
+           --auto-dry-run            Print the --auto recommendation with reasons and exit\n\
+           --flywheel-dir DIR        Async 3-layer token-recycling flywheel directory (0 latency)\n\
+           --flywheel-max-mb N       Size cap for flywheel shards in MiB (default: 512)",
         FERRUM_VERSION
     );
 }
@@ -150,6 +154,9 @@ fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("ota") {
         std::process::exit(ota::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("flywheel") {
+        std::process::exit(flywheel::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("dflash-extract") {
         std::process::exit(dflash_extract::run_cli(&args[1..]));
@@ -214,6 +221,14 @@ fn main() {
     let mut auto = false;
     let mut auto_dry_run = false;
     let mut auto_candidates: Vec<PathBuf> = Vec::new();
+    let mut flywheel_dir: Option<PathBuf> = std::env::var("FERRUM_FLYWHEEL_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()));
+    let mut flywheel_max_mb: u64 = std::env::var("FERRUM_FLYWHEEL_MAX_MB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(512);
 
     // Pass 1: discover `--server-config` (or `-c file.json`) so explicit CLI flags override defaults.
     let mut pre = start_idx;
@@ -305,6 +320,13 @@ fn main() {
                 }
                 if let Some(na) = v.get("no_agent").and_then(|x| x.as_bool()) {
                     no_agent = na;
+                }
+                if let Some(fd) = v.get("flywheel_dir").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    let fp = Path::new(fd);
+                    flywheel_dir = Some(if fp.is_absolute() { fp.to_path_buf() } else { cdir.join(fp) });
+                }
+                if let Some(fm) = v.get("flywheel_max_mb").and_then(|x| x.as_usize()) {
+                    flywheel_max_mb = fm as u64;
                 }
             }
         }
@@ -405,6 +427,13 @@ fn main() {
             "--auto-candidate" => {
                 let p = next(&mut i);
                 if !p.is_empty() { auto_candidates.push(PathBuf::from(p)); }
+            }
+            "--flywheel-dir" => {
+                let p = next(&mut i);
+                if !p.is_empty() { flywheel_dir = Some(PathBuf::from(p)); }
+            }
+            "--flywheel-max-mb" => {
+                flywheel_max_mb = next(&mut i).parse().unwrap_or(flywheel_max_mb).max(8);
             }
             "-p" | "--prompt" => prompt = next(&mut i),
             "-n" | "--n-predict" => max_tokens = next(&mut i).parse().unwrap_or(128),
@@ -735,12 +764,32 @@ fn main() {
                     }
                 }
             }
-            let state = Arc::new(ServerState::new_with_options(
-                model,
+            let mut srv_state = ServerState::new_with_options(
+                Arc::clone(&model),
                 api_key,
                 no_agent,
                 agent_cfg_dir,
-            ));
+            );
+            if let Some(ref fdir) = flywheel_dir {
+                std::env::set_var("FERRUM_FLYWHEEL_DIR", fdir);
+                let fw_cfg = flywheel::FlywheelConfig {
+                    dir: fdir.clone(),
+                    max_mb: flywheel_max_mb,
+                    vocab_size: model.cfg.vocab_size,
+                };
+                match flywheel::FlywheelCollector::start(fw_cfg) {
+                    Ok(fw) => {
+                        eprintln!(
+                            "ferrum flywheel enabled (dir={}, max_mb={})",
+                            fdir.display(),
+                            flywheel_max_mb
+                        );
+                        srv_state = srv_state.with_flywheel(fw);
+                    }
+                    Err(e) => eprintln!("ferrum flywheel disabled ({})", e),
+                }
+            }
+            let state = Arc::new(srv_state);
             if let Err(e) = serve(state, &host, port) {
                 eprintln!("ferrum: {}", e);
                 std::process::exit(1);
