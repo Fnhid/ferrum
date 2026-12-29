@@ -1157,13 +1157,31 @@ fn generate_for_prompt(
             && !want_mtp
             && state.model.opts.spec_draft_n_max > 0
             && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
-        // The DFlash2 tree has no single line of drafts to cut, so there the bias always applies.
-        let think_end = if state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some() {
-            state.model.tok.eom_id
+        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
+        let is_gemma4 = state.model.cfg.arch.is_gemma4();
+        let (think_end_tok, mut close_seq) = if is_muse {
+            (
+                state.model.tok.eom_id,
+                state.model.tok.encode("<|eom|><|start|>assistant ", false),
+            )
+        } else if is_gemma4 {
+            (
+                state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id),
+                state.model.tok.encode("\n<channel|>", false),
+            )
         } else {
-            state.model.tok.think_end_id
+            (
+                state.model.tok.think_end_id,
+                state.model.tok.encode("\n</think>\n", false),
+            )
         };
-        let pause_bias = |in_think: bool| think_end.filter(|_| in_think && params.bias_answer_only && !want_dflash);
+        if close_seq.is_empty() {
+            if let Some(tid) = think_end_tok {
+                close_seq.push(tid);
+            }
+        }
+        // The DFlash2 tree has no single line of drafts to cut, so there the bias always applies.
+        let pause_bias = |in_think: bool| think_end_tok.filter(|_| in_think && params.bias_answer_only && !want_dflash);
         let mut now = params.clone();
         now.bias_paused_until = pause_bias(started_in_think);
         let is_greedy = now.is_greedy();
@@ -1233,29 +1251,6 @@ fn generate_for_prompt(
         };
 
         let mut sampler = Sampler::new(params.seed);
-        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
-        let is_gemma4 = state.model.cfg.arch.is_gemma4();
-        let (think_end_tok, mut close_seq) = if is_muse {
-            (
-                state.model.tok.eom_id,
-                state.model.tok.encode("<|eom|><|start|>assistant ", false),
-            )
-        } else if is_gemma4 {
-            (
-                state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id),
-                state.model.tok.encode("\n<channel|>", false),
-            )
-        } else {
-            (
-                state.model.tok.think_end_id,
-                state.model.tok.encode("\n</think>\n", false),
-            )
-        };
-        if close_seq.is_empty() {
-            if let Some(tid) = think_end_tok {
-                close_seq.push(tid);
-            }
-        }
         let mut guard = ThinkingGuard::new(
             started_in_think,
             params.reasoning_budget,
