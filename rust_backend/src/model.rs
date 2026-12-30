@@ -2883,13 +2883,28 @@ impl Model {
         // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)] or Y-Tree B=4
         //    [0: cur_tok, 1: d1_a, 2: d2_aa, 3: d1_b]!
         let is_greedy = params.temperature <= 1e-5;
+        let has_snap2 = if let Some((ppn, _)) = ppn_ctx {
+            ppn.can_draft3()
+        } else if let Some((dual, _)) = dual_ctx {
+            dual.can_draft3()
+        } else if let Some((plan, _)) = single_ctx {
+            plan.can_draft3()
+        } else {
+            false
+        };
+        let ytree_max_margin = std::env::var("FERRUM_MTP_YTREE_MAX_MARGIN")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.05)
+            .unwrap_or(2.40);
         let ytree_d1_b = if is_greedy
             && crate::gpu_stream::mtp_tree_enabled()
             && max_draft >= 3
+            && has_snap2
             && self.cfg.arch.is_qwen4()
             && drafts.len() == 2
             && pos + 4 <= slot.n_ctx
-            && (0.05..=2.40).contains(&mtp_d1_margin)
+            && (0.05..=ytree_max_margin).contains(&mtp_d1_margin)
         {
             d1_runner_up.filter(|&id| id != drafts[0] && (id as usize) < self.cfg.vocab_size)
         } else {
