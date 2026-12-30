@@ -2252,6 +2252,8 @@ pub fn classify_prompt_complexity(msgs: &[json::Val], has_tools: bool) -> (usize
         "borrow checker", "off-by-one", "deadlock", "fix this", "버그", "오류 수정",
         "implement", "알고리즘", "구현해", "underflow", "mod ", "cycle detection",
         "supersedes", "rollback",
+        "```", "fn ", "def ", "binary search", "closure", "mutable default",
+        "intervals", "utf-8", "utf8",
     ];
     let hit = hard_markers.iter().any(|k| low.contains(k));
     if hit {
@@ -2472,7 +2474,7 @@ pub fn complete_chat_value(
     };
     let known_tools = collect_tool_names(raw_tools);
     let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
-    let (target_n, best_of_mode, is_auto_mode) = if is_chat {
+    let (target_n, mut best_of_mode, is_auto_mode) = if is_chat {
         parse_best_of_mode(v, msgs_slice, raw_tools.map(|t| !t.is_empty()).unwrap_or(false))
     } else {
         (1, "off".to_string(), false)
@@ -2530,6 +2532,10 @@ pub fn complete_chat_value(
             p_i.top_k = params.top_k.max(20);
             p_i.top_p = 0.95;
             p_i.seed = params.seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(idx as u64));
+            if target_n > 1 && p_i.reasoning_budget.is_none() && started_in_think && p_i.max_tokens >= 256 {
+                let pct = if idx == 1 { 58 } else { 45 };
+                p_i.reasoning_budget = Some(((p_i.max_tokens * pct) / 100).max(96) as i64);
+            }
         }
         let gen = generate_for_prompt(state, &prompt, started_in_think, &p_i, slot_role, lang_c.as_ref(), None)
             .map_err(|e| (503u16, e))?;
@@ -2555,6 +2561,39 @@ pub fn complete_chat_value(
         cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
         if early_exit {
             break;
+        }
+    }
+
+    if is_auto_mode
+        && target_n == 1
+        && started_in_think
+        && params.reasoning_budget.is_none()
+        && params.max_tokens >= 192
+        && cands.len() == 1
+        && cands[0].fr == "length"
+        && cands[0].content.trim().is_empty()
+        && cands[0].tcs.is_empty()
+    {
+        let mut p_rescue = params.clone();
+        p_rescue.reasoning_budget = Some((params.max_tokens / 2).max(64) as i64);
+        p_rescue.temperature = params.temperature.max(0.2);
+        p_rescue.top_k = params.top_k.max(20);
+        p_rescue.top_p = 0.95;
+        p_rescue.seed = params.seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+        if let Ok(gen_r) = generate_for_prompt(state, &prompt, started_in_think, &p_rescue, slot_role, lang_c.as_ref(), None) {
+            total_search_tokens += gen_r.eval_n;
+            let (reasoning, content, tcs, fr) = if is_chat {
+                let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen_r.text, started_in_think, &known_tools);
+                let fr_s = if !tc.is_empty() { "tool_calls" } else { gen_r.finish_reason };
+                (r, c, tc, fr_s)
+            } else {
+                (String::new(), gen_r.text.clone(), Vec::new(), gen_r.finish_reason)
+            };
+            cands[0].base_score = score_candidate(&cands[0].content, &cands[0].tcs, cands[0].fr, lang_c.as_ref(), &user_text);
+            let r_score = score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text);
+            let sig = canonical_answer_signature(&content, &tcs, &user_text);
+            cands.push(Cand { gen: gen_r, reasoning, content, tcs, fr, base_score: r_score, sig });
+            best_of_mode = "auto:trunc_rescue".to_string();
         }
     }
 

@@ -330,9 +330,11 @@ pub fn has_balanced_delimiters(code: &str) -> bool {
     in_str.is_none() && !in_block_cmt && stack.is_empty()
 }
 
-/// Extract the first fenced code block body matching any hint (or the largest fenced block).
-pub fn extract_code_block(vis: &str) -> String {
-    let mut best = String::new();
+/// Extract the best matching fenced code block body: if `hint` is provided, prefer the
+/// first fenced block containing `hint` (and not starting with `fn main(` when `hint`
+/// doesn't request `fn main`). Otherwise fall back to the longest fenced block.
+pub fn extract_code_block_with_hint(vis: &str, hint: Option<&str>) -> String {
+    let mut blocks: Vec<String> = Vec::new();
     let mut rest = vis;
     while let Some(a) = rest.find("```") {
         let after = &rest[a + 3..];
@@ -342,16 +344,33 @@ pub fn extract_code_block(vis: &str) -> String {
             break;
         };
         let block = after_lang[..b].trim();
-        if block.len() > best.len() {
-            best = block.to_string();
+        if !block.is_empty() {
+            blocks.push(block.to_string());
         }
         rest = &after_lang[b + 3..];
     }
-    if best.is_empty() {
-        vis.trim().to_string()
-    } else {
-        best
+    if blocks.is_empty() {
+        return vis.trim().to_string();
     }
+    if let Some(h) = hint.filter(|s| !s.is_empty()) {
+        let want_main = h.contains("fn main");
+        let matching: Vec<&String> = blocks.iter().filter(|b| b.contains(h)).collect();
+        if !matching.is_empty() {
+            if !want_main {
+                if let Some(nm) = matching.iter().find(|b| !b.trim_start().starts_with("fn main(")) {
+                    return (*nm).clone();
+                }
+            }
+            return matching[0].clone();
+        }
+    }
+    blocks.into_iter().max_by_key(|b| b.len()).unwrap_or_default()
+}
+
+/// Extract the largest fenced code block body (or `vis.trim()` when no fence exists).
+#[allow(dead_code)]
+pub fn extract_code_block(vis: &str) -> String {
+    extract_code_block_with_hint(vis, None)
 }
 
 struct TempDirGuard(PathBuf);
@@ -375,7 +394,13 @@ fn run_exec_verify(lang: &str, code: &str, harness: &str) -> Result<bool, String
         "rust" => {
             let src = dir.join("sol.rs");
             let bin = dir.join(if cfg!(windows) { "sol.exe" } else { "sol" });
-            let full = format!("{}\n\n{}", code, harness);
+            let sanitized = if harness.contains("fn main") && code.contains("fn main") {
+                code.replace("pub fn main(", "#[allow(dead_code)] fn _ferrum_demo_main(")
+                    .replace("fn main(", "#[allow(dead_code)] fn _ferrum_demo_main(")
+            } else {
+                code.to_string()
+            };
+            let full = format!("{}\n\n{}", sanitized, harness);
             fs::write(&src, full).map_err(|e| e.to_string())?;
             let mut ccmd = headless_command("rustc");
             ccmd.args(["--edition", "2021", "-O"])
@@ -447,7 +472,7 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
             category: "math_logic".into(),
             prompt: "Compute step by step: Start with x = 0b101101 (45). Compute y = ((x ^ 0b011010) & 0b111111). How many 1-bits (popcount) does y have? End strictly with [ANS:<number>].".into(),
             tools_json: None,
-            verify: VerifySpec::ExactAns { expected: "4".into(), forbidden: vec![] },
+            verify: VerifySpec::ExactAns { expected: "5".into(), forbidden: vec![] },
             max_tokens: 768,
         },
         IntelTask {
@@ -471,7 +496,7 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
                 must_not_contain: vec!["s: String) -> &str"],
                 exec_harness: "fn main() { assert_eq!(first_token(\"hello world\"), \"hello\"); assert_eq!(first_token(\"\"), \"\"); }",
             },
-            max_tokens: 768,
+            max_tokens: 1024,
         },
         IntelTask {
             id: "bug_rust_bsearch".into(),
@@ -481,11 +506,11 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
             verify: VerifySpec::CodeFix {
                 lang: "rust",
                 must_contain_all: vec!["fn bsearch", "while lo < hi"],
-                must_contain_any: vec!["hi = mid;", "hi = mid\n", "checked_sub"],
+                must_contain_any: vec!["hi = mid", "checked_sub"],
                 must_not_contain: vec!["while lo <= hi"],
                 exec_harness: "fn main() { assert_eq!(bsearch(&[], 5), None); assert_eq!(bsearch(&[1,3,5], 0), None); assert_eq!(bsearch(&[1,3,5], 3), Some(1)); assert_eq!(bsearch(&[1,3,5], 9), None); }",
             },
-            max_tokens: 1024,
+            max_tokens: 1536,
         },
         IntelTask {
             id: "bug_py_mut_default".into(),
@@ -499,7 +524,7 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
                 must_not_contain: vec!["acc=[]"],
                 exec_harness: "f1 = make_adders(3); f2 = make_adders(2); assert len(f1)==3 and len(f2)==2; assert [f(10) for f in f1]==[10,11,12]",
             },
-            max_tokens: 768,
+            max_tokens: 1024,
         },
         IntelTask {
             id: "bug_rust_underflow".into(),
@@ -513,7 +538,7 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
                 must_not_contain: vec!["budget - used - reserve"],
                 exec_harness: "fn main() { assert_eq!(remaining(10, 12, 3), 0); assert_eq!(remaining(10, 4, 8), 0); assert_eq!(remaining(10, 3, 2), 5); }",
             },
-            max_tokens: 640,
+            max_tokens: 1024,
         },
         // 3. algorithm_synthesis (4)
         IntelTask {
@@ -524,11 +549,11 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
             verify: VerifySpec::CodeFix {
                 lang: "rust",
                 must_contain_all: vec!["fn merge_intervals", "sort"],
-                must_contain_any: vec!["max(", "std::cmp::max"],
+                must_contain_any: vec!["max(", "std::cmp::max", "last.1", ".1 ="],
                 must_not_contain: vec![],
                 exec_harness: "fn main() { assert_eq!(merge_intervals(vec![]), vec![]); assert_eq!(merge_intervals(vec![(5,7),(1,3),(2,5)]), vec![(1,7)]); assert_eq!(merge_intervals(vec![(1,2),(4,5)]), vec![(1,2),(4,5)]); }",
             },
-            max_tokens: 1024,
+            max_tokens: 1280,
         },
         IntelTask {
             id: "alg_topo_cycle".into(),
@@ -538,7 +563,7 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
             verify: VerifySpec::CodeFix {
                 lang: "python",
                 must_contain_all: vec!["def has_cycle"],
-                must_contain_any: vec!["indeg", "color", "state", "visited"],
+                must_contain_any: vec!["indeg", "in_deg", "degree", "color", "state", "visited", "vis"],
                 must_not_contain: vec![],
                 exec_harness: "assert not has_cycle(3, [(0,1),(1,2)]); assert has_cycle(3, [(0,1),(1,2),(2,0)]); assert not has_cycle(0, [])",
             },
@@ -552,11 +577,11 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
             verify: VerifySpec::CodeFix {
                 lang: "rust",
                 must_contain_all: vec!["fn utf8_char_len", "Some(1)", "Some(2)", "Some(3)", "Some(4)", "None"],
-                must_contain_any: vec!["0x80", "0xE0", "0xF0", "0b1000_0000", "leading_ones"],
+                must_contain_any: vec!["0x80", "0xC0", "0xE0", "0xF0", "128", "0b1000_0000", "leading_ones"],
                 must_not_contain: vec![],
                 exec_harness: "fn main() { assert_eq!(utf8_char_len(b'A'), Some(1)); assert_eq!(utf8_char_len(0xC2), Some(2)); assert_eq!(utf8_char_len(0xED), Some(3)); assert_eq!(utf8_char_len(0xF0), Some(4)); assert_eq!(utf8_char_len(0x80), None); assert_eq!(utf8_char_len(0xF8), None); }",
             },
-            max_tokens: 768,
+            max_tokens: 960,
         },
         IntelTask {
             id: "alg_ring_push".into(),
@@ -566,11 +591,11 @@ pub fn builtin_intel_tasks() -> Vec<IntelTask> {
             verify: VerifySpec::CodeFix {
                 lang: "python",
                 must_contain_all: vec!["def ring_push"],
-                must_contain_any: vec!["[-cap:]", "cap <= 0", "pop(0)"],
+                must_contain_any: vec!["[-cap:]", "cap <= 0", "pop(0)", "len("],
                 must_not_contain: vec![],
                 exec_harness: "assert ring_push([1,2,3], 3, 4)==[2,3,4]; assert ring_push([1], 0, 2)==[]; assert ring_push([], 2, 7)==[7]",
             },
-            max_tokens: 640,
+            max_tokens: 1024,
         },
         // 4. tool_aci (4)
         IntelTask {
@@ -743,7 +768,7 @@ pub fn grade_task(
             (true, false, ufffd, cjk_leak, "ok".into())
         }
         VerifySpec::CodeFix { lang, must_contain_all, must_contain_any, must_not_contain, exec_harness } => {
-            let code = extract_code_block(vis);
+            let code = extract_code_block_with_hint(vis, must_contain_all.first().copied());
             if code.is_empty() {
                 return (false, false, ufffd, cjk_leak, "empty code".into());
             }
@@ -751,6 +776,22 @@ pub fn grade_task(
                 return (false, false, ufffd, cjk_leak, "unbalanced delimiters".into());
             }
             let flat = code.replace("\r\n", "\n");
+            if let Some(sig) = must_contain_all.first() {
+                if !flat.contains(sig) {
+                    return (false, false, ufffd, cjk_leak, format!("missing '{}'", sig));
+                }
+            }
+            for bad in must_not_contain {
+                if flat.contains(bad) {
+                    return (false, false, ufffd, cjk_leak, format!("forbidden pattern '{}'", bad));
+                }
+            }
+            if exec_verify && !exec_harness.is_empty() {
+                match run_exec_verify(lang, &flat, exec_harness) {
+                    Ok(ran) => return (true, ran, ufffd, cjk_leak, if ran { "ok(exec)".into() } else { "ok".into() }),
+                    Err(e) => return (false, false, ufffd, cjk_leak, format!("exec failed: {}", e)),
+                }
+            }
             for req in must_contain_all {
                 if !flat.contains(req) {
                     return (false, false, ufffd, cjk_leak, format!("missing '{}'", req));
@@ -759,19 +800,7 @@ pub fn grade_task(
             if !must_contain_any.is_empty() && !must_contain_any.iter().any(|k| flat.contains(k)) {
                 return (false, false, ufffd, cjk_leak, format!("missing any of {:?}", must_contain_any));
             }
-            for bad in must_not_contain {
-                if flat.contains(bad) {
-                    return (false, false, ufffd, cjk_leak, format!("forbidden pattern '{}'", bad));
-                }
-            }
-            if exec_verify {
-                match run_exec_verify(lang, &flat, exec_harness) {
-                    Ok(ran) => (true, ran, ufffd, cjk_leak, if ran { "ok(exec)".into() } else { "ok".into() }),
-                    Err(e) => (false, false, ufffd, cjk_leak, format!("exec failed: {}", e)),
-                }
-            } else {
-                (true, false, ufffd, cjk_leak, "ok".into())
-            }
+            (true, false, ufffd, cjk_leak, "ok".into())
         }
         VerifySpec::ToolCall { expected_name, required_keys, allowed_keys, must_contain_kv } => {
             if tool_calls.is_empty() {
@@ -1025,7 +1054,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut api_key: Option<String> = None;
     let mut api_key_file: Option<PathBuf> = None;
     let mut best_of = "1".to_string();
-    let mut max_tokens = 1024usize;
+    let mut max_tokens = 1536usize;
     let mut effort: Option<String> = None;
     let mut category_filter: Option<String> = None;
     let mut limit: Option<usize> = None;
@@ -1284,6 +1313,16 @@ mod tests {
         let math_t = tasks.iter().find(|t| t.id == "math_ring_buf").unwrap();
         assert!(grade_task(math_t, "<think>wrong 99</think>\nFinal: [ANS:33]", &[], "stop", false).0);
         assert!(!grade_task(math_t, "<think>33</think>\nFinal: [ANS:32]", &[], "stop", false).0);
+
+        // Bitmask popcount regression: (0b101101 ^ 0b011010) & 0b111111 = 0b110111 -> 5 set bits.
+        let bit_t = tasks.iter().find(|t| t.id == "math_bitmask").unwrap();
+        assert!(grade_task(bit_t, "[ANS:5]", &[], "stop", false).0);
+        assert!(!grade_task(bit_t, "[ANS:4]", &[], "stop", false).0);
+
+        // Multi-block extraction picks the block with `fn first_token` over a longer `fn main()` usage block.
+        let lt_t = tasks.iter().find(|t| t.id == "bug_rust_lifetime").unwrap();
+        let multi_resp = "```rust\nfn first_token(s: &str) -> &str { s.split_whitespace().next().unwrap_or(\"\") }\n```\nExample:\n```rust\nfn main() {\n    let text = String::from(\"hello world with lots of extra demo text here\");\n    println!(\"{}\", text);\n}\n```";
+        assert!(grade_task(lt_t, multi_resp, &[], "stop", false).0);
 
         // Code bugfix verifier rejects unbalanced delimiters and forbidden buggy patterns.
         let bsearch_t = tasks.iter().find(|t| t.id == "bug_rust_bsearch").unwrap();

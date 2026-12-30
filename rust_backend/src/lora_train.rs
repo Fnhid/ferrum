@@ -1009,4 +1009,204 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v0251_qwen4_final_x_and_lora_train_gpu_dual_parity() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v0251_q4fx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (vocab, embd, ff, n_exp, hc, lr) = (16usize, 64usize, 64usize, 4usize, 2usize, 16usize);
+        let mut rng = 0x51a7_3311u32;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.08
+        };
+        let ones = vec![1.0f32; embd];
+        let ones_hc = vec![1.0f32; embd * hc];
+        let out_hc_norm: Vec<f32> = (0..embd * hc).map(|i| 1.5 + 0.2 * (i as f32 * 0.3).sin()).collect();
+        let ones_hd = vec![1.0f32; 16];
+        let neg_a = vec![-0.5f32; 4];
+        let conv_w: Vec<f32> = (0..4 * 128).map(|_| rf()).collect();
+        let tok_emb: Vec<f32> = (0..vocab * embd).map(|_| rf()).collect();
+        let w_out: Vec<f32> = (0..vocab * embd).map(|_| rf() * 2.0).collect();
+        let di_w: Vec<f32> = (0..(lr + hc) * embd * hc).map(|_| rf()).collect();
+        let out_hc_d: Vec<f32> = (0..lr * embd * hc).map(|_| rf()).collect();
+        let up_w: Vec<f32> = (0..embd * hc * lr).map(|_| rf()).collect();
+        let qkv_gate_w: Vec<f32> = (0..192 * embd).map(|_| rf()).collect();
+        let ba_w: Vec<f32> = (0..8 * embd).map(|_| rf()).collect();
+        let out_w: Vec<f32> = (0..embd * 64).map(|_| rf()).collect();
+        let router_w: Vec<f32> = (0..n_exp * embd).map(|_| rf()).collect();
+        let sh_w: Vec<f32> = (0..ff * embd).map(|_| rf()).collect();
+        let exps_w: Vec<f32> = (0..n_exp * ff * embd).map(|_| rf()).collect();
+        let tokens: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("t{}", i))).collect();
+
+        let base_path = dir.join("mini_q4_fx.gguf");
+        fs::write(
+            &base_path,
+            GgufBuilder::new()
+                .kv_str("general.architecture", "qwen4exp")
+                .kv_str("general.name", "mini-qwen4exp-v0251-fx")
+                .kv_u32("qwen4exp.embedding_length", embd as u32)
+                .kv_u32("qwen4exp.block_count", 2)
+                .kv_arr("qwen4exp.attention.recurrent_layers", vec![GgufValue::Bool(true), GgufValue::Bool(true)])
+                .kv_u32("qwen4exp.hyper_connection.count", hc as u32)
+                .kv_u32("qwen4exp.hyper_connection.low_rank", lr as u32)
+                .kv_u32("qwen4exp.ssm.conv_kernel", 4)
+                .kv_u32("qwen4exp.ssm.state_size", 16)
+                .kv_u32("qwen4exp.ssm.group_count", 2)
+                .kv_u32("qwen4exp.ssm.time_step_rank", 4)
+                .kv_u32("qwen4exp.ssm.inner_size", 64)
+                .kv_u32("qwen4exp.expert_count", n_exp as u32)
+                .kv_u32("qwen4exp.expert_used_count", 2)
+                .kv_u32("qwen4exp.expert_feed_forward_length", ff as u32)
+                .kv_u32("qwen4exp.attention.head_count", 4)
+                .kv_u32("qwen4exp.attention.head_count_kv", 2)
+                .kv_u32("qwen4exp.attention.key_length", 16)
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", tokens)
+                .kv_u32("tokenizer.ggml.eos_token_id", 0)
+                .kv_bool("tokenizer.ggml.add_bos_token", false)
+                .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+                .tensor_f32("output.weight", vec![embd, vocab], &w_out)
+                .tensor_f32("blk.0.hc_attn_norm.weight", vec![embd * hc], &ones_hc)
+                .tensor_f32("blk.0.hc_attn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.0.hc_attn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.0.attn_qkv_gate.weight", vec![embd, 192], &qkv_gate_w)
+                .tensor_f32("blk.0.ssm_beta_alpha.weight", vec![embd, 8], &ba_w)
+                .tensor_f32("blk.0.ssm_a", vec![4], &neg_a)
+                .tensor_f32("blk.0.ssm_conv1d.weight", vec![4, 128], &conv_w)
+                .tensor_f32("blk.0.ssm_norm.weight", vec![16], &ones_hd)
+                .tensor_f32("blk.0.ssm_out.weight", vec![64, embd], &out_w)
+                .tensor_f32("blk.0.hc_ffn_norm.weight", vec![embd * hc], &ones_hc)
+                .tensor_f32("blk.0.hc_ffn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.0.hc_ffn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.0.ffn_gate_inp.weight", vec![embd, n_exp], &router_w)
+                .tensor_f32("blk.0.ffn_gate_inp_shexp.weight", vec![embd], &ones)
+                .tensor_f32("blk.0.ffn_gate_shexp.weight", vec![embd, ff], &sh_w)
+                .tensor_f32("blk.0.ffn_up_shexp.weight", vec![embd, ff], &sh_w)
+                .tensor_f32("blk.0.ffn_down_shexp.weight", vec![ff, embd], &sh_w)
+                .tensor_f32("blk.0.ffn_gate_exps.weight", vec![embd, ff, n_exp], &exps_w)
+                .tensor_f32("blk.0.ffn_up_exps.weight", vec![embd, ff, n_exp], &exps_w)
+                .tensor_f32("blk.0.ffn_down_exps.weight", vec![ff, embd, n_exp], &exps_w)
+                .tensor_f32("blk.1.hc_attn_norm.weight", vec![embd * hc], &ones_hc)
+                .tensor_f32("blk.1.hc_attn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.1.hc_attn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.1.attn_qkv_gate.weight", vec![embd, 192], &qkv_gate_w)
+                .tensor_f32("blk.1.ssm_beta_alpha.weight", vec![embd, 8], &ba_w)
+                .tensor_f32("blk.1.ssm_a", vec![4], &neg_a)
+                .tensor_f32("blk.1.ssm_conv1d.weight", vec![4, 128], &conv_w)
+                .tensor_f32("blk.1.ssm_norm.weight", vec![16], &ones_hd)
+                .tensor_f32("blk.1.ssm_out.weight", vec![64, embd], &out_w)
+                .tensor_f32("blk.1.hc_ffn_norm.weight", vec![embd * hc], &ones_hc)
+                .tensor_f32("blk.1.hc_ffn_down_inject.weight", vec![embd * hc, lr + hc], &di_w)
+                .tensor_f32("blk.1.hc_ffn_up.weight", vec![lr, embd * hc], &up_w)
+                .tensor_f32("blk.1.ffn_gate_inp.weight", vec![embd, n_exp], &router_w)
+                .tensor_f32("blk.1.ffn_gate_inp_shexp.weight", vec![embd], &ones)
+                .tensor_f32("blk.1.ffn_gate_shexp.weight", vec![embd, ff], &sh_w)
+                .tensor_f32("blk.1.ffn_up_shexp.weight", vec![embd, ff], &sh_w)
+                .tensor_f32("blk.1.ffn_down_shexp.weight", vec![ff, embd], &sh_w)
+                .tensor_f32("blk.1.ffn_gate_exps.weight", vec![embd, ff, n_exp], &exps_w)
+                .tensor_f32("blk.1.ffn_up_exps.weight", vec![embd, ff, n_exp], &exps_w)
+                .tensor_f32("blk.1.ffn_down_exps.weight", vec![ff, embd, n_exp], &exps_w)
+                .tensor_f32("output_hc_norm.weight", vec![embd * hc], &out_hc_norm)
+                .tensor_f32("output_hc_down.weight", vec![embd * hc, lr], &out_hc_d)
+                .tensor_f32("output_hc_up.weight", vec![lr, embd * hc], &up_w)
+                .build(),
+        ).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            let check_parity = |label: &str, m: &Model, fx: &[f32], logits: &[f32]| {
+                let mut w_row = vec![0.0f32; embd];
+                let tol = if label.starts_with("TP=2") { 5e-3 } else { 1e-3 };
+                for v in 0..vocab {
+                    assert!(m.dequant_output_row(v as u32, &mut w_row));
+                    let dot: f32 = w_row.iter().zip(fx.iter()).map(|(&a, &b)| a * b).sum::<f32>() * m.cfg.logit_scale;
+                    assert!((dot - logits[v]).abs() < tol, "{} logit mismatch v={}: dot={} vs logit={}", label, v, dot, logits[v]);
+                }
+            };
+
+            let mut opts_cpu = LoadOptions::default();
+            opts_cpu.n_ctx = 64;
+            let m_cpu = Model::load(&base_path, HybridEngine::init(BackendChoice::Cpu, None, 2, None), opts_cpu, None).unwrap();
+            let mut pc = m_cpu.new_kv_pool();
+            let lg_c = m_cpu.eval_tokens(&mut pc.slots[0], &[1, 2]);
+            let fx_c = m_cpu.read_last_final_x(&mut pc.slots[0]).unwrap();
+            check_parity("CPU", &m_cpu, &fx_c, &lg_c);
+
+            let eng_gpu = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            let has_gpu = eng_gpu.gpu.is_some();
+            if has_gpu {
+                let mut opts_g = LoadOptions::default();
+                opts_g.n_slots = 1;
+                opts_g.n_ctx = 64;
+                opts_g.unified_kv = true;
+                let m_gpu = Model::load(&base_path, eng_gpu, opts_g, None).unwrap();
+                let mut pg = m_gpu.new_kv_pool();
+                m_gpu.notify_slot_acquired(0, 0);
+                m_gpu.sync_gpu_slot_after_acquire(&pg.slots[0], 0);
+                let (_, lg_g) = m_gpu.eval_tokens_prefill(&mut pg.slots[0], &[1, 2], true, false);
+                let fx_g = m_gpu.read_last_final_x(&mut pg.slots[0]).unwrap();
+                check_parity("Single-GPU", &m_gpu, &fx_g, &lg_g);
+                // Also ensure CPU fallback collapse_hc_to_final_x has non-unit output_hc_norm loaded in f32_cache!
+                let mut h_trunk = vec![0.0f32; embd * hc];
+                assert!(m_gpu.read_last_final_x(&mut pg.slots[0]).is_ok());
+                drop(m_gpu);
+
+                let eng_d = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+                let dev0 = eng_d.gpu.as_ref().unwrap().as_stream_device().unwrap();
+                let dev1 = eng_d.gpu_peer.as_ref().unwrap_or(eng_d.gpu.as_ref().unwrap()).as_stream_device().unwrap();
+                let mut emb_b = vec![0.0f32; 2 * embd];
+                emb_b[..embd].copy_from_slice(&tok_emb[embd..2 * embd]);
+                emb_b[embd..].copy_from_slice(&tok_emb[2 * embd..3 * embd]);
+                for (label, mode) in [("TP=2", MultiGpuMode::Tp), ("PP=2", MultiGpuMode::Pp)] {
+                    let mut dual = crate::gpu_stream::DualStreamPlan::try_build_with_split(
+                        dev0, dev1, &m_cpu.gguf, &m_cpu.cfg,
+                        1, 64, 64, true, KvQuant::F16, KvQuant::F16, 64, 0, mode, None,
+                    ).unwrap();
+                    dual.on_slot_acquired(0, 0);
+                    let out = dual.forward_trunk_batch(
+                        dev0, dev1, 0, 0, 2, &emb_b, &[],
+                        -1, -1, false, crate::gpu_stream::LogitMode::Full, true, false, true,
+                    ).unwrap();
+                    let mut fx_d = vec![0.0f32; embd];
+                    assert!(dual.read_slot_final_x(dev0, dev1, 0, &mut fx_d), "{} read_slot_final_x failed", label);
+                    check_parity(label, &m_cpu, &fx_d, &out.logits);
+                    assert!(dual.read_slot_h_trunk(dev0, dev1, 0, &mut h_trunk));
+                    let mut fx_fb = vec![0.0f32; embd];
+                    m_cpu.collapse_hc_to_final_x(&h_trunk, &mut fx_fb);
+                    check_parity(&format!("{}-fallback", label), &m_cpu, &fx_fb, &out.logits);
+                    dual.free_all(dev0, dev1);
+                }
+            }
+
+            let train_p = dir.join("sft_train.jsonl");
+            let val_p = dir.join("sft_val.jsonl");
+            let lora_p = dir.join("q4_lora.gguf");
+            fs::write(&train_p, "{\"prompt\":\"t1\",\"completion\":\"t7\"}\n{\"prompt\":\"t2\",\"completion\":\"t7\"}\n").unwrap();
+            fs::write(&val_p, "{\"prompt\":\"t1\",\"completion\":\"t7\"}\n").unwrap();
+            let rep = run_train(&LoraTrainConfig {
+                model_path: base_path.clone(),
+                train_path: train_p,
+                val_path: Some(val_p),
+                out_path: lora_p,
+                rank: 4,
+                alpha: 8.0,
+                steps: 40,
+                lr: 2e-2,
+                kl_weight: 0.1,
+                l2: 1e-4,
+                max_samples: 8,
+                max_pos_per_sample: 4,
+                max_active_vocab: 16,
+                n_ctx: 64,
+                backend: if has_gpu { BackendChoice::Auto } else { BackendChoice::Cpu },
+                n_threads: 2,
+                ..LoraTrainConfig::default()
+            }).unwrap();
+            assert!(rep.promoted && rep.wrote_lora && rep.val_nll_after < rep.val_nll_before, "{:?}", rep);
+        });
+        let _ = fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
 }

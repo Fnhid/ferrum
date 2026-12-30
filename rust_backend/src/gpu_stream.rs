@@ -9074,6 +9074,7 @@ struct GpuSlot {
     layers: Vec<LayerKvGpu>,
     h_trunk_ptr: *mut core::ffi::c_void,  // [n_embd * hc] latest trunk residual for MTP
     h_verify_ptr: *mut core::ffi::c_void, // [MAX_LOGIT_B * n_embd * hc] per-slot MTP verify backup (prevents multi-slot clobber!)
+    final_x_ptr: *mut core::ffi::c_void,  // [n_embd] f32 exact pre-output.weight vector (captured on LogitMode::Full)
     pt_host: *mut core::ffi::c_void,      // [max_pages_per_slot] i32 pinned host staging
     pt_dev: *mut core::ffi::c_void,       // [max_pages_per_slot] i32 in VRAM
     vocab_mask_dev: *mut core::ffi::c_void, // [(local_vocab + 31) / 32] u32 bitmask (null on non-head PP stages)
@@ -11189,6 +11190,14 @@ impl GpuStreamPlan {
             }
             shared_snap_total = shared_snap_total.max(snap_total);
             let h_trunk_ptr = rocm.raw_alloc_dev(hc_dim * 4)?;
+            let fx_bytes = if has_head && cfg.n_embd > 0 { cfg.n_embd * 4 } else { 0 };
+            let final_x_ptr = if fx_bytes > 0 {
+                let p = rocm.raw_alloc_dev(fx_bytes)?;
+                unsafe { let _ = rocm.raw_memset_async(p, 0, fx_bytes); }
+                p
+            } else {
+                std::ptr::null_mut()
+            };
             let h_verify_bytes = if full_cfg.n_nextn_layers > 0 { MAX_LOGIT_B * hc_dim * 4 } else { 0 };
             let h_verify_ptr = if h_verify_bytes > 0 {
                 let p = rocm.raw_alloc_dev(h_verify_bytes)?;
@@ -11211,11 +11220,12 @@ impl GpuStreamPlan {
             } else {
                 std::ptr::null_mut()
             };
-            state_bytes_total += (hc_dim * 4 + h_verify_bytes + pt_bytes + vm_bytes) as u64;
+            state_bytes_total += (hc_dim * 4 + fx_bytes + h_verify_bytes + pt_bytes + vm_bytes) as u64;
             slots.push(GpuSlot {
                 layers: layers_gpu,
                 h_trunk_ptr,
                 h_verify_ptr,
+                final_x_ptr,
                 pt_host,
                 pt_dev,
                 vocab_mask_dev,
@@ -12869,6 +12879,19 @@ impl GpuStreamPlan {
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         let rc = unsafe { rocm.raw_d2h_async(out.as_mut_ptr() as *mut _, sl.h_trunk_ptr, self.hc_dim * 4) };
+        let _ = rocm.raw_stream_sync();
+        rc == 0
+    }
+
+    pub fn read_slot_final_x(&self, rocm: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
+        let Some(sl) = self.slots.get(sid) else { return false };
+        let d = self.local_cfg.n_embd;
+        if sl.final_x_ptr.is_null() || out.len() != d || d == 0 {
+            return false;
+        }
+        let _g = self.mu.lock().unwrap();
+        rocm.set_device_active();
+        let rc = unsafe { rocm.raw_d2h_async(out.as_mut_ptr() as *mut _, sl.final_x_ptr, d * 4) };
         let _ = rocm.raw_stream_sync();
         rc == 0
     }
@@ -15496,6 +15519,14 @@ impl GpuStreamPlan {
                 self.launch_lora_opt(rocm, self.w_output_lora, self.sc.block_in, self.sc.logits, head_b, cfg.vocab_size);
             }
         }
+        if apply_scale_softcap && head_b > 0 {
+            if let Some(sl) = self.slots.get(slot_id) {
+                if !sl.final_x_ptr.is_null() {
+                    let fx_src = (self.sc.block_in as *const u8).add((head_b - 1) * cfg.n_embd * 4) as *const _;
+                    let _ = rocm.raw_d2d_async(sl.final_x_ptr, fx_src, cfg.n_embd * 4);
+                }
+            }
+        }
         self.maybe_launch_vocab_mask(rocm, slot_id, std::ptr::null_mut(), cfg.vocab_size, head_b);
         if apply_scale_softcap {
             self.launch_logit_scale_softcap(rocm, cfg, head_b);
@@ -17065,6 +17096,9 @@ impl GpuStreamPlan {
             }
             rocm.raw_free_dev(sl.h_trunk_ptr);
             rocm.raw_free_dev(sl.h_verify_ptr);
+            if !sl.final_x_ptr.is_null() {
+                rocm.raw_free_dev(sl.final_x_ptr);
+            }
             rocm.raw_free_dev(sl.pt_dev);
             rocm.raw_free_host(sl.pt_host);
             if !sl.vocab_mask_dev.is_null() {
@@ -18449,6 +18483,19 @@ impl DualStreamPlan {
         match self {
             Self::Tp2(t) => t.read_slot_h_trunk(dev0, sid, out),
             Self::Pp2(p) => p.stage1.read_slot_h_trunk(dev1, sid, out),
+        }
+    }
+
+    pub fn read_slot_final_x(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        sid: usize,
+        out: &mut [f32],
+    ) -> bool {
+        match self {
+            Self::Tp2(t) => t.read_slot_final_x(dev0, sid, out),
+            Self::Pp2(p) => p.stage1.read_slot_final_x(dev1, sid, out),
         }
     }
 
@@ -21356,6 +21403,11 @@ impl Tp2StreamPlan {
         self.ranks[0].read_slot_h_trunk(dev0, sid, out)
     }
 
+    pub fn read_slot_final_x(&self, dev0: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
+        let _g = self.mu.lock().unwrap();
+        self.ranks[0].read_slot_final_x(dev0, sid, out)
+    }
+
     fn restore_slot_recurrent_from_host(
         &self,
         dev0: &dyn StreamGpuDevice,
@@ -22250,6 +22302,11 @@ impl PpNStreamPlan {
     pub fn read_slot_h_trunk(&self, devs: &[&dyn StreamGpuDevice], sid: usize, out: &mut [f32]) -> bool {
         let last = self.stages.len() - 1;
         self.stages[last].read_slot_h_trunk(devs[last], sid, out)
+    }
+
+    pub fn read_slot_final_x(&self, devs: &[&dyn StreamGpuDevice], sid: usize, out: &mut [f32]) -> bool {
+        let last = self.stages.len() - 1;
+        self.stages[last].read_slot_final_x(devs[last], sid, out)
     }
 
     pub fn set_last_h_from_batch(&self, devs: &[&dyn StreamGpuDevice], sid: usize, batch_idx: usize) {

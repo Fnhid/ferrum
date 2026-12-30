@@ -1260,6 +1260,19 @@ impl Model {
             }
         }
 
+        // Always cache small 1D norms/biases/scalars (and 2D conv1d weights) as f32 even when
+        // GPU stream plans are active so CPU-side helpers (collapse_hc_to_final_x, MTP extract)
+        // never miss norm weights.
+        for (name, ti) in &gguf.tensors {
+            let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
+                || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
+            if is_cached_f32 {
+                let mut v = vec![0.0f32; ti.n_elements()];
+                dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
+                f32_cache.insert(name.clone(), v);
+            }
+        }
+
         if gpu_stream.is_none() && dual_stream.is_none() && ppn_stream.is_none() {
             let vram_budget = engine.total_gpu_vram_free(reserve);
 
@@ -1272,13 +1285,15 @@ impl Model {
 
             for (_tier, _lidx, name) in names {
                 let ti = &gguf.tensors[&name];
-                // Cache small 1D norms/biases/scalars AND 2D conv1d weights directly as f32.
+                // Small 1D norms/biases/scalars and 2D conv1d weights were cached above.
                 let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
                     || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
                 if is_cached_f32 {
-                    let mut v = vec![0.0f32; ti.n_elements()];
-                    dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
-                    f32_cache.insert(name.clone(), v);
+                    if !f32_cache.contains_key(&name) {
+                        let mut v = vec![0.0f32; ti.n_elements()];
+                        dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
+                        f32_cache.insert(name.clone(), v);
+                    }
                     cpu_bytes_resident += ti.byte_len as u64;
                     n_cpu_tensors += 1;
                     continue;
@@ -3630,6 +3645,19 @@ impl Model {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_count.max(1);
         if self.has_gpu_stream() {
+            let mut final_x = vec![0.0f32; d];
+            let got_fx = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                ppn.read_slot_final_x(&devs, slot.id, &mut final_x)
+            } else if let (Some(dual), Some((d0, d1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+                dual.read_slot_final_x(d0, d1, slot.id, &mut final_x)
+            } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+                plan.read_slot_final_x(dev, slot.id, &mut final_x)
+            } else {
+                false
+            };
+            if got_fx {
+                return Ok(final_x);
+            }
             let hc_dim = d * hc;
             let mut h_buf = vec![0.0f32; hc_dim];
             let ok = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
@@ -3644,7 +3672,7 @@ impl Model {
             if !ok {
                 return Err("GPU stream failed to read h_trunk residual".to_string());
             }
-            let mut final_x = vec![0.0f32; d];
+            final_x.fill(0.0);
             if hc > 1 || self.f32_vec("output_hc_norm.weight").is_some() || self.tinfo("hc_out_norm.weight").is_some() {
                 self.collapse_hc_to_final_x(&h_buf, &mut final_x);
             } else if let Some(ow) = self.f32_vec("output_norm.weight") {
