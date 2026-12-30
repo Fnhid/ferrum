@@ -38,6 +38,7 @@ pub struct ServerState {
     pub total_gen_tokens: AtomicU64,
     pub total_requests: AtomicU64,
     pub prefix_cache_hits: AtomicU64,
+    pub last_rebalance_unix: AtomicU64,
 }
 
 impl ServerState {
@@ -80,6 +81,7 @@ impl ServerState {
             total_gen_tokens: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             prefix_cache_hits: AtomicU64::new(0),
+            last_rebalance_unix: AtomicU64::new(0),
         }
     }
 
@@ -243,76 +245,119 @@ const STUDIO_UI_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Ferrum Studio</title>
+<title>Ferrum Studio v0.24</title>
 <style>
 :root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922}
 body{margin:0;padding:18px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--bg);color:var(--tx);font-size:13px}
-h1{font-size:16px;margin:0 0 12px}h2{font-size:13px;margin:0 0 8px;color:var(--acc)}
+h1{font-size:16px;margin:0}h2{font-size:13px;margin:0 0 8px;color:var(--acc)}
+.tabs{display:flex;gap:6px;margin:12px 0}.tab{background:#161b22;border:1px solid var(--bd);color:var(--tx);padding:6px 12px;border-radius:6px;cursor:pointer}
+.tab.active{background:#1f6feb;border-color:#388bfd;font-weight:700}.pane{display:none}.pane.active{display:block}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px}
-.bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}
-.bar>i{display:block;height:100%;background:var(--acc)}
+.bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}.bar>i{display:block;height:100%;background:var(--acc)}
 input,textarea,button,select{background:#0d1117;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 8px;font:inherit}
-button{background:#238636;border-color:#2ea043;cursor:pointer;font-weight:600}
-button:disabled{opacity:.5}
-pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;color:#c9d1d9;max-height:280px;overflow:auto}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
-.mut{color:var(--mut)}
+button{background:#238636;border-color:#2ea043;cursor:pointer;font-weight:600}button.sec{background:#21262d;border-color:var(--bd)}button:disabled{opacity:.5}
+pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;color:#c9d1d9;max-height:300px;overflow:auto}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}.mut{color:var(--mut)}
 </style>
 </head>
 <body>
 <div class="row">
-  <h1>Ferrum Unified Backend &amp; Harness Studio</h1>
+  <h1>Ferrum Unified Studio</h1>
   <span class="mut" id="hdr-meta">connecting...</span>
   <span style="flex:1"></span>
   <input id="apikey" type="password" placeholder="Optional API Key (Bearer)" style="width:220px">
 </div>
-<div class="grid">
-  <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div></div>
-  <div class="card"><h2>Agent Harness Status</h2><div id="agent" class="mut">loading...</div></div>
+<div class="tabs">
+  <button class="tab active" onclick="showTab(0)">[1] Engine, Residency &amp; Cluster</button>
+  <button class="tab" onclick="showTab(1)">[2] Interactive Code Agent</button>
+  <button class="tab" onclick="showTab(2)">[3] Continuum 4-Tier Memory</button>
 </div>
-<div class="card" style="margin-top:12px">
-  <h2>Run In-Process Agent Task</h2>
-  <div class="row">
-    <select id="think"><option value="auto">think: auto</option><option value="low">low</option><option value="med">med</option><option value="high">high</option></select>
-    <select id="quality"><option value="strict">quality: strict</option><option value="standard">standard</option><option value="fast">fast</option></select>
-    <button id="runbtn" onclick="runTask()">Run Task</button>
+<div class="pane active" id="pane-0">
+  <div class="grid">
+    <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div></div>
+    <div class="card"><h2>Expert Residency &amp; Rebalance</h2><div id="residency" class="mut">loading...</div><div class="row" style="margin-top:8px"><button onclick="rebalanceNow()">Rebalance Now</button><span id="reb-out" class="mut"></span></div></div>
+    <div class="card"><h2>Cluster Peers</h2><div id="cluster" class="mut">loading...</div></div>
+    <div class="card"><h2>Flywheel &amp; Agent Status</h2><div id="agent" class="mut">loading...</div><pre id="flywheel"></pre></div>
   </div>
-  <textarea id="task" rows="3" style="width:100%;box-sizing:border-box" placeholder="Enter autonomous engineering task..."></textarea>
-  <pre id="out"></pre>
+</div>
+<div class="pane" id="pane-1">
+  <div class="card">
+    <h2>Code Agent &amp; Multimodal Chat</h2>
+    <div class="row">
+      <select id="mode"><option value="chat">Stream Chat (/v1/chat/completions)</option><option value="agent">Autonomous Agent (/v1/agent/run)</option></select>
+      <select id="think"><option value="auto">think: auto</option><option value="low">low</option><option value="med">med</option><option value="high">high</option></select>
+      <select id="lang"><option value="">lang: default</option><option value="ko">ko</option><option value="en">en</option><option value="ja">ja</option><option value="zh">zh</option></select>
+      <input type="file" id="imgfile" accept="image/*" style="max-width:210px">
+      <button id="runbtn" onclick="runTask()">Send</button>
+    </div>
+    <textarea id="task" rows="4" style="width:100%;box-sizing:border-box" placeholder="Ask a coding question or attach an image (PNG/BMP/PPM/JPEG/SVG)..."></textarea>
+    <pre id="out"></pre>
+  </div>
+</div>
+<div class="pane" id="pane-2">
+  <div class="card">
+    <h2>Continuum 4-Tier Short-Context Long-Horizon Memory</h2>
+    <div id="ctm-bars" class="mut">loading...</div>
+    <pre id="ctm-json"></pre>
+  </div>
 </div>
 <script>
 const keyEl=document.getElementById('apikey');
 keyEl.value=sessionStorage.getItem('ferrum_key')||'';
 keyEl.oninput=()=>sessionStorage.setItem('ferrum_key',keyEl.value.trim());
 function hdrs(){const h={'Content-Type':'application/json'};if(keyEl.value.trim())h['Authorization']='Bearer '+keyEl.value.trim();return h;}
+function showTab(i){document.querySelectorAll('.tab').forEach((b,k)=>b.classList.toggle('active',k===i));document.querySelectorAll('.pane').forEach((p,k)=>p.classList.toggle('active',k===i));}
 async function poll(){
   try{
-    const [pr,sl,ag]=await Promise.all([fetch('/props',{headers:hdrs()}),fetch('/slots',{headers:hdrs()}),fetch('/v1/agent/status',{headers:hdrs()})]);
-    if(pr.ok){const p=await pr.json();document.getElementById('hdr-meta').textContent=`${p.model_alias} | ${p.ferrum_backend} | v${p.ferrum_version||''}`;}
+    const [pr,sl,ag,cl,ct,fw]=await Promise.all([
+      fetch('/props',{headers:hdrs()}),fetch('/slots',{headers:hdrs()}),fetch('/v1/agent/status',{headers:hdrs()}),
+      fetch('/v1/cluster/status',{headers:hdrs()}),fetch('/v1/continuum/status',{headers:hdrs()}),fetch('/v1/flywheel/status',{headers:hdrs()})
+    ]);
+    if(pr.ok){
+      const p=await pr.json();document.getElementById('hdr-meta').textContent=`${p.model_alias} | ${p.ferrum_backend} | v${p.ferrum_version||''}`;
+      const er=p.expert_residency;
+      document.getElementById('residency').innerHTML=er?`<div><b>${er.resident_slots}/${er.total_slots}</b> resident | live <b>${er.live_covered_pct}%</b> | opt ${er.optimal_covered_pct}% | drift ${er.drift_pct}% | reb ${er.rebalance_count||0} (${er.rebalance_swaps||0} swaps)</div><div class="bar"><i style="width:${Math.min(100,er.live_covered_pct||0)}%"></i></div>`:'<span class="mut">full VRAM or disabled</span>';
+    }
     if(sl.ok){
       const arr=await sl.json();
-      document.getElementById('slots').innerHTML=arr.map(s=>{
-        const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));
-        const t=s.timings||{};
-        return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>'} | ${s.n_past}/${s.n_ctx} tok (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} t/s | tg ${(t.predicted_per_second||0).toFixed(1)} t/s<div class="bar"><i style="width:${pct}%"></i></div></div>`;
-      }).join('');
+      document.getElementById('slots').innerHTML=arr.map(s=>{const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));const t=s.timings||{};return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>'} | ${s.n_past}/${s.n_ctx} (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} | tg ${(t.predicted_per_second||0).toFixed(1)}<div class="bar"><i style="width:${pct}%"></i></div></div>`;}).join('');
     }
-    if(ag.ok){
-      const a=await ag.json();
-      document.getElementById('agent').innerHTML=`<div><b>state:</b> ${a.state||'idle'} (${a.phase||''}) | <b>step:</b> ${a.step||0}/${a.max_steps||0} | <b>think:</b> ${a.think_level||'-'}</div><div class="mut">${a.title||''}</div><pre>${JSON.stringify(a.stats||{},null,2)}</pre>`;
+    if(ag.ok){const a=await ag.json();document.getElementById('agent').innerHTML=`<div><b>state:</b> ${a.state||'idle'} (${a.phase||''}) | step ${a.step||0}/${a.max_steps||0} | think ${a.think_level||'-'}</div>`;}
+    if(fw.ok){const f=await fw.json();document.getElementById('flywheel').textContent=JSON.stringify(f.flywheel||{},null,2);}
+    if(cl.ok){const c=await cl.json();document.getElementById('cluster').innerHTML=(c.peers||[]).map(p=>`<div><b>${p.name}</b> ${p.healthy?'<span style="color:#3fb950">UP</span>':'<span style="color:#f85149">DOWN</span>'} | ctx ${p.n_ctx} | slots ${p.free_slots}/${p.total_slots} | tg ${p.last_tg_tps}</div>`).join('')||'<span class="mut">single node</span>';}
+    if(ct.ok){
+      const c=await ct.json();const l0p=Math.min(100,Math.round(100*(c.l0_tokens||0)/Math.max(1,c.l0_max_tokens||800)));
+      document.getElementById('ctm-bars').innerHTML=`<div><b>L0 Invariants:</b> ${c.l0_tokens||0}/${c.l0_max_tokens||0} tok (${c.invariants||0}/${c.max_invariants||0}) | <b>Packet:</b> ${c.packet_tokens||0}/${c.packet_budget||0} tok</div><div class="bar"><i style="width:${l0p}%"></i></div><div><b>L1 Tasks:</b> ${c.tasks_done||0}/${c.tasks_total||0} | <b>L2 Vault:</b> ${c.vault_items||0} | <b>L3:</b> ADR ${c.adrs||0} / Fact ${c.facts||0} / DeadEnd ${c.dead_ends||0}</div>`;
+      document.getElementById('ctm-json').textContent=JSON.stringify(c,null,2);
     }
   }catch(e){document.getElementById('hdr-meta').textContent='offline';}
 }
+async function rebalanceNow(){
+  const o=document.getElementById('reb-out');o.textContent='swapping...';
+  try{const r=await fetch('/v1/experts/rebalance',{method:'POST',headers:hdrs(),body:JSON.stringify({max_swaps:32,min_drift_pct:0.5})});const j=await r.json();o.textContent=`swaps=${j.swaps_performed||0} ${j.covered_before_pct||0}%→${j.covered_after_pct||0}% (${j.elapsed_ms||0}ms)`;poll();}catch(e){o.textContent='err';}
+}
+async function readImgDataUrl(){
+  const f=document.getElementById('imgfile').files[0];if(!f)return null;
+  return new Promise((res,rej)=>{const rd=new FileReader();rd.onload=()=>res(rd.result);rd.onerror=rej;rd.readAsDataURL(f);});
+}
 async function runTask(){
-  const btn=document.getElementById('runbtn'),out=document.getElementById('out');
-  btn.disabled=true;out.textContent='running in-process agent...';
+  const btn=document.getElementById('runbtn'),out=document.getElementById('out');btn.disabled=true;out.textContent='';
   try{
-    const r=await fetch('/v1/agent/run',{method:'POST',headers:hdrs(),body:JSON.stringify({task:document.getElementById('task').value,think:document.getElementById('think').value,quality:document.getElementById('quality').value})});
-    const j=await r.json();out.textContent=r.ok?(j.answer||JSON.stringify(j,null,2)):('ERROR '+r.status+': '+JSON.stringify(j));
+    const mode=document.getElementById('mode').value,txt=document.getElementById('task').value,lang=document.getElementById('lang').value,img=await readImgDataUrl();
+    if(mode==='agent'){
+      const r=await fetch('/v1/agent/run',{method:'POST',headers:hdrs(),body:JSON.stringify({task:txt,think:document.getElementById('think').value,quality:'strict'})});
+      const j=await r.json();out.textContent=r.ok?(j.answer||JSON.stringify(j,null,2)):('ERROR '+r.status+': '+JSON.stringify(j));
+    }else{
+      const content=img?[{type:'text',text:txt||'Inspect image.'},{type:'image_url',image_url:{url:img}}]:txt;
+      const body={messages:[{role:'user',content}],stream:true};if(lang)body.output_lang=lang;
+      const r=await fetch('/v1/chat/completions',{method:'POST',headers:hdrs(),body:JSON.stringify(body)});
+      const reader=r.body.getReader(),dec=new TextDecoder();let buf='';
+      while(true){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});const lines=buf.split('\n');buf=lines.pop()||'';for(const l of lines){if(!l.startsWith('data:'))continue;const d=l.slice(5).trim();if(d==='[DONE]')break;try{const j=JSON.parse(d);const c=j.choices?.[0]?.delta?.content||'';out.textContent+=c;}catch(_){}}}
+    }
   }catch(e){out.textContent='ERROR: '+e;}finally{btn.disabled=false;poll();}
 }
-poll();setInterval(poll,1500);
+poll();setInterval(poll,2000);
 </script>
 </body></html>"#;
 
@@ -818,6 +863,80 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 }
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
             }
+            ("POST", "/v1/experts/rebalance") => {
+                let req_v = json::parse(&body_str).ok();
+                let max_swaps = req_v
+                    .as_ref()
+                    .and_then(|v| v.get("max_swaps"))
+                    .and_then(|x| x.as_usize())
+                    .unwrap_or(32)
+                    .clamp(1, 256);
+                let min_drift = req_v
+                    .as_ref()
+                    .and_then(|v| v.get("min_drift_pct"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0);
+                // Hold kv_pool lock so zero decode kernels access exp_map during swap.
+                let _pool_guard = state.kv_pool.lock().unwrap();
+                match state.model.rebalance_expert_residency(max_swaps, min_drift) {
+                    Ok(rep) => {
+                        state.last_rebalance_unix.store(unix_now(), Ordering::Relaxed);
+                        let mut m = BTreeMap::new();
+                        m.insert("swaps_performed".to_string(), json::Val::Num(rep.swaps_performed as f64));
+                        m.insert("layers_touched".to_string(), json::Val::Num(rep.layers_touched as f64));
+                        m.insert("covered_before_pct".to_string(), json::Val::Num((rep.covered_before_pct * 100.0).round() / 100.0));
+                        m.insert("covered_after_pct".to_string(), json::Val::Num((rep.covered_after_pct * 100.0).round() / 100.0));
+                        m.insert("drift_after_pct".to_string(), json::Val::Num((rep.drift_after_pct * 100.0).round() / 100.0));
+                        m.insert("bytes_copied".to_string(), json::Val::Num(rep.bytes_copied as f64));
+                        m.insert("elapsed_ms".to_string(), json::Val::Num((rep.elapsed_ms * 100.0).round() / 100.0));
+                        write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+                    }
+                    Err(e) => {
+                        let mut m = BTreeMap::new();
+                        m.insert("error".to_string(), json::Val::Str(e));
+                        write_json_conn(&mut writer, 500, "Internal Server Error", &json::Val::Obj(m), keep_alive);
+                    }
+                }
+            }
+            ("GET", "/v1/cluster/status") => {
+                let (cfg, cfg_dir) = if let Some(ref d) = state.agent_cfg_dir {
+                    crate::agent::load_agent_config(Some(&d.join("ferrum-harness.json").to_string_lossy()), None)
+                } else {
+                    (crate::agent::default_agent_config(), std::path::PathBuf::from("."))
+                };
+                let p_base = cfg
+                    .get("backend")
+                    .and_then(|b| b.get("api_base"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("http://127.0.0.1:8080/v1");
+                let p_key = state.api_key.as_deref().unwrap_or("");
+                let _ = cfg_dir;
+                let st = crate::cluster::cluster_status_json(&cfg, p_base, p_key);
+                write_json_conn(&mut writer, 200, "OK", &st, keep_alive);
+            }
+            ("GET", "/v1/continuum/status") => {
+                let ws = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let store = crate::continuum::ContinuumStore::new(&ws);
+                let sum = store.summary();
+                let mut m = BTreeMap::new();
+                m.insert("initialized".to_string(), json::Val::Bool(sum.initialized));
+                m.insert("profile".to_string(), json::Val::Str(sum.profile));
+                m.insert("l0_tokens".to_string(), json::Val::Num(sum.l0_tokens as f64));
+                m.insert("l0_max_tokens".to_string(), json::Val::Num(sum.l0_max_tokens as f64));
+                m.insert("invariants".to_string(), json::Val::Num(sum.invariants as f64));
+                m.insert("max_invariants".to_string(), json::Val::Num(sum.max_invariants as f64));
+                m.insert("packet_tokens".to_string(), json::Val::Num(sum.packet_tokens as f64));
+                m.insert("packet_budget".to_string(), json::Val::Num(sum.packet_budget as f64));
+                m.insert("adrs".to_string(), json::Val::Num(sum.adrs as f64));
+                m.insert("facts".to_string(), json::Val::Num(sum.facts as f64));
+                m.insert("dead_ends".to_string(), json::Val::Num(sum.dead_ends as f64));
+                m.insert("vault_items".to_string(), json::Val::Num(sum.vault_items as f64));
+                m.insert("episodes".to_string(), json::Val::Num(sum.episodes as f64));
+                m.insert("tasks_done".to_string(), json::Val::Num(sum.tasks_done as f64));
+                m.insert("tasks_total".to_string(), json::Val::Num(sum.tasks_total as f64));
+                m.insert("active_task".to_string(), json::Val::Str(sum.active_task));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
             ("GET", "/v1/output-lang") => {
                 let pol = state.output_lang_policy.read().unwrap();
                 let mut m = BTreeMap::new();
@@ -940,11 +1059,93 @@ fn msg_visible_text(msg: &json::Val) -> String {
                 if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                     out.push_str(t);
                     out.push('\n');
+                } else if p.get("type").and_then(|x| x.as_str()) == Some("image_url") {
+                    if let Some(u) = p
+                        .get("image_url")
+                        .and_then(|iu| iu.get("url").or(Some(iu)))
+                        .and_then(|x| x.as_str())
+                    {
+                        if u.starts_with("data:image/") {
+                            if let Ok(card) = crate::vision::analyze_data_uri(u, "attachment") {
+                                out.push_str(&card);
+                                out.push('\n');
+                            }
+                        }
+                    }
                 }
             }
             out
         }
         _ => String::new(),
+    }
+}
+
+fn expand_multimodal_messages(msgs: &[json::Val]) -> std::borrow::Cow<'_, [json::Val]> {
+    let has_img = msgs.iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_arr())
+            .map(|parts| parts.iter().any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url")))
+            .unwrap_or(false)
+    });
+    if !has_img {
+        return std::borrow::Cow::Borrowed(msgs);
+    }
+    let out: Vec<json::Val> = msgs
+        .iter()
+        .map(|m| {
+            let mut obj = match m.clone() {
+                json::Val::Obj(map) => map,
+                other => return other,
+            };
+            if let Some(json::Val::Arr(parts)) = obj.get("content").cloned() {
+                let mut chunks = Vec::new();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                        chunks.push(t.to_string());
+                    } else if p.get("type").and_then(|x| x.as_str()) == Some("image_url") {
+                        if let Some(u) = p
+                            .get("image_url")
+                            .and_then(|iu| iu.get("url").or(Some(iu)))
+                            .and_then(|x| x.as_str())
+                        {
+                            if u.starts_with("data:image/") {
+                                match crate::vision::analyze_data_uri(u, "image") {
+                                    Ok(card) => chunks.push(card),
+                                    Err(e) => chunks.push(format!("[Visual Attachment ERROR: {}]", e)),
+                                }
+                            }
+                        }
+                    }
+                }
+                obj.insert("content".to_string(), json::Val::Str(chunks.join("\n\n")));
+            }
+            json::Val::Obj(obj)
+        })
+        .collect();
+    std::borrow::Cow::Owned(out)
+}
+
+fn maybe_auto_rebalance_experts(state: &ServerState) {
+    if std::env::var("FERRUM_EXPERT_AUTO_REBALANCE").ok().as_deref() == Some("0") {
+        return;
+    }
+    let now = unix_now();
+    let last = state.last_rebalance_unix.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 60 {
+        return;
+    }
+    let Some(er) = state.model.expert_residency_stats() else {
+        return;
+    };
+    if er.drift_pct < 2.0 {
+        return;
+    }
+    if let Ok(_guard) = state.kv_pool.try_lock() {
+        if state.slot_live.iter().any(|sl| sl.busy.load(Ordering::Relaxed)) {
+            return;
+        }
+        state.last_rebalance_unix.store(now, Ordering::Relaxed);
+        let _ = state.model.rebalance_expert_residency(24, 2.0);
     }
 }
 
@@ -1010,6 +1211,8 @@ fn expert_residency_to_json(er: &crate::gpu_stream::ExpertResidencyStats) -> jso
     m.insert("optimal_covered_pct".to_string(), json::Val::Num((er.optimal_covered_pct * 100.0).round() / 100.0));
     m.insert("drift_pct".to_string(), json::Val::Num((er.drift_pct * 100.0).round() / 100.0));
     m.insert("dump_count".to_string(), json::Val::Num(er.dump_count as f64));
+    m.insert("rebalance_count".to_string(), json::Val::Num(er.rebalance_count as f64));
+    m.insert("rebalance_swaps".to_string(), json::Val::Num(er.rebalance_swaps as f64));
     json::Val::Obj(m)
 }
 
@@ -2062,14 +2265,15 @@ pub fn complete_chat_value(
     let known_tools = collect_tool_names(raw_tools);
 
     let (prompt, started_in_think) = if is_chat {
-        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let raw_msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let exp_msgs = expand_multimodal_messages(raw_msgs);
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
         format_chat_prompt(
             &state.model.cfg.arch_str,
             has_im,
             has_l3,
-            msgs,
+            &exp_msgs,
             raw_tools,
             enable_thinking,
             effort,
@@ -2168,6 +2372,7 @@ pub fn complete_chat_value(
     root.insert("usage".to_string(), json::Val::Obj(usage));
     root.insert("timings".to_string(), timings_val);
     root.insert("ferrum_telemetry".to_string(), telemetry_val);
+    maybe_auto_rebalance_experts(state);
     Ok(json::Val::Obj(root))
 }
 
@@ -2220,14 +2425,15 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         v.get("tools").and_then(|x| x.as_arr())
     };
     let (prompt, started_in_think) = if is_chat {
-        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let raw_msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let exp_msgs = expand_multimodal_messages(raw_msgs);
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
         format_chat_prompt(
             &state.model.cfg.arch_str,
             has_im,
             has_l3,
-            msgs,
+            &exp_msgs,
             raw_tools,
             enable_thinking,
             effort,
@@ -2352,6 +2558,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     }
     let _ = writer.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json::Val::Obj(done).to_json()).as_bytes());
     let _ = writer.flush();
+    maybe_auto_rebalance_experts(state);
     true
 }
 
@@ -2503,6 +2710,53 @@ mod tests {
         assert!(agent_off.contains("404 Not Found"));
         let ui_off = http_req("GET /ui HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(ui_off.contains("404 Not Found"));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v024_cluster_continuum_rebalance_and_multimodal_ui() {
+        let p = std::env::temp_dir().join(format!("ferrum_srv_v024_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-v024".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, false, None));
+        let srv = spawn_ephemeral_server(Arc::clone(&st)).unwrap();
+        let http_req = |raw: &str| -> String {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let ui = http_req("GET /ui HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(ui.contains("200 OK") && ui.contains("Engine, Residency &amp; Cluster") && ui.contains("Continuum 4-Tier Memory"));
+        let ctm = http_req("GET /v1/continuum/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(ctm.contains("200 OK") && ctm.contains("\"l0_tokens\""));
+        let cl = http_req("GET /v1/cluster/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(cl.contains("200 OK") && cl.contains("\"peers\""));
+        let reb = http_req("POST /v1/experts/rebalance HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        assert!(reb.contains("200 OK") && reb.contains("\"swaps_performed\""));
+        maybe_auto_rebalance_experts(&st);
+
+        let mut bmp = vec![0u8; 54 + 8];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54..60].copy_from_slice(&[255, 255, 255, 0, 0, 0]);
+        let uri = format!("data:image/bmp;base64,{}", crate::vision::base64_encode(&bmp));
+        let msg = json::parse(&format!(
+            r#"{{"role":"user","content":[{{"type":"text","text":"look"}},{{"type":"image_url","image_url":{{"url":"{}"}}}}]}}"#,
+            uri
+        )).unwrap();
+        let msgs_in = [msg];
+        let exp = expand_multimodal_messages(&msgs_in);
+        let txt = exp[0].get("content").and_then(|v| v.as_str()).unwrap();
+        assert!(txt.contains("BMP 2x1") && txt.contains("look"), "{}", txt);
         let _ = std::fs::remove_file(&p);
     }
 }

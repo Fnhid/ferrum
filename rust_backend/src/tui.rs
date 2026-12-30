@@ -2539,6 +2539,9 @@ fn panel_continuum_sidebar(st: &TuiState, width: usize, height: usize, pal: Pale
     } else {
         p.text("Continuum 미초기화 (/ctm init 또는 압축 시 자동)", "dim");
     }
+    if snap.wt_running > 0 || snap.wt_ready > 0 {
+        p.kv("WT", &format!("{}/{} (run/ready · /jobs)", snap.wt_running, snap.wt_ready), 8, if snap.wt_ready > 0 { "ok" } else { "warn" });
+    }
     p.render(height)
 }
 

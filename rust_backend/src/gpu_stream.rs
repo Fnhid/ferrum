@@ -9354,10 +9354,53 @@ pub struct ExpertResidencyStats {
     pub optimal_covered_pct: f64,
     pub drift_pct: f64,
     pub dump_count: u64,
+    pub rebalance_count: u64,
+    pub rebalance_swaps: u64,
 }
 
-struct ExpertResidencyMeta {
+#[derive(Clone, Debug, Default)]
+pub struct ExpertRebalanceReport {
+    pub swaps_performed: usize,
+    pub layers_touched: usize,
+    pub covered_before_pct: f64,
+    pub covered_after_pct: f64,
+    pub drift_after_pct: f64,
+    pub bytes_copied: u64,
+    pub elapsed_ms: f64,
+}
+
+struct ExpertTensorSwapBuf {
+    tensor_name: String,
+    exp_bytes: usize,
+    res_dev_ptr: *mut core::ffi::c_void,
+    res_host_ptr: *mut core::ffi::c_void,
+    res_is_mapped: bool,
+    map_dev_ptr: *mut core::ffi::c_void,
+    map_host_ptr: *mut core::ffi::c_void,
+    map_is_mapped: bool,
+}
+
+struct ExpertLayerSwapSlot {
+    lid: usize,
+    n_res: usize,
+    n_map: usize,
+    exp_map: Vec<i32>,
+    map_dev_ptr: *mut core::ffi::c_void,
+    map_host_ptr: *mut core::ffi::c_void,
+    map_is_mapped: bool,
+    tensors: Vec<ExpertTensorSwapBuf>,
+}
+
+struct ExpertResidencyDynamic {
     resident_flat: Vec<bool>,
+    layers: Vec<ExpertLayerSwapSlot>,
+}
+
+unsafe impl Send for ExpertResidencyDynamic {}
+unsafe impl Sync for ExpertResidencyDynamic {}
+
+struct ExpertResidencyMeta {
+    dynamic: Mutex<ExpertResidencyDynamic>,
     resident_slots: usize,
     total_slots: usize,
     boot_covered: f64,
@@ -9365,6 +9408,42 @@ struct ExpertResidencyMeta {
     layer_costs: Vec<usize>,
     budget_bytes: u64,
     mtp_boost: u64,
+    rebalance_count: std::sync::atomic::AtomicU64,
+    rebalance_swaps: std::sync::atomic::AtomicU64,
+}
+
+/// Pair coldest resident experts with hottest mapped experts under hysteresis
+/// `cnt_in > (cnt_out * 5 / 4) + 4` to avoid thrashing on flat distributions.
+/// Returns `(eid_in, eid_out, r_slot, m_slot, gain)`.
+fn plan_expert_swaps(counts: &[u64], exp_map: &[i32], max_swaps: usize) -> Vec<(usize, usize, i32, i32, u64)> {
+    if max_swaps == 0 || counts.len() < exp_map.len() {
+        return Vec::new();
+    }
+    let mut res: Vec<(u64, usize, i32)> = Vec::new();
+    let mut mapped: Vec<(u64, usize, i32)> = Vec::new();
+    for (eid, &slot) in exp_map.iter().enumerate() {
+        let c = counts[eid];
+        if slot >= 0 {
+            res.push((c, eid, slot));
+        } else {
+            mapped.push((c, eid, !slot));
+        }
+    }
+    res.sort_by_key(|x| x.0);
+    mapped.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = Vec::new();
+    for (&(c_in, eid_in, m_slot), &(c_out, eid_out, r_slot)) in mapped.iter().zip(res.iter()) {
+        if out.len() >= max_swaps {
+            break;
+        }
+        let thresh = (c_out.saturating_mul(5) / 4).saturating_add(4);
+        if c_in > thresh {
+            out.push((eid_in, eid_out, r_slot, m_slot, c_in - c_out));
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Blend cumulative GPU routing counts since process boot (`raw - prev_raw`) into the persisted
@@ -9902,6 +9981,7 @@ fn upload_expert_residency(
         }
     );
 
+    let mut swap_layers: Vec<ExpertLayerSwapSlot> = Vec::with_capacity(layer_ids.len());
     for (i, &lid) in layer_ids.iter().enumerate() {
         // Packed indices: resident experts in eid order, then mapped.
         let mut exp_map = vec![0i32; n_exp];
@@ -9918,6 +9998,8 @@ fn upload_expert_residency(
         let map_raw: Vec<u8> = exp_map.iter().flat_map(|v| v.to_le_bytes()).collect();
         let map_buf = rocm.upload_weight_auto(&map_raw, true, vram_rem)?;
         let map_ptr = map_buf.ptr;
+        let map_host_ptr = map_buf.host_ptr;
+        let map_is_mapped = map_buf.is_mapped;
         if map_buf.is_mapped {
             *mapped_used_bytes += map_buf.len as u64;
         } else {
@@ -9928,6 +10010,7 @@ fn upload_expert_residency(
             if ri > 0 { vram_moe_set.insert(lid); }
             if mi > 0 { pcie_moe_set.insert(lid); }
         }
+        let mut tensor_swaps: Vec<ExpertTensorSwapBuf> = Vec::with_capacity(by_layer[&lid].len());
 
         for name in &by_layer[&lid] {
             let ti = &gguf.tensors[name];
@@ -9958,6 +10041,16 @@ fn upload_expert_residency(
             let map_ptr_w = map_wbuf.as_ref().map(|b| b.ptr);
             let ptr = res_ptr.or(map_ptr_w).unwrap_or(std::ptr::null_mut());
             let alt_ptr = map_ptr_w.or(res_ptr).unwrap_or(std::ptr::null_mut());
+            tensor_swaps.push(ExpertTensorSwapBuf {
+                tensor_name: name.clone(),
+                exp_bytes,
+                res_dev_ptr: res_buf.as_ref().map(|b| b.ptr).unwrap_or(std::ptr::null_mut()),
+                res_host_ptr: res_buf.as_ref().map(|b| b.host_ptr).unwrap_or(std::ptr::null_mut()),
+                res_is_mapped: res_buf.as_ref().map(|b| b.is_mapped).unwrap_or(false),
+                map_dev_ptr: map_wbuf.as_ref().map(|b| b.ptr).unwrap_or(std::ptr::null_mut()),
+                map_host_ptr: map_wbuf.as_ref().map(|b| b.host_ptr).unwrap_or(std::ptr::null_mut()),
+                map_is_mapped: map_wbuf.as_ref().map(|b| b.is_mapped).unwrap_or(false),
+            });
             for b in [res_buf, map_wbuf].into_iter().flatten() {
                 if b.is_mapped {
                     *mapped_used_bytes += b.len as u64;
@@ -9982,6 +10075,16 @@ fn upload_expert_residency(
                 exp_map: map_ptr,
             });
         }
+        swap_layers.push(ExpertLayerSwapSlot {
+            lid,
+            n_res: ri as usize,
+            n_map: mi as usize,
+            exp_map,
+            map_dev_ptr: map_ptr,
+            map_host_ptr,
+            map_is_mapped,
+            tensors: tensor_swaps,
+        });
     }
     // Effective mapped *read* fraction (1 - covered routing mass) for
     // the adaptive spec cost model; byte fraction would overstate it.
@@ -9994,7 +10097,10 @@ fn upload_expert_residency(
         }
     }
     let meta = ExpertResidencyMeta {
-        resident_flat,
+        dynamic: Mutex::new(ExpertResidencyDynamic {
+            resident_flat,
+            layers: swap_layers,
+        }),
         resident_slots,
         total_slots: layer_ids.len() * n_exp,
         boot_covered: covered.unwrap_or(0.0),
@@ -10002,6 +10108,8 @@ fn upload_expert_residency(
         layer_costs,
         budget_bytes: budget,
         mtp_boost: boost,
+        rebalance_count: std::sync::atomic::AtomicU64::new(0),
+        rebalance_swaps: std::sync::atomic::AtomicU64::new(0),
     };
     Ok((covered.map(|c| (1.0 - c) as f32), Some(meta)))
 }
@@ -12011,6 +12119,7 @@ impl GpuStreamPlan {
         }
         drop(prev);
         drop(merged);
+        let dyn_guard = meta.dynamic.lock().ok()?;
         let mut hit = 0u64;
         let mut tot = 0u64;
         let mut counts_2d = vec![vec![0u64; n_exp]; self.exp_hist_layers];
@@ -12023,11 +12132,12 @@ impl GpuStreamPlan {
                 let c = live_flat.get(idx).copied().unwrap_or(0);
                 counts_2d[lid][eid] = c;
                 tot += c;
-                if meta.resident_flat.get(idx).copied().unwrap_or(false) {
+                if dyn_guard.resident_flat.get(idx).copied().unwrap_or(false) {
                     hit += c;
                 }
             }
         }
+        drop(dyn_guard);
         let live_cov = if tot > 0 { (hit as f64 / tot as f64) * 100.0 } else { meta.boot_covered * 100.0 };
         let opt_cov = if tot > 0 {
             let opt = plan_expert_residency(
@@ -12062,6 +12172,194 @@ impl GpuStreamPlan {
             optimal_covered_pct: opt_cov,
             drift_pct: (opt_cov - live_cov).max(0.0),
             dump_count: self.exp_hist_dump_count.load(std::sync::atomic::Ordering::Relaxed),
+            rebalance_count: meta.rebalance_count.load(std::sync::atomic::Ordering::Relaxed),
+            rebalance_swaps: meta.rebalance_swaps.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+
+    /// Zero-pause in-place hot-expert rebalancing. Caller must hold the KV pool lock
+    /// so no decode kernels are accessing `exp_map` or expert slabs during the swap.
+    pub fn rebalance_expert_residency(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        gguf: &GgufModelFile,
+        max_swaps: usize,
+        min_drift_pct: f64,
+    ) -> Result<ExpertRebalanceReport, String> {
+        let t0 = std::time::Instant::now();
+        let Some(meta) = self.exp_residency.as_ref() else {
+            return Ok(ExpertRebalanceReport::default());
+        };
+        let stats_before = self.expert_residency_stats().unwrap_or_default();
+        if max_swaps == 0 || stats_before.drift_pct < min_drift_pct {
+            return Ok(ExpertRebalanceReport {
+                covered_before_pct: stats_before.live_covered_pct,
+                covered_after_pct: stats_before.live_covered_pct,
+                drift_after_pct: stats_before.drift_pct,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
+            });
+        }
+        let n_exp = self.exp_hist_experts;
+        let total = self.exp_hist_layers * n_exp;
+        let live_flat = {
+            let merged = self.exp_hist_merged.lock().map_err(|_| "hist mutex poisoned")?;
+            let prev = self.exp_hist_prev_raw.lock().map_err(|_| "hist mutex poisoned")?;
+            let mut lf = merged.clone();
+            if !self.exp_hist_host.is_null() && total == lf.len() {
+                let raw = unsafe { std::slice::from_raw_parts(self.exp_hist_host as *const u32, total) };
+                for i in 0..total {
+                    lf[i] = lf[i].saturating_add(raw[i].saturating_sub(prev[i]) as u64);
+                }
+            }
+            lf
+        };
+
+        let mut dyn_g = meta.dynamic.lock().map_err(|_| "residency mutex poisoned")?;
+        let mut cands: Vec<(u64, usize, usize, usize, i32, i32)> = Vec::new(); // (gain, li, eid_in, eid_out, r_slot, m_slot)
+        for (li, layer) in dyn_g.layers.iter().enumerate() {
+            if layer.n_res == 0 || layer.n_map == 0 || layer.lid >= self.exp_hist_layers {
+                continue;
+            }
+            let base = layer.lid * n_exp;
+            if base + n_exp > live_flat.len() {
+                continue;
+            }
+            for (eid_in, eid_out, r_slot, m_slot, gain) in
+                plan_expert_swaps(&live_flat[base..base + n_exp], &layer.exp_map, 8)
+            {
+                cands.push((gain, li, eid_in, eid_out, r_slot, m_slot));
+            }
+        }
+        cands.sort_by(|a, b| b.0.cmp(&a.0));
+        cands.truncate(max_swaps);
+        if cands.is_empty() {
+            return Ok(ExpertRebalanceReport {
+                covered_before_pct: stats_before.live_covered_pct,
+                covered_after_pct: stats_before.live_covered_pct,
+                drift_after_pct: stats_before.drift_pct,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                ..Default::default()
+            });
+        }
+
+        dev.set_device_active();
+        dev.raw_stream_sync()?;
+        let mut touched = std::collections::HashSet::new();
+        let mut bytes_copied = 0u64;
+        let mut swaps_done = 0usize;
+        for &(_gain, li, eid_in, eid_out, r_slot, m_slot) in &cands {
+            let layer = &mut dyn_g.layers[li];
+            let mut ok = true;
+            for tb in &layer.tensors {
+                let Some(ti) = gguf.tensors.get(&tb.tensor_name) else {
+                    ok = false;
+                    break;
+                };
+                let raw = gguf.tensor_bytes(ti);
+                let eb = tb.exp_bytes;
+                let s_in = &raw[eid_in * eb..(eid_in + 1) * eb];
+                let s_out = &raw[eid_out * eb..(eid_out + 1) * eb];
+                let r_off = (r_slot as usize) * eb;
+                let m_off = (m_slot as usize) * eb;
+                if !tb.res_dev_ptr.is_null() {
+                    if tb.res_is_mapped && !tb.res_host_ptr.is_null() {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                s_in.as_ptr(),
+                                (tb.res_host_ptr as *mut u8).add(r_off),
+                                eb,
+                            );
+                        }
+                    } else {
+                        let rc = unsafe {
+                            dev.raw_h2d_async(
+                                (tb.res_dev_ptr as *mut u8).add(r_off) as *mut core::ffi::c_void,
+                                s_in.as_ptr() as *const core::ffi::c_void,
+                                eb,
+                            )
+                        };
+                        if rc != 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    bytes_copied += eb as u64;
+                }
+                if !tb.map_dev_ptr.is_null() {
+                    if tb.map_is_mapped && !tb.map_host_ptr.is_null() {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                s_out.as_ptr(),
+                                (tb.map_host_ptr as *mut u8).add(m_off),
+                                eb,
+                            );
+                        }
+                    } else {
+                        let rc = unsafe {
+                            dev.raw_h2d_async(
+                                (tb.map_dev_ptr as *mut u8).add(m_off) as *mut core::ffi::c_void,
+                                s_out.as_ptr() as *const core::ffi::c_void,
+                                eb,
+                            )
+                        };
+                        if rc != 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    bytes_copied += eb as u64;
+                }
+            }
+            if ok {
+                let lid = layer.lid;
+                layer.exp_map[eid_in] = r_slot;
+                layer.exp_map[eid_out] = !m_slot;
+                if lid < self.exp_hist_layers {
+                    dyn_g.resident_flat[lid * n_exp + eid_in] = true;
+                    dyn_g.resident_flat[lid * n_exp + eid_out] = false;
+                }
+                touched.insert(li);
+                swaps_done += 1;
+            }
+        }
+        // Upload updated `exp_map` tables for touched layers.
+        for &li in &touched {
+            let layer = &dyn_g.layers[li];
+            let map_bytes: Vec<u8> = layer.exp_map.iter().flat_map(|v| v.to_le_bytes()).collect();
+            if layer.map_is_mapped && !layer.map_host_ptr.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        map_bytes.as_ptr(),
+                        layer.map_host_ptr as *mut u8,
+                        map_bytes.len(),
+                    );
+                }
+            } else if !layer.map_dev_ptr.is_null() {
+                let _ = unsafe {
+                    dev.raw_h2d_async(
+                        layer.map_dev_ptr,
+                        map_bytes.as_ptr() as *const core::ffi::c_void,
+                        map_bytes.len(),
+                    )
+                };
+            }
+        }
+        dev.raw_stream_sync()?;
+        drop(dyn_g);
+        if swaps_done > 0 {
+            meta.rebalance_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            meta.rebalance_swaps.fetch_add(swaps_done as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let stats_after = self.expert_residency_stats().unwrap_or_default();
+        Ok(ExpertRebalanceReport {
+            swaps_performed: swaps_done,
+            layers_touched: touched.len(),
+            covered_before_pct: stats_before.live_covered_pct,
+            covered_after_pct: stats_after.live_covered_pct,
+            drift_after_pct: stats_after.drift_pct,
+            bytes_copied,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
     }
 
@@ -24794,6 +25092,17 @@ mod tests {
         assert!(r_base[0][0] && !r_base[1][0]);
         let r_boost = plan_expert_residency(Some(&counts), &[0, 1], &[100, 100], 1, 100, 1, 2);
         assert!(!r_boost[0][0] && r_boost[1][0]);
+    }
+
+    #[test]
+    fn v024_plan_expert_swaps_respects_hysteresis() {
+        // eid 0 resident(slot 0, count 10), eid 1 resident(slot 1, count 20),
+        // eid 2 mapped(!0, count 100 -> beats 10*5/4+4=16), eid 3 mapped(!1, count 25 -> does NOT beat 20*5/4+4=29).
+        let counts = vec![10u64, 20, 100, 25];
+        let exp_map = vec![0i32, 1, !0, !1];
+        let swaps = plan_expert_swaps(&counts, &exp_map, 4);
+        assert_eq!(swaps.len(), 1, "expected 1 swap respecting hysteresis: {:?}", swaps);
+        assert_eq!(swaps[0], (2, 0, 0, 0, 90));
     }
 
     #[test]

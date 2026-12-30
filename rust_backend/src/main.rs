@@ -9,6 +9,7 @@ mod backend_cuda;
 mod backend_rocm;
 mod backend_vulkan;
 mod chat;
+mod cluster;
 mod coding_agent;
 mod continuum;
 mod dflash_extract;
@@ -16,12 +17,14 @@ mod fast_index;
 mod flywheel;
 mod gguf;
 mod hybrid;
+mod ide_bridge;
 mod installer;
 mod kv_cache;
 mod lang_guard;
 mod llm_shell;
 mod lora;
 mod lora_gate;
+mod lsp_client;
 mod model;
 mod mtp_distill;
 mod os;
@@ -38,6 +41,7 @@ mod spirv;
 mod ssh_mux;
 mod tokenizer;
 mod tui;
+mod vision;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,7 +58,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.23.0";
+pub const FERRUM_VERSION: &str = "0.24.0";
 
 fn print_help() {
     println!(

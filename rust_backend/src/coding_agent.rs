@@ -39,8 +39,9 @@ const CHARS_PER_TOK_INIT: f64 = 3.0;
 
 pub const SLASH_COMMANDS: &[&str] = &[
     "/help", "/build", "/plan", "/explore", "/review", "/mode", "/think", "/lang", "/perm",
-    "/compact", "/fork", "/new", "/sessions", "/resume", "/undo", "/diff", "/ctm", "/memory",
-    "/clear",
+    "/compact", "/fork", "/new", "/sessions", "/resume", "/undo", "/diff",
+    "/spawn", "/jobs", "/job", "/merge", "/drop", "/cluster", "/council", "/consult",
+    "/ctm", "/memory", "/clear",
 ];
 
 // ---------------------------------------------------------------------------
@@ -690,6 +691,17 @@ pub fn expand_at_mentions(workspace: &Path, ctm: &ContinuumStore, prompt: &str) 
         if !full.is_file() || !seen.insert(cleaned.to_string()) {
             continue;
         }
+        if crate::vision::is_image_path(&full) {
+            let empty_cfg = json::Val::Obj(BTreeMap::new());
+            match crate::vision::analyze_image_file(&empty_cfg, &full, &norm, prompt) {
+                Ok(card) => attached.push(format!("---[Visual Attachment @{}]---\n{}", norm, card)),
+                Err(e) => attached.push(format!("---[Visual Attachment @{} ERROR: {}]---", norm, e)),
+            }
+            if attached.len() >= 6 {
+                break;
+            }
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&full) else { continue };
         let lines: Vec<&str> = raw.lines().collect();
         let (s1, e1) = range_opt.unwrap_or((1, lines.len().min(200)));
@@ -1193,6 +1205,8 @@ pub struct CodingLiveView {
     pub modified_files: Vec<String>,
     pub last_prompt_tokens: usize,
     pub compactions: usize,
+    pub wt_running: usize,
+    pub wt_ready: usize,
     pub continuum: crate::continuum::ContinuumSummary,
 }
 
@@ -1415,7 +1429,7 @@ pub fn run_coding_turn(
     } else {
         think_lv
     };
-    let (enable_thinking, reasoning_budget, lvl_max_tok) = think_lv.preset();
+    let (enable_thinking, _reasoning_budget, _lvl_max_tok) = think_lv.preset();
     let has_med = probe.reasoning_effort_levels.iter().any(|l| l == "medium");
     let effort_str = match wire_lv {
         ThinkLevel::Off => None,
@@ -1425,10 +1439,11 @@ pub fn run_coding_turn(
         ThinkLevel::XHigh => Some("xhigh"),
     };
     let budgets = ContextBudgets::compute(&sess.cfg, probe.n_ctx, think_lv);
-    let call_max_tok = lvl_max_tok.min(budgets.max_tokens.max(4096));
+    let mut step_think_lv = think_lv;
 
     let sync_live = |lv_opt: &Option<Arc<Mutex<CodingLiveView>>>, data: &CodingSessionData, sess: &AgentSession, lr: &str, lc: &str, running: bool| {
         if let Some(ref lv) = lv_opt {
+            let (wtr, wtd) = worktree_counts();
             let mut g = lv.lock().unwrap();
             g.running = running;
             g.session_id = data.id.clone();
@@ -1444,6 +1459,8 @@ pub fn run_coding_turn(
             g.modified_files = data.modified_files.clone();
             g.last_prompt_tokens = data.last_prompt_tokens;
             g.compactions = data.compactions;
+            g.wt_running = wtr;
+            g.wt_ready = wtd;
             g.continuum = sess.continuum.summary();
         }
     };
@@ -1455,6 +1472,15 @@ pub fn run_coding_turn(
 
     for step in 1..=max_tool_steps {
         sess.current_step = step;
+        let (_st_en, st_rb, st_mt) = step_think_lv.preset();
+        let step_max_tok = st_mt.min(budgets.max_tokens.max(4096));
+        let reasoning_budget = if enable_thinking {
+            st_rb.min(step_max_tok.saturating_sub(1536))
+        } else {
+            0
+        };
+        let call_max_tok = step_max_tok;
+        let mut step_escalate = false;
         // Stage 1 Vault masking + Stage 2 Depth-1 compaction inside short-ctx budgets
         let mut total_chars: usize = data.messages.iter().map(|m| m.to_json().len()).sum::<usize>() + schema_chars;
         let mut est_tok = if data.last_prompt_tokens > 0 && last_sent_chars > 0 {
@@ -1594,6 +1620,13 @@ pub fn run_coding_turn(
             }
             let out = sess.execute_tool(&tc.name, args_map, 1);
             let ok = !out.starts_with("error:");
+            if !ok
+                || out.contains("[Auto-Diagnostics]")
+                || out.contains("[Continuum Scope Alert]")
+                || out.contains("[STALE:")
+            {
+                step_escalate = true;
+            }
             let summary_line = out.lines().next().unwrap_or("");
             data.push_entry(
                 EntryKind::Tool,
@@ -1610,6 +1643,18 @@ pub fn run_coding_turn(
                 ("content", jstr(&out)),
             ]));
             sync_live(&hooks.live, data, sess, "", "", true);
+        }
+        // Per-step dynamic cognitive routing (KV-prefix invariant via sampler reasoning_budget).
+        if data.think == "auto" {
+            step_think_lv = if step_escalate {
+                ThinkLevel::High
+            } else {
+                match data.mode {
+                    CodingMode::Explore => ThinkLevel::Low,
+                    CodingMode::Plan | CodingMode::Review => ThinkLevel::High,
+                    CodingMode::Build => ThinkLevel::Med,
+                }
+            };
         }
     }
 
@@ -1632,6 +1677,276 @@ pub fn run_coding_turn(
 }
 
 // ---------------------------------------------------------------------------
+// Isolated `git worktree` Parallel Subagents (`/spawn`, `/jobs`, `/job`, `/merge`, `/drop`)
+// ---------------------------------------------------------------------------
+#[derive(Clone, Debug)]
+pub struct WorktreeJob {
+    pub id: String,
+    pub task: String,
+    pub peer_name: String,
+    pub wt_dir: PathBuf,
+    pub state: String, // RUNNING | READY (clean) | READY (diag_warn) | FAILED | MERGED | DROPPED
+    pub changed_files: Vec<String>,
+    pub diff_stat: String,
+    pub diag_note: String,
+    pub answer: String,
+    pub started_unix: u64,
+    pub finished_unix: Option<u64>,
+}
+
+fn global_worktrees() -> &'static Mutex<BTreeMap<String, WorktreeJob>> {
+    static WT: std::sync::OnceLock<Mutex<BTreeMap<String, WorktreeJob>>> = std::sync::OnceLock::new();
+    WT.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn worktree_counts() -> (usize, usize) {
+    let g = global_worktrees().lock().unwrap();
+    let mut running = 0usize;
+    let mut ready = 0usize;
+    for j in g.values() {
+        if j.state == "RUNNING" {
+            running += 1;
+        } else if j.state.starts_with("READY") {
+            ready += 1;
+        }
+    }
+    (running, ready)
+}
+
+fn git_run(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let out = headless_command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git spawn: {}", e))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn spawn_worktree_job(sess: &AgentSession, task: &str) -> Result<String, String> {
+    if task.trim().is_empty() {
+        return Err("usage: /spawn <task>".to_string());
+    }
+    let _ = git_run(&sess.write_root, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| "current workspace is not a git repository".to_string())?;
+    let id = format!("wt-{}-{}", unix_now_secs() % 100_000, global_worktrees().lock().unwrap().len() + 1);
+    let wt_root = sess.state_dir.join("worktrees");
+    fs::create_dir_all(&wt_root).map_err(|e| e.to_string())?;
+    let wt_dir = wt_root.join(&id);
+    git_run(
+        &sess.write_root,
+        &["worktree", "add", "--detach", &wt_dir.to_string_lossy(), "HEAD"],
+    )?;
+
+    let mut sub_cfg = sess.cfg.clone();
+    let prim_base = sub_cfg
+        .get("backend")
+        .and_then(|b| b.get("api_base"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("http://127.0.0.1:8080/v1")
+        .to_string();
+    let prim_key = resolve_api_key(&sub_cfg, &sess.cfg_dir);
+    let mut peer_name = "primary".to_string();
+    let mut sub_inproc = sess.inprocess_server.clone();
+    if let Some((peer, ph)) = crate::cluster::select_peer(
+        &sub_cfg,
+        &prim_base,
+        &prim_key,
+        crate::cluster::ClusterRole::ParallelSubagent,
+        4000,
+    ) {
+        peer_name = peer.name.clone();
+        if !ph.is_primary {
+            if let json::Val::Obj(ref mut m) = sub_cfg {
+                let mut bm = match m.get("backend") {
+                    Some(json::Val::Obj(ex)) => ex.clone(),
+                    _ => BTreeMap::new(),
+                };
+                bm.insert("api_base".to_string(), jstr(&peer.api_base));
+                if !peer.api_key.is_empty() {
+                    bm.insert("api_key".to_string(), jstr(&peer.api_key));
+                }
+                m.insert("backend".to_string(), json::Val::Obj(bm));
+            }
+            sub_inproc = None;
+        }
+    }
+    if let json::Val::Obj(ref mut m) = sub_cfg {
+        m.insert("write_root".to_string(), jstr(wt_dir.to_string_lossy()));
+        m.insert("cwd".to_string(), jstr(wt_dir.to_string_lossy()));
+        m.insert("max_steps".to_string(), jnum(24.0));
+    }
+
+    let job = WorktreeJob {
+        id: id.clone(),
+        task: task.to_string(),
+        peer_name: peer_name.clone(),
+        wt_dir: wt_dir.clone(),
+        state: "RUNNING".to_string(),
+        changed_files: Vec::new(),
+        diff_stat: String::new(),
+        diag_note: String::new(),
+        answer: String::new(),
+        started_unix: unix_now_secs(),
+        finished_unix: None,
+    };
+    global_worktrees().lock().unwrap().insert(id.clone(), job);
+
+    let cfg_dir = sess.cfg_dir.clone();
+    let jid = id.clone();
+    let t_str = task.to_string();
+    let wt_disp = wt_dir.display().to_string();
+    std::thread::spawn(move || {
+        let mut child = AgentSession::new(sub_cfg, cfg_dir);
+        child.inprocess_server = sub_inproc;
+        child.agent_mode = "build".to_string();
+        child.quiet_io = true;
+        let mut cdata = CodingSessionData::new(
+            new_session_id("wt"),
+            truncate_chars(&t_str, 40),
+            &wt_dir,
+            CodingMode::Build,
+            PermissionMode::Auto,
+            "auto",
+            "",
+        );
+        let mut hooks = TurnHooks::standalone(false);
+        let run_res = run_coding_turn(&mut child, &mut cdata, &t_str, 18, &mut hooks);
+        let status_out = git_run(&wt_dir, &["status", "--porcelain"]).unwrap_or_default();
+        let diff_stat = git_run(&wt_dir, &["diff", "--stat"]).unwrap_or_default();
+        let mut changed = Vec::new();
+        for ln in status_out.lines() {
+            if ln.len() > 3 {
+                changed.push(ln[3..].trim().replace('\\', "/"));
+            }
+        }
+        let paths: Vec<PathBuf> = changed.iter().map(|r| wt_dir.join(r)).collect();
+        let diag_note = crate::lsp_client::post_edit_auto_diagnostics(&wt_dir, &paths, 1000);
+        let mut g = global_worktrees().lock().unwrap();
+        if let Some(j) = g.get_mut(&jid) {
+            j.changed_files = changed;
+            j.diff_stat = diff_stat.trim().to_string();
+            j.diag_note = diag_note.trim().to_string();
+            j.finished_unix = Some(unix_now_secs());
+            match run_res {
+                Ok(ans) => {
+                    j.answer = truncate_chars(&ans, 1200);
+                    j.state = if j.diag_note.is_empty() {
+                        "READY (clean)".to_string()
+                    } else {
+                        "READY (diag_warn)".to_string()
+                    };
+                }
+                Err(e) => {
+                    j.answer = format!("error: {}", e);
+                    j.state = "FAILED".to_string();
+                }
+            }
+        }
+    });
+    Ok(format!("spawned {} on node '{}' -> {}", id, peer_name, wt_disp))
+}
+
+pub fn list_worktree_jobs() -> String {
+    let g = global_worktrees().lock().unwrap();
+    if g.is_empty() {
+        return "(no spawned worktree jobs)".to_string();
+    }
+    let now = unix_now_secs();
+    let mut lines = vec!["ID            STATE               NODE     FILES  ELAPSED  TASK".to_string()];
+    for j in g.values() {
+        let el = j.finished_unix.unwrap_or(now).saturating_sub(j.started_unix);
+        lines.push(format!(
+            "{:<13} {:<19} {:<8} {:<6} {:>5}s   {}",
+            j.id, j.state, truncate_chars(&j.peer_name, 8), j.changed_files.len(), el, truncate_chars(&j.task, 42)
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn inspect_worktree_job(id: &str) -> Result<String, String> {
+    let j = global_worktrees()
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("unknown worktree job: {}", id))?;
+    let diff = git_run(&j.wt_dir, &["--no-pager", "diff"]).unwrap_or_default();
+    let mut out = format!(
+        "Job {} [{}] node={}\nTask: {}\nFiles: {:?}\nSummary: {}\n",
+        j.id, j.state, j.peer_name, j.task, j.changed_files, j.answer
+    );
+    if !j.diag_note.is_empty() {
+        out.push_str(&format!("{}\n", j.diag_note));
+    }
+    if !diff.trim().is_empty() {
+        out.push_str(&format!("--- diff ---\n{}", truncate_chars(diff.trim(), 2400)));
+    }
+    Ok(out)
+}
+
+pub fn merge_worktree_job(sess: &AgentSession, data: &mut CodingSessionData, id: &str) -> Result<String, String> {
+    let (wt_dir, changed) = {
+        let g = global_worktrees().lock().unwrap();
+        let j = g.get(id).ok_or_else(|| format!("unknown worktree job: {}", id))?;
+        if j.state == "RUNNING" {
+            return Err(format!("job {} is still running", id));
+        }
+        if j.state == "DROPPED" || j.state == "MERGED" {
+            return Err(format!("job {} is already {}", id, j.state));
+        }
+        (j.wt_dir.clone(), j.changed_files.clone())
+    };
+    let mut snaps = Vec::new();
+    let mut merged = Vec::new();
+    for rel in &changed {
+        let src = wt_dir.join(rel);
+        let dst = sess.write_root.join(rel);
+        if let Some(snap) = FileSnap::capture(&sess.write_root, &dst) {
+            snaps.push(snap);
+        }
+        if src.is_file() {
+            if let Some(par) = dst.parent() {
+                fs::create_dir_all(par).map_err(|e| e.to_string())?;
+            }
+            fs::copy(&src, &dst).map_err(|e| format!("copy {}: {}", rel, e))?;
+            if !data.modified_files.iter().any(|f| f == rel) {
+                data.modified_files.push(rel.clone());
+            }
+            merged.push(rel.clone());
+        } else if dst.is_file() {
+            let _ = fs::remove_file(&dst);
+            merged.push(format!("(deleted) {}", rel));
+        }
+    }
+    data.undo_stack.push(TurnFileBackup {
+        msg_count_before: data.messages.len(),
+        entry_count_before: data.entries.len(),
+        files: snaps,
+    });
+    let _ = git_run(&sess.write_root, &["worktree", "remove", "--force", &wt_dir.to_string_lossy()]);
+    if let Some(j) = global_worktrees().lock().unwrap().get_mut(id) {
+        j.state = "MERGED".to_string();
+    }
+    Ok(format!("merged {} ({} file(s), undoable via /undo): {}", id, merged.len(), merged.join(", ")))
+}
+
+pub fn drop_worktree_job(sess: &AgentSession, id: &str) -> Result<String, String> {
+    let wt_dir = {
+        let mut g = global_worktrees().lock().unwrap();
+        let j = g.get_mut(id).ok_or_else(|| format!("unknown worktree job: {}", id))?;
+        j.state = "DROPPED".to_string();
+        j.wt_dir.clone()
+    };
+    let _ = git_run(&sess.write_root, &["worktree", "remove", "--force", &wt_dir.to_string_lossy()]);
+    let _ = fs::remove_dir_all(&wt_dir);
+    Ok(format!("dropped {}", id))
+}
+
+// ---------------------------------------------------------------------------
 // Slash Command Handler
 // ---------------------------------------------------------------------------
 pub fn handle_slash_command(
@@ -1649,7 +1964,9 @@ pub fn handle_slash_command(
         "/help" => Ok(
             "Commands: /build /plan /explore /review | /think <auto|off|low|med|high|xhigh> | \
              /lang <off|auto|ko|en|ja|zh> | /perm <auto|ask> | /compact (Depth-1) | /fork [title] | \
-             /new [title] | /sessions | /resume <id> | /undo | /diff | /ctm init|status|packet|pin|adr|deadend|recall | /clear"
+             /new [title] | /sessions | /resume <id> | /undo | /diff | \
+             /spawn <task> | /jobs | /job <id> | /merge <id> | /drop <id> | \
+             /cluster | /council <question> | /ctm init|status|packet|pin|adr|deadend|recall | /clear"
                 .to_string(),
         ),
         "/build" => {
@@ -1783,6 +2100,38 @@ pub fn handle_slash_command(
                 if !s.trim().is_empty() { txt.push_str(s.trim_end()); }
             }
             Ok(if txt.trim().is_empty() { "(working tree clean)".to_string() } else { txt.trim_end().to_string() })
+        }
+        "/spawn" => spawn_worktree_job(sess, rest),
+        "/jobs" => Ok(list_worktree_jobs()),
+        "/job" => inspect_worktree_job(rest),
+        "/merge" => {
+            let msg = merge_worktree_job(sess, data, rest)?;
+            let _ = data.save(&sess.state_dir);
+            Ok(msg)
+        }
+        "/drop" => drop_worktree_job(sess, rest),
+        "/cluster" => {
+            let base = sess
+                .cfg
+                .get("backend")
+                .and_then(|b| b.get("api_base"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("http://127.0.0.1:8080/v1");
+            let key = resolve_api_key(&sess.cfg, &sess.cfg_dir);
+            Ok(crate::cluster::format_cluster_table(&sess.cfg, base, &key))
+        }
+        "/council" | "/consult" => {
+            if rest.is_empty() {
+                return Err("usage: /council <question>".to_string());
+            }
+            let base = sess
+                .cfg
+                .get("backend")
+                .and_then(|b| b.get("api_base"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("http://127.0.0.1:8080/v1");
+            let key = resolve_api_key(&sess.cfg, &sess.cfg_dir);
+            crate::cluster::run_cluster_council(&sess.cfg, base, &key, &sess.write_root, rest)
         }
         "/clear" => {
             data.entries.clear();
@@ -2195,6 +2544,9 @@ pub fn run_cli_code(args: &[String]) -> i32 {
     let mut single_prompt: Option<String> = None;
     let mut repl = false;
     let mut json_out = false;
+    let mut install_ide: Option<String> = None;
+    let mut print_ide = false;
+    let mut acp_stdio = false;
     let mut tui_pass = Vec::new();
 
     let mut i = 0usize;
@@ -2219,10 +2571,45 @@ pub fn run_cli_code(args: &[String]) -> i32 {
             "-p" | "--prompt" | "--once" => single_prompt = Some(next(&mut i)),
             "--repl" => repl = true,
             "--json" => json_out = true,
+            "--install-ide" => install_ide = Some(next(&mut i)),
+            "--print" => print_ide = true,
+            "--acp-stdio" => acp_stdio = true,
             other if !other.starts_with('-') && ws_ovr.is_none() => ws_ovr = Some(other.to_string()),
             _ => {}
         }
         i += 1;
+    }
+
+    if let Some(target) = install_ide {
+        let ws = ws_ovr
+            .as_deref()
+            .map(expand_tilde)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let base = api_base_ovr.as_deref().unwrap_or("http://127.0.0.1:8080/v1");
+        return match crate::ide_bridge::install_ide_configs(&target, &ws, base, print_ide) {
+            Ok(msg) => { println!("{}", msg); 0 }
+            Err(e) => { eprintln!("ferrum code --install-ide: {}", e); 1 }
+        };
+    }
+
+    if acp_stdio {
+        let (mut cfg, cfg_dir) = load_agent_config(cfg_path.as_deref(), ws_ovr.as_deref());
+        if let json::Val::Obj(ref mut cm) = cfg {
+            if let Some(ws) = ws_ovr {
+                let w = expand_tilde(&ws).to_string_lossy().into_owned();
+                cm.insert("write_root".into(), jstr(&w));
+                cm.insert("cwd".into(), jstr(&w));
+            }
+            if let Some(ab) = api_base_ovr {
+                let mut bm = match cm.get("backend") {
+                    Some(json::Val::Obj(ex)) => ex.clone(),
+                    _ => BTreeMap::new(),
+                };
+                bm.insert("api_base".into(), jstr(ab));
+                cm.insert("backend".into(), json::Val::Obj(bm));
+            }
+        }
+        return crate::ide_bridge::run_acp_stdio(cfg, cfg_dir);
     }
 
     let inproc = gguf_path.and_then(|mp| {

@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "0.23.0";
+pub const HARNESS_RS_VERSION: &str = "0.24.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -192,7 +192,7 @@ impl ThinkLevel {
             Self::Low => (true, 1024, 8192),
             Self::Med => (true, 3072, 8192),
             Self::High => (true, 8192, 12288),
-            Self::XHigh => (true, 16384, 16384),
+            Self::XHigh => (true, 12288, 16384),
         }
     }
 }
@@ -1411,6 +1411,8 @@ impl AgentSession {
                 s.push(make_tool_schema("find_files", "Find files or directories by glob pattern.", &[("pattern", "string"), ("path", "string"), ("file_type", "string"), ("max_depth", "integer"), ("max_results", "integer"), ("include_hidden", "boolean")], &[]));
                 s.push(make_tool_schema("repo_map", "Lightweight symbol & file map across workspace.", &[("path", "string"), ("query", "string"), ("max_files", "integer")], &[]));
                 s.push(make_tool_schema("symbol_impact", "Trace definitions, callers, and related tests.", &[("symbols", "array_str"), ("path", "string")], &[]));
+                s.push(make_tool_schema("lsp_query", "LSP/syntax diagnostics, definition, references, symbols, hover.", &[("action", "string"), ("path", "string"), ("symbol", "string"), ("line", "integer"), ("col", "integer")], &["action"]));
+                s.push(make_tool_schema("inspect_image", "Inspect PNG/BMP/PPM/JPEG/SVG image telemetry & optional VLM caption.", &[("path", "string"), ("question", "string")], &["path"]));
                 s.push(make_tool_schema("memory_search", "Search long-term MEMORY.md and AGENTS.md.", &[("query", "string"), ("limit", "integer")], &["query"]));
             }
             if self.continuum_enabled() {
@@ -1571,6 +1573,18 @@ impl AgentSession {
                 "Trace definitions, callers, and related tests for symbols.",
                 &[("symbols", "array_str"), ("path", "string")],
                 &[],
+            ));
+            s.push(make_tool_schema(
+                "lsp_query",
+                "LSP/syntax diagnostics, definition, references, symbols, or hover.",
+                &[("action", "string"), ("path", "string"), ("symbol", "string"), ("line", "integer"), ("col", "integer")],
+                &["action"],
+            ));
+            s.push(make_tool_schema(
+                "inspect_image",
+                "Inspect PNG/BMP/PPM/JPEG/SVG image telemetry (dimensions, palette, contrast, wireframe) & optional VLM caption.",
+                &[("path", "string"), ("question", "string")],
+                &["path"],
             ));
         }
 
@@ -2319,6 +2333,13 @@ impl AgentSession {
             "repo_map" => self.tool_repo_map(args).map(|o| (o, false, false)),
             "symbol_impact" if route_remote => self.tool_remote_symbol_impact(args).map(|o| (o, false, false)),
             "symbol_impact" => self.tool_symbol_impact(args).map(|o| (o, false, false)),
+            "lsp_query" => Ok((crate::lsp_client::exec_lsp_tool(&self.write_root, args), false, false)),
+            "inspect_image" => {
+                let p = args.get("path").and_then(|v| v.as_str()).ok_or("inspect_image requires 'path'")?;
+                let q = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
+                let full = self.resolve_local(p, false)?;
+                crate::vision::analyze_image_file(&self.cfg, &full, p, q).map(|o| (o, false, false))
+            }
             "web_search" => self.tool_web_search(args).map(|o| (o, false, false)),
             "web_browse" => self.tool_web_browse(args).map(|o| (o, false, false)),
             "remote_exec" => self.tool_remote_exec(args).map(|o| (o, false, false)),
@@ -2600,7 +2621,8 @@ impl AgentSession {
         let full = self.resolve_local(p, true)?;
         atomic_write_str(&full, content)?;
         let repo_mut = Self::is_git_backed(&full);
-        Ok((format!("wrote {} ({} chars)", p, content.len()), true, repo_mut))
+        let diag = crate::lsp_client::post_edit_auto_diagnostics(&self.write_root, &[full], 750);
+        Ok((format!("wrote {} ({} chars){}", p, content.len(), diag), true, repo_mut))
     }
 
     fn tool_edit_file(&self, args: &BTreeMap<String, json::Val>) -> Result<(String, bool, bool), String> {
@@ -2616,7 +2638,8 @@ impl AgentSession {
         let updated = text.replacen(old, new, 1);
         atomic_write_str(&full, &updated)?;
         let repo_mut = Self::is_git_backed(&full);
-        Ok((format!("edited {} ({} chars)", p, updated.len()), true, repo_mut))
+        let diag = crate::lsp_client::post_edit_auto_diagnostics(&self.write_root, &[full], 750);
+        Ok((format!("edited {} ({} chars){}", p, updated.len(), diag), true, repo_mut))
     }
 
     fn check_command_allowed(&self, argv: &[String]) -> Result<(), String> {
@@ -3849,12 +3872,18 @@ impl AgentSession {
             }
             summary.push(format!("{} ({} hunk(s), {} chars)", disp, cnt, content.len()));
         }
+        let diag = if dry_run {
+            String::new()
+        } else {
+            crate::lsp_client::post_edit_auto_diagnostics(&self.write_root, &order, 750)
+        };
         Ok((
             format!(
-                "{} {} file(s): {}",
+                "{} {} file(s): {}{}",
                 if dry_run { "dry-run validated" } else { "applied multi_edit to" },
                 order.len(),
-                summary.join(", ")
+                summary.join(", "),
+                diag
             ),
             !dry_run,
             !dry_run && repo_mut,
@@ -5072,20 +5101,54 @@ impl AgentSession {
         let base_cfg = self.cfg.clone();
         let cfg_dir = self.cfg_dir.clone();
         let inproc = self.inprocess_server.clone();
+        let prim_base = base_cfg
+            .get("backend")
+            .and_then(|b| b.get("api_base"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("http://127.0.0.1:8080/v1")
+            .to_string();
+        let prim_key = resolve_api_key(&base_cfg, &cfg_dir);
+        let has_cluster = base_cfg
+            .get("cluster")
+            .and_then(|c| c.get("peers"))
+            .and_then(|p| p.as_arr())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false)
+            || std::env::var("FERRUM_CLUSTER_PEERS").map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let routed_peer = if has_cluster {
+            crate::cluster::select_peer(&base_cfg, &prim_base, &prim_key, crate::cluster::ClusterRole::ParallelSubagent, 4000)
+                .filter(|(_, h)| !h.is_primary)
+                .map(|(p, _)| p)
+        } else {
+            None
+        };
         let results: Vec<(usize, String, String)> = std::thread::scope(|scope| {
             let handles: Vec<_> = tasks
                 .iter()
                 .enumerate()
                 .map(|(i, sub_task)| {
                     let mut sub_cfg = base_cfg.clone();
+                    let mut child_inproc = inproc.clone();
                     if let json::Val::Obj(ref mut m) = sub_cfg {
                         m.insert("max_steps".to_string(), jnum(12.0));
                         m.insert("quality".to_string(), json::parse(r#"{"mode":"fast","critic_rounds":0,"gate_retries":0,"reflect_every":0,"evidence_fields":false}"#).unwrap());
                         m.insert("mcp_servers".to_string(), json::Val::Obj(BTreeMap::new()));
                         m.insert("a2a".to_string(), json::Val::Obj(BTreeMap::new()));
+                        if let Some(ref peer) = routed_peer {
+                            let mut bm = match m.get("backend") {
+                                Some(json::Val::Obj(existing)) => existing.clone(),
+                                _ => BTreeMap::new(),
+                            };
+                            bm.insert("api_base".to_string(), jstr(&peer.api_base));
+                            if !peer.api_key.is_empty() {
+                                bm.insert("api_key".to_string(), jstr(&peer.api_key));
+                            }
+                            m.insert("backend".to_string(), json::Val::Obj(bm));
+                            child_inproc = None;
+                        }
                     }
                     let cd = cfg_dir.clone();
-                    let ip = inproc.clone();
+                    let ip = child_inproc;
                     let prompt = if focus.is_empty() {
                         sub_task.clone()
                     } else {
@@ -7691,11 +7754,46 @@ fn run_critic_review(
         )),
     );
     let msgs = vec![json::Val::Obj(sm), json::Val::Obj(um)];
+    let has_cluster = h.cfg
+        .get("cluster")
+        .and_then(|c| c.get("peers"))
+        .and_then(|p| p.as_arr())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+        || std::env::var("FERRUM_CLUSTER_PEERS").map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let (eff_probe, eff_key, eff_model, eff_inproc) = if has_cluster {
+        if let Some((peer, ph)) = crate::cluster::select_peer(
+            &h.cfg,
+            &probe.api_v1,
+            api_key,
+            crate::cluster::ClusterRole::IndependentCritic,
+            4000,
+        ) {
+            if !ph.is_primary {
+                let pr = probe_backend(&peer.api_base, &peer.api_key, "ferrum");
+                if pr.healthy {
+                    (Some(pr), Some(peer.api_key), Some(if ph.model.is_empty() { model.to_string() } else { ph.model }), false)
+                } else {
+                    (None, None, None, true)
+                }
+            } else {
+                (None, None, None, true)
+            }
+        } else {
+            (None, None, None, true)
+        }
+    } else {
+        (None, None, None, true)
+    };
+    let use_probe = eff_probe.as_ref().unwrap_or(probe);
+    let use_key = eff_key.as_deref().unwrap_or(api_key);
+    let use_model = eff_model.as_deref().unwrap_or(model);
+    let use_inproc = if eff_inproc { h.inprocess_server.as_ref() } else { None };
     match call_chat_completion(
         &h.cfg,
-        probe,
-        api_key,
-        model,
+        use_probe,
+        use_key,
+        use_model,
         &msgs,
         None,
         &[],
@@ -7705,7 +7803,7 @@ fn run_critic_review(
         1024,
         Some(0.2),
         "aux",
-        h.inprocess_server.as_ref(),
+        use_inproc,
     ) {
         Ok(rep) => {
             h.inc_stat("prompt_tokens", rep.prompt_tokens);

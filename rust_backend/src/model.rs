@@ -1588,6 +1588,18 @@ impl Model {
         self.gpu_stream.as_ref().and_then(|p| p.expert_residency_stats())
     }
 
+    pub fn rebalance_expert_residency(
+        &self,
+        max_swaps: usize,
+        min_drift_pct: f64,
+    ) -> Result<crate::gpu_stream::ExpertRebalanceReport, String> {
+        if let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) {
+            plan.rebalance_expert_residency(dev, &self.gguf, max_swaps, min_drift_pct)
+        } else {
+            Ok(crate::gpu_stream::ExpertRebalanceReport::default())
+        }
+    }
+
     pub fn flush_expert_hist(&self) {
         if let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) {
             plan.dump_expert_hist(dev);
