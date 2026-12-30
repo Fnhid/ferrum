@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "0.24.0";
+pub const HARNESS_RS_VERSION: &str = "0.25.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -1412,6 +1412,7 @@ impl AgentSession {
                 s.push(make_tool_schema("repo_map", "Lightweight symbol & file map across workspace.", &[("path", "string"), ("query", "string"), ("max_files", "integer")], &[]));
                 s.push(make_tool_schema("symbol_impact", "Trace definitions, callers, and related tests.", &[("symbols", "array_str"), ("path", "string")], &[]));
                 s.push(make_tool_schema("lsp_query", "LSP/syntax diagnostics, definition, references, symbols, hover.", &[("action", "string"), ("path", "string"), ("symbol", "string"), ("line", "integer"), ("col", "integer")], &["action"]));
+                s.push(make_tool_schema("verify_hypothesis", "Run an isolated scratch snippet (python|rust|node|lsh) in an auto-deleted temp dir to test assumptions before editing.", &[("lang", "string"), ("code", "string"), ("stdin", "string")], &["code"]));
                 s.push(make_tool_schema("inspect_image", "Inspect PNG/BMP/PPM/JPEG/SVG image telemetry & optional VLM caption.", &[("path", "string"), ("question", "string")], &["path"]));
                 s.push(make_tool_schema("memory_search", "Search long-term MEMORY.md and AGENTS.md.", &[("query", "string"), ("limit", "integer")], &["query"]));
             }
@@ -1579,6 +1580,12 @@ impl AgentSession {
                 "LSP/syntax diagnostics, definition, references, symbols, or hover.",
                 &[("action", "string"), ("path", "string"), ("symbol", "string"), ("line", "integer"), ("col", "integer")],
                 &["action"],
+            ));
+            s.push(make_tool_schema(
+                "verify_hypothesis",
+                "Run an isolated scratch snippet (python|rust|node|lsh) in an auto-deleted temp dir to verify assumptions without touching workspace.",
+                &[("lang", "string"), ("code", "string"), ("stdin", "string")],
+                &["code"],
             ));
             s.push(make_tool_schema(
                 "inspect_image",
@@ -2334,6 +2341,7 @@ impl AgentSession {
             "symbol_impact" if route_remote => self.tool_remote_symbol_impact(args).map(|o| (o, false, false)),
             "symbol_impact" => self.tool_symbol_impact(args).map(|o| (o, false, false)),
             "lsp_query" => Ok((crate::lsp_client::exec_lsp_tool(&self.write_root, args), false, false)),
+            "verify_hypothesis" => crate::agent_tools::exec_verify_hypothesis(args, 6_000).map(|o| (o, false, false)),
             "inspect_image" => {
                 let p = args.get("path").and_then(|v| v.as_str()).ok_or("inspect_image requires 'path'")?;
                 let q = args.get("question").and_then(|v| v.as_str()).unwrap_or("");
@@ -5955,6 +5963,12 @@ fn select_rl_context(
         }
     }
 
+    // Okapi BM25 x Q-value adaptive recall from failure-to-fix Mistake Playbook.
+    let pb_block = recall_mistake_playbook(&h.state_dir, task);
+    if !pb_block.is_empty() {
+        sections.push(pb_block);
+    }
+
     // Active evolved self-improvement rules (supports both `{generation, rules: [...]}` and `[...]`)
     let rules_path = h.state_dir.join("evolved_rules.json");
     if let Ok(txt) = fs::read_to_string(&rules_path) {
@@ -6147,6 +6161,205 @@ fn update_rl_and_rsi_after_run(h: &AgentSession, task: &str, phase: &str, reward
     }
 }
 
+// ---------- Failure-to-Fix Mistake Playbook (Okapi BM25 x Q-value) ----------
+fn playbook_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == ':' {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            if cur.len() >= 2 && cur.chars().count() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn record_mistake_playbook_lesson(
+    state_dir: &Path,
+    continuum: Option<&crate::continuum::ContinuumStore>,
+    signature: &str,
+    mistake: &str,
+    verified_fix: &str,
+) {
+    let sig = signature.trim().to_ascii_lowercase();
+    if sig.is_empty() || verified_fix.trim().is_empty() {
+        return;
+    }
+    let clean_m = truncate_chars(&crate::flywheel::redact_flywheel_text(&redact_secrets(mistake.trim())), 140);
+    let clean_f = truncate_chars(&crate::flywheel::redact_flywheel_text(&redact_secrets(verified_fix.trim())), 180);
+    let kw_src = format!("{} {} {}", sig, clean_m, clean_f);
+    let mut kws = playbook_tokens(&kw_src);
+    kws.sort();
+    kws.dedup();
+    kws.truncate(40);
+
+    let pb_path = state_dir.join("mistake_playbook.json");
+    let mut items: Vec<json::Val> = fs::read_to_string(&pb_path)
+        .ok()
+        .and_then(|s| json::parse(&s).ok())
+        .and_then(|v| if let json::Val::Arr(a) = v { Some(a) } else { None })
+        .unwrap_or_default();
+
+    let mut found = false;
+    for it in &mut items {
+        if let json::Val::Obj(ref mut m) = it {
+            if m.get("signature").and_then(|v| v.as_str()) == Some(sig.as_str()) {
+                let hits = m.get("hits").and_then(|v| v.as_usize()).unwrap_or(1) + 1;
+                let q0 = m.get("q").and_then(|v| v.as_f64()).unwrap_or(0.85);
+                let q1 = (q0 + 0.25 * (1.2 - q0)).clamp(0.0, 1.5);
+                m.insert("hits".into(), jnum(hits as f64));
+                m.insert("q".into(), jnum((q1 * 1000.0).round() / 1000.0));
+                m.insert("verified_fix".into(), jstr(&clean_f));
+                m.insert("trigger_keywords".into(), jstr(kws.join(" ")));
+                m.insert("updated_at".into(), jstr(iso_timestamp_now()));
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        let id = format!("pb-{}-{}", unix_now_secs(), &fnv1a64_hex(sig.as_bytes())[..6]);
+        let mut m = BTreeMap::new();
+        m.insert("id".into(), jstr(id));
+        m.insert("signature".into(), jstr(&sig));
+        m.insert("trigger_keywords".into(), jstr(kws.join(" ")));
+        m.insert("mistake".into(), jstr(&clean_m));
+        m.insert("verified_fix".into(), jstr(&clean_f));
+        m.insert("q".into(), jnum(0.85));
+        m.insert("hits".into(), jnum(1.0));
+        m.insert("updated_at".into(), jstr(iso_timestamp_now()));
+        items.push(json::Val::Obj(m));
+        if items.len() > 250 {
+            items.drain(..items.len() - 250);
+        }
+    }
+    let _ = fs::create_dir_all(state_dir);
+    let _ = atomic_write_str(&pb_path, &json::Val::Arr(items).to_json());
+
+    if let Some(ctm) = continuum {
+        if ctm.is_initialized() {
+            let mut rec = BTreeMap::new();
+            rec.insert("kind".into(), jstr("dead_end"));
+            rec.insert("text".into(), jstr(format!("{} -> {}", truncate_chars(&clean_m, 90), truncate_chars(&clean_f, 110))));
+            let _ = crate::continuum::exec_ctm_tool(ctm, "ctm_record", &json::Val::Obj(rec));
+        }
+    }
+}
+
+/// Okapi BM25 (k1=1.5, b=0.75) x Q-value recall over `mistake_playbook.json`.
+/// Strict relevancy threshold (`score >= 1.8`) guarantees 0 token overhead on unrelated prompts.
+pub fn recall_mistake_playbook(state_dir: &Path, query: &str) -> String {
+    let pb_path = state_dir.join("mistake_playbook.json");
+    let Ok(txt) = fs::read_to_string(&pb_path) else { return String::new() };
+    let Ok(json::Val::Arr(items)) = json::parse(&txt) else { return String::new() };
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut q_terms = playbook_tokens(query);
+    q_terms.sort();
+    q_terms.dedup();
+    if q_terms.is_empty() {
+        return String::new();
+    }
+    let n_docs = items.len() as f64;
+    let docs: Vec<Vec<String>> = items
+        .iter()
+        .map(|it| {
+            let s = format!(
+                "{} {} {} {}",
+                it.get("signature").and_then(|v| v.as_str()).unwrap_or(""),
+                it.get("trigger_keywords").and_then(|v| v.as_str()).unwrap_or(""),
+                it.get("mistake").and_then(|v| v.as_str()).unwrap_or(""),
+                it.get("verified_fix").and_then(|v| v.as_str()).unwrap_or(""),
+            );
+            playbook_tokens(&s)
+        })
+        .collect();
+    let avgdl = (docs.iter().map(|d| d.len()).sum::<usize>() as f64 / n_docs).max(1.0);
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for qt in &q_terms {
+        let c = docs.iter().filter(|d| d.iter().any(|w| w == qt)).count();
+        df.insert(qt.as_str(), c);
+    }
+    let k1 = 1.5_f64;
+    let b = 0.75_f64;
+    let mut scored: Vec<(f64, String)> = Vec::new();
+    for (idx, d) in docs.iter().enumerate() {
+        let dl = d.len() as f64;
+        let qv = items[idx].get("q").and_then(|v| v.as_f64()).unwrap_or(0.85).clamp(0.0, 1.5);
+        let mut bm25 = 0.0f64;
+        for qt in &q_terms {
+            let tf = d.iter().filter(|w| *w == qt).count() as f64;
+            if tf > 0.0 {
+                let doc_f = *df.get(qt.as_str()).unwrap_or(&0) as f64;
+                let idf = ((n_docs - doc_f + 0.5) / (doc_f + 0.5) + 1.0).ln();
+                bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl));
+            }
+        }
+        let score = (0.5 + qv) * bm25;
+        if score >= 1.8 {
+            let m = items[idx].get("mistake").and_then(|v| v.as_str()).unwrap_or("");
+            let f = items[idx].get("verified_fix").and_then(|v| v.as_str()).unwrap_or("");
+            scored.push((score, format!("- (Q={:.2}) avoid: {} | fix: {}", qv, truncate_chars(m, 95), truncate_chars(f, 120))));
+        }
+    }
+    if scored.is_empty() {
+        return String::new();
+    }
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out = String::from("[Mistake Playbook — Verified Fixes]\n");
+    for (_, line) in scored.into_iter().take(3) {
+        if out.len() + line.len() > 900 {
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+pub fn format_playbook_list(state_dir: &Path, query: &str) -> String {
+    if !query.trim().is_empty() {
+        let hit = recall_mistake_playbook(state_dir, query);
+        return if hit.is_empty() { "(no playbook lessons matched threshold)".into() } else { hit };
+    }
+    let pb_path = state_dir.join("mistake_playbook.json");
+    let Ok(txt) = fs::read_to_string(&pb_path) else { return "(mistake_playbook is empty)".into() };
+    let Ok(json::Val::Arr(items)) = json::parse(&txt) else { return "(mistake_playbook is empty)".into() };
+    if items.is_empty() {
+        return "(mistake_playbook is empty)".into();
+    }
+    let mut lines = vec![format!("Mistake Playbook ({} entries):", items.len())];
+    for it in items.iter().rev().take(12) {
+        lines.push(format!(
+            "- [hits={} Q={:.2}] {} => {}",
+            it.get("hits").and_then(|v| v.as_usize()).unwrap_or(1),
+            it.get("q").and_then(|v| v.as_f64()).unwrap_or(0.85),
+            truncate_chars(it.get("mistake").and_then(|v| v.as_str()).unwrap_or(""), 70),
+            truncate_chars(it.get("verified_fix").and_then(|v| v.as_str()).unwrap_or(""), 90),
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn clear_playbook(state_dir: &Path) -> Result<(), String> {
+    let pb_path = state_dir.join("mistake_playbook.json");
+    if pb_path.exists() {
+        fs::remove_file(&pb_path).map_err(|e| format!("remove playbook: {}", e))?;
+    }
+    Ok(())
+}
+
 // ---------- LLM Chat Completion Call ----------
 struct ChatReply {
     content: String,
@@ -6224,6 +6437,17 @@ fn call_chat_completion(
         payload.insert("slot_role".to_string(), jstr(slot_role));
         if let Some(ol) = cfg.get("output_lang").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
             payload.insert("output_lang".to_string(), jstr(ol.trim()));
+        }
+        if let Some(bo) = cfg.get("best_of") {
+            match bo {
+                json::Val::Str(s) if s.eq_ignore_ascii_case("auto") => {
+                    payload.insert("best_of".to_string(), jstr("auto"));
+                }
+                json::Val::Num(n) if *n >= 2.0 => {
+                    payload.insert("best_of".to_string(), jnum((*n).min(4.0)));
+                }
+                _ => {}
+            }
         }
     }
     if let Some(ts) = tools {
@@ -9624,6 +9848,42 @@ mod tests {
         assert!(cmsg.contains("busy-wait spinloop"));
         assert!(tmp.join(".continuum/episodes/ep-0001.jsonl").is_file());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v025_verify_hypothesis_and_mistake_playbook_bm25() {
+        // 1. Ephemeral read-only lsh verification
+        let args = BTreeMap::from([
+            ("lang".to_string(), jstr("lsh")),
+            ("code".to_string(), jstr("echo hyp_ok_42")),
+        ]);
+        let out = crate::agent_tools::exec_verify_hypothesis(&args, 5_000).unwrap();
+        assert!(out.contains("exit=0") && out.contains("hyp_ok_42"), "{}", out);
+
+        // 2. Mistake Playbook capture, dedup, BM25 recall threshold, and clear
+        let tmp = std::env::temp_dir().join(format!("ferrum_v025_pb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        record_mistake_playbook_lesson(
+            &tmp, None,
+            "edit_file:borrow_checker_first_word",
+            "compile error borrow checker returning &str from owned String first_word",
+            "change parameter signature to s: &str instead of owned String",
+        );
+        record_mistake_playbook_lesson(
+            &tmp, None,
+            "edit_file:borrow_checker_first_word",
+            "compile error borrow checker returning &str from owned String first_word",
+            "change parameter signature to s: &str",
+        );
+        let hit = recall_mistake_playbook(&tmp, "fix borrow checker error in first_word returning &str");
+        assert!(hit.contains("[Mistake Playbook") && hit.contains("s: &str"), "hit={}", hit);
+        let miss = recall_mistake_playbook(&tmp, "today weather forecast seoul");
+        assert!(miss.is_empty(), "unrelated query should recall nothing: {}", miss);
+        assert!(format_playbook_list(&tmp, "").contains("hits=2"));
+        clear_playbook(&tmp).unwrap();
+        assert!(recall_mistake_playbook(&tmp, "borrow checker first_word").is_empty());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

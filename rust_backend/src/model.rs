@@ -3529,7 +3529,14 @@ impl Model {
             }
         }
 
-        self.project_logits(x)
+        let mut xn = vec![0.0f32; c.n_embd];
+        if let Some(ow) = self.f32_vec("output_norm.weight") {
+            rms_norm(x, ow, c.rms_eps, &mut xn);
+        } else {
+            xn.copy_from_slice(x);
+        }
+        slot.last_final_x = xn;
+        self.project_logits_raw(&slot.last_final_x)
     }
 
     fn forward_qwen4(&self, slot: &mut Slot, emb: &mut [f32], pos: usize) -> Vec<f32> {
@@ -3578,20 +3585,82 @@ impl Model {
 
         // Collapse HC streams back to n_embd using final `output_hc_*` mixer (no separate output_norm!).
         let mut final_x = vec![0.0f32; c.n_embd];
+        self.collapse_hc_to_final_x(&res_hc, &mut final_x);
+        slot.last_final_x = final_x;
+        self.project_logits_raw(&slot.last_final_x)
+    }
+
+    /// Collapse post-trunk residual (`res_hc`, length `n_embd * hc_count`) into the exact
+    /// pre-`output.weight` vector `final_x` (length `n_embd`) matching `forward_qwen4`.
+    pub fn collapse_hc_to_final_x(&self, res_hc: &[f32], final_x: &mut [f32]) {
+        let c = &self.cfg;
+        let hc = c.hc_count.max(1);
+        final_x.fill(0.0);
         let mut dummy_inj = vec![0.0f32; hc];
         if self.f32_vec("output_hc_norm.weight").is_some() && self.tinfo("output_hc_down.weight").is_some() {
-            self.hc_mix_named("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", &res_hc, &mut final_x, &mut dummy_inj);
-            self.project_logits_raw(&final_x)
+            self.hc_mix_named("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", res_hc, final_x, &mut dummy_inj);
         } else if self.f32_vec("hc_out_norm.weight").is_some() || self.tinfo("hc_out_norm.weight").is_some() {
-            self.hc_mix_named("hc_out_norm.weight", "hc_out_down.weight", "hc_out_up.weight", &res_hc, &mut final_x, &mut dummy_inj);
-            self.project_logits(&final_x)
+            let mut raw = vec![0.0f32; c.n_embd];
+            self.hc_mix_named("hc_out_norm.weight", "hc_out_down.weight", "hc_out_up.weight", res_hc, &mut raw, &mut dummy_inj);
+            if let Some(ow) = self.f32_vec("output_norm.weight") {
+                rms_norm(&raw, ow, c.rms_eps, final_x);
+            } else {
+                final_x.copy_from_slice(&raw);
+            }
         } else {
+            let mut raw = vec![0.0f32; c.n_embd];
             for s in 0..hc {
-                for d in 0..c.n_embd {
-                    final_x[d] += res_hc[s * c.n_embd + d] / hc as f32;
+                if (s + 1) * c.n_embd <= res_hc.len() {
+                    for d in 0..c.n_embd {
+                        raw[d] += res_hc[s * c.n_embd + d] / hc as f32;
+                    }
                 }
             }
-            self.project_logits(&final_x)
+            if let Some(ow) = self.f32_vec("output_norm.weight") {
+                rms_norm(&raw, ow, c.rms_eps, final_x);
+            } else {
+                final_x.copy_from_slice(&raw);
+            }
+        }
+    }
+
+    /// Read the exact pre-`output.weight` hidden vector (`len = n_embd`) produced by the most
+    /// recent `eval_tokens_prefill(..., true, false)` or `forward_token` call on `slot`.
+    pub fn read_last_final_x(&self, slot: &mut Slot) -> Result<Vec<f32>, String> {
+        let d = self.cfg.n_embd;
+        let hc = self.cfg.hc_count.max(1);
+        if self.has_gpu_stream() {
+            let hc_dim = d * hc;
+            let mut h_buf = vec![0.0f32; hc_dim];
+            let ok = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                ppn.read_slot_h_trunk(&devs, slot.id, &mut h_buf)
+            } else if let (Some(dual), Some((d0, d1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+                dual.read_slot_h_trunk(d0, d1, slot.id, &mut h_buf)
+            } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+                plan.read_slot_h_trunk(dev, slot.id, &mut h_buf)
+            } else {
+                false
+            };
+            if !ok {
+                return Err("GPU stream failed to read h_trunk residual".to_string());
+            }
+            let mut final_x = vec![0.0f32; d];
+            if hc > 1 || self.f32_vec("output_hc_norm.weight").is_some() || self.tinfo("hc_out_norm.weight").is_some() {
+                self.collapse_hc_to_final_x(&h_buf, &mut final_x);
+            } else if let Some(ow) = self.f32_vec("output_norm.weight") {
+                rms_norm(&h_buf[..d], ow, self.cfg.rms_eps, &mut final_x);
+            } else {
+                final_x.copy_from_slice(&h_buf[..d]);
+            }
+            Ok(final_x)
+        } else if slot.last_final_x.len() == d {
+            Ok(slot.last_final_x.clone())
+        } else if slot.last_h_nextn.len() == d * hc {
+            let mut final_x = vec![0.0f32; d];
+            self.collapse_hc_to_final_x(&slot.last_h_nextn, &mut final_x);
+            Ok(final_x)
+        } else {
+            Err("no cached pre-logit hidden vector in slot".to_string())
         }
     }
 
@@ -4665,6 +4734,7 @@ impl Model {
         logits
     }
 
+    #[allow(dead_code)]
     fn project_logits(&self, x: &[f32]) -> Vec<f32> {
         let c = &self.cfg;
         let mut xn = vec![0.0f32; c.n_embd];

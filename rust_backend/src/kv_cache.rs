@@ -466,6 +466,7 @@ pub struct Slot {
     pub layers: Vec<LayerKvCache>,
     pub ple_token_hist: Vec<u32>,
     pub last_h_nextn: Vec<f32>,
+    pub last_final_x: Vec<f32>,
     pub checkpoints: Vec<SlotCheckpoint>,
     /// First `shared_prefix_tokens` of this slot's paged KV pages are shared
     /// with another slot (cross-slot fork, page-aligned). Rewinding reuse
@@ -559,6 +560,7 @@ impl Slot {
             layers,
             ple_token_hist: Vec::new(),
             last_h_nextn: Vec::new(),
+            last_final_x: Vec::new(),
             checkpoints: Vec::new(),
             shared_prefix_tokens: 0,
             pending_mtp_refresh: Vec::new(),
@@ -655,6 +657,7 @@ impl Slot {
         self.spec_adapt.decay_to_prior();
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
+        self.last_final_x.clear();
         self.checkpoints.clear();
         self.shared_prefix_tokens = 0;
         self.pending_mtp_refresh.clear();

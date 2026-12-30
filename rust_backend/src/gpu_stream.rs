@@ -8281,6 +8281,24 @@ extern "C" __global__ void lora_up_add_f32_k(
     }
 }
 
+extern "C" __global__ void lora_up_add_indexed_f32_k(
+    const float* __restrict__ b_w,
+    const float* __restrict__ h,
+    const unsigned int* __restrict__ ids,
+    float* __restrict__ y,
+    int rank, int n_short
+) {
+    int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx >= n_short) return;
+    unsigned int row = ids[idx];
+    const float* br = b_w + (size_t)row * rank;
+    float acc = 0.0f;
+    for (int k = 0; k < rank; ++k) {
+        acc += br[k] * h[k];
+    }
+    y[idx] += acc;
+}
+
 extern "C" __global__ void gemma4_router_prep_q8_1_k(
     const float* __restrict__ x,
     const float* __restrict__ scale_w,
@@ -10274,6 +10292,7 @@ struct Kernels {
     apply_vocab_mask: *mut core::ffi::c_void,
     lora_down_f32: *mut core::ffi::c_void,
     lora_up_add_f32: *mut core::ffi::c_void,
+    lora_up_add_indexed_f32: *mut core::ffi::c_void,
     gemma4_router_prep_q8_1: *mut core::ffi::c_void,
     moe_remap_ep: *mut core::ffi::c_void,
     pack_f32_to_bf16: *mut core::ffi::c_void,
@@ -10969,6 +10988,7 @@ impl GpuStreamPlan {
             apply_vocab_mask: get_k("apply_vocab_mask_k")?,
             lora_down_f32: get_k("lora_down_f32_k")?,
             lora_up_add_f32: get_k("lora_up_add_f32_k")?,
+            lora_up_add_indexed_f32: get_k("lora_up_add_indexed_f32_k")?,
             gemma4_router_prep_q8_1: get_k("gemma4_router_prep_q8_1_k")?,
             moe_remap_ep: get_k("moe_remap_ep_k")?,
             pack_f32_to_bf16: get_k("pack_f32_to_bf16_k")?,
@@ -11718,7 +11738,6 @@ impl GpuStreamPlan {
         };
 
         let (mtp_shortlist_dev, mtp_shortlist_len) = if matches!(shard, ShardSpec::Full)
-            && w_output_lora.is_none()
             && full_cfg.n_nextn_layers > 0
             && weights
                 .get("output.weight")
@@ -13290,6 +13309,64 @@ impl GpuStreamPlan {
                 1,
                 0,
                 &mut ps,
+            );
+        }
+    }
+
+    #[inline]
+    unsafe fn launch_lora_shortlist_opt(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        lp_opt: Option<GpuLoraPair>,
+        x_f32: *mut core::ffi::c_void,
+        shortlist_ids: *mut core::ffi::c_void,
+        y: *mut core::ffi::c_void,
+        n_short: usize,
+    ) {
+        let Some(lp) = lp_opt else { return };
+        if n_short == 0 || lp.rank == 0 || self.lora_h.is_null() || x_f32.is_null() || shortlist_ids.is_null() || y.is_null() {
+            return;
+        }
+        {
+            let mut ap = lp.a_ptr;
+            let mut xp = x_f32;
+            let mut hp = self.lora_h;
+            let mut ci = lp.cols as i32;
+            let mut rk = lp.rank as i32;
+            let mut bc = 1i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut ap as *mut _ as *mut _,
+                &mut xp as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _,
+                &mut ci as *mut _ as *mut _,
+                &mut rk as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(
+                self.k.lora_down_f32,
+                ((lp.rank as u32) + 3) / 4,
+                1, 1, 128, 1, 1, 0, &mut ps,
+            );
+        }
+        {
+            let mut bp = lp.b_ptr;
+            let mut hp = self.lora_h;
+            let mut sp = shortlist_ids;
+            let mut yp = y;
+            let mut rk = lp.rank as i32;
+            let mut ns = n_short as i32;
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut bp as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _,
+                &mut sp as *mut _ as *mut _,
+                &mut yp as *mut _ as *mut _,
+                &mut rk as *mut _ as *mut _,
+                &mut ns as *mut _ as *mut _,
+            ];
+            let _ = rocm.raw_launch(
+                self.k.lora_up_add_indexed_f32,
+                ((n_short as u32) + 255) / 256,
+                1, 1, 256, 1, 1, 0, &mut ps,
             );
         }
     }
@@ -16902,8 +16979,7 @@ impl GpuStreamPlan {
                 last_res, self.sc.block_in, self.sc.block_in_q, 1, fuse_head,
             );
             if let Some(wout) = self.w_output {
-                if self.w_output_lora.is_none()
-                    && !self.mtp_shortlist_dev.is_null()
+                if !self.mtp_shortlist_dev.is_null()
                     && self.mtp_shortlist_len > 0
                     && wout.qtype == GgmlType::Q6K
                     && wout.cols <= 2048
@@ -16929,6 +17005,7 @@ impl GpuStreamPlan {
                         ((n_short as u32) + 7) / 8,
                         1, 1, 256, 1, 1, 0, &mut lps,
                     );
+                    self.launch_lora_shortlist_opt(rocm, self.w_output_lora, self.sc.block_in, sp, yp, n_short);
                     self.maybe_launch_vocab_mask(rocm, slot_id, sp, n_short, 1);
                     let n_blk = (((n_short as u32) + 255) / 256).clamp(1, 256);
                     let mut lp = self.sc.logits;
@@ -18901,8 +18978,6 @@ impl Tp2StreamPlan {
         let mut sl_vram_bytes = 0u64;
         let (mtp_sl_r0_d0, mtp_sl_r0_len, mtp_sl_r1_local_d1, mtp_sl_r1_global_d0, mtp_sl_r1_len) =
             if cfg.n_nextn_layers > 0
-                && r0.w_output_lora.is_none()
-                && r1.w_output_lora.is_none()
                 && r0
                     .w_output
                     .map(|w| w.qtype == GgmlType::Q6K && w.cols <= 2048 && w.cols % 256 == 0)
@@ -19735,7 +19810,7 @@ impl Tp2StreamPlan {
     ) -> u32 {
         let r = &self.ranks[idx];
         let Some(wout) = r.w_output.or(r.w_token_embd) else { return 256; };
-        let (n_blk, vi) = if use_sl && b_cnt == 1 && r.w_output_lora.is_none() {
+        let (n_blk, vi) = if use_sl && b_cnt == 1 {
             let (sl_ptr, sl_len) = if idx == 0 {
                 (self.mtp_sl_r0_d0, self.mtp_sl_r0_len)
             } else {
@@ -19757,6 +19832,7 @@ impl Tp2StreamPlan {
                 ((sl_len as u32) + 7) / 8,
                 1, 1, 256, 1, 1, 0, &mut lps,
             );
+            r.launch_lora_shortlist_opt(dev, r.w_output_lora, r.sc.block_in, sp, yp, sl_len);
             r.maybe_launch_vocab_mask(dev, slot_id, sp, sl_len, 1);
             ((((sl_len as u32) + 255) / 256).clamp(1, 256), sl_len as i32)
         } else {
@@ -25753,7 +25829,7 @@ mod tests {
             "mtp_concat_eh_k",
             "argmax_stage1_k", "argmax_stage2_k", "argmax_stage2_remap_k", "argmax_stage2_dual_k", "argmax_stage2_dual_remap_k",
             "topk_stage1_k", "topk_stage2_k",
-            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "tp_ar_hc_combine_rms_norm_q8_1_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k", "vec_scale_scalar_k", "apply_vocab_mask_k", "lora_down_f32_k", "lora_up_add_f32_k", "gemma4_router_prep_q8_1_k",
+            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "tp_ar_hc_combine_rms_norm_q8_1_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k", "vec_scale_scalar_k", "apply_vocab_mask_k", "lora_down_f32_k", "lora_up_add_f32_k", "lora_up_add_indexed_f32_k", "gemma4_router_prep_q8_1_k",
         ] {
             let f = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing kernel {}: {}", kname, e));
             assert!(!f.is_null(), "null kernel {}", kname);

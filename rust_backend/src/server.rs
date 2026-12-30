@@ -2233,6 +2233,214 @@ impl ChatSseSplitter {
     }
 }
 
+pub fn classify_prompt_complexity(msgs: &[json::Val], has_tools: bool) -> (usize, &'static str) {
+    let mut text = String::new();
+    for m in msgs.iter().rev().take(3) {
+        let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(role, "user" | "tool") {
+            let vis = msg_visible_text(m);
+            if !vis.is_empty() {
+                text.push_str(&vis);
+                text.push('\n');
+            }
+        }
+    }
+    let low = text.to_ascii_lowercase();
+    let hard_markers = [
+        "[ans:", "prove", "step by step", "점화식", "경우의 수", "복잡도",
+        "[auto-diagnostics]", "[quality gate]", "compile error", "panicked at",
+        "borrow checker", "off-by-one", "deadlock", "fix this", "버그", "오류 수정",
+        "implement", "알고리즘", "구현해", "underflow", "mod ", "cycle detection",
+        "supersedes", "rollback",
+    ];
+    let hit = hard_markers.iter().any(|k| low.contains(k));
+    if hit {
+        (3, "deliberate_hard")
+    } else if has_tools && text.len() > 600 && (low.contains("error:") || low.contains("failed")) {
+        (3, "deliberate_recovery")
+    } else {
+        (1, "fast_simple")
+    }
+}
+
+fn canonical_answer_signature(content: &str, tool_calls: &[crate::chat::ToolCall], user_text: &str) -> Option<String> {
+    if !tool_calls.is_empty() {
+        let tc = &tool_calls[0];
+        let primary = json::parse(&tc.arguments)
+            .ok()
+            .and_then(|v| {
+                v.get("path")
+                    .or_else(|| v.get("command"))
+                    .or_else(|| v.get("cmd"))
+                    .or_else(|| v.get("pattern"))
+                    .or_else(|| v.get("text"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        return Some(format!("tool:{}:{}", tc.name, primary));
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pos) = trimmed.rfind("[ANS:") {
+        let rest = &trimmed[pos + 5..];
+        if let Some(end) = rest.find(']') {
+            let inner = rest[..end].trim().to_ascii_lowercase();
+            if !inner.is_empty() {
+                return Some(format!("ans:{}", inner));
+            }
+        }
+    }
+    if let Some(a) = trimmed.find('{') {
+        if let Some(b) = trimmed.rfind('}') {
+            if b >= a {
+                if let Ok(json::Val::Obj(map)) = json::parse(&trimmed[a..=b]) {
+                    let mut parts = Vec::new();
+                    for (k, v) in map {
+                        parts.push(format!("{}={}", k, v.to_json()));
+                    }
+                    return Some(format!("json:{}", parts.join(",")));
+                }
+            }
+        }
+    }
+    let ulow = user_text.to_ascii_lowercase();
+    if ulow.contains("[ans:") || ulow.contains("how many") || ulow.contains("compute") || ulow.contains("smallest") {
+        let mut last_num = None;
+        let mut cur = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_ascii_digit() || (ch == '-' && cur.is_empty()) {
+                cur.push(ch);
+            } else {
+                if !cur.is_empty() && cur != "-" {
+                    last_num = Some(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+        }
+        if !cur.is_empty() && cur != "-" {
+            last_num = Some(cur);
+        }
+        return last_num.map(|n| format!("num:{}", n));
+    }
+    None
+}
+
+fn check_fenced_blocks_syntax(content: &str) -> (bool, usize) {
+    let mut defects = 0usize;
+    let mut rest = content;
+    while let Some(a) = rest.find("```") {
+        let after = &rest[a + 3..];
+        let nl = after.find('\n');
+        let lang = nl.map(|p| after[..p].trim().to_ascii_lowercase()).unwrap_or_default();
+        let body_start = nl.map(|p| p + 1).unwrap_or(0);
+        let after_lang = &after[body_start..];
+        let Some(b) = after_lang.find("```") else {
+            defects += 1;
+            break;
+        };
+        let block = after_lang[..b].trim();
+        if lang == "json" {
+            if json::parse(block).is_err() {
+                defects += 1;
+            }
+        } else if matches!(lang.as_str(), "rust" | "rs" | "python" | "py" | "js" | "javascript" | "ts" | "typescript") {
+            if !crate::bench_intel::has_balanced_delimiters(block) {
+                defects += 1;
+            }
+        }
+        rest = &after_lang[b + 3..];
+    }
+    (defects == 0, defects)
+}
+
+fn score_candidate(
+    content: &str,
+    tool_calls: &[crate::chat::ToolCall],
+    finish_reason: &str,
+    lang_c: Option<&ResolvedLangConstraint>,
+    user_text: &str,
+) -> f64 {
+    let mut score = 0.0f64;
+    let ufffd = content.chars().filter(|&c| c == '\u{FFFD}').count();
+    score += if ufffd == 0 { 30.0 } else { -200.0 };
+    if finish_reason != "length" && (!content.trim().is_empty() || !tool_calls.is_empty()) {
+        score += 25.0;
+    } else {
+        score -= 60.0;
+    }
+    let mut lang_ok = true;
+    if let Some(lc) = lang_c {
+        for ch in content.chars() {
+            let s = crate::lang_guard::char_script(ch);
+            if s != crate::lang_guard::SCRIPT_COMMON && (s & lc.allowed_scripts) == 0 && !lc.exempt_chars.contains(&ch) {
+                lang_ok = false;
+                break;
+            }
+        }
+    }
+    score += if lang_ok { 15.0 } else { -80.0 };
+
+    let mut syntax_defects = 0usize;
+    let (_, code_def) = check_fenced_blocks_syntax(content);
+    syntax_defects += code_def;
+    for tc in tool_calls {
+        if json::parse(&tc.arguments).is_err() {
+            syntax_defects += 1;
+        }
+    }
+    let ulow = user_text.to_ascii_lowercase();
+    if tool_calls.is_empty() && ulow.contains("json") && ulow.contains("only") {
+        let s = content.trim();
+        let ok = json::parse(s).is_ok()
+            || s.find('{')
+                .and_then(|a| s.rfind('}').map(|b| b >= a && json::parse(&s[a..=b]).is_ok()))
+                .unwrap_or(false);
+        if !ok {
+            syntax_defects += 1;
+        }
+    }
+    if syntax_defects == 0 {
+        score += 20.0;
+    } else {
+        score -= 45.0 * (syntax_defects as f64);
+    }
+    score
+}
+
+fn is_clean_readonly_tool_call(content: &str, tool_calls: &[crate::chat::ToolCall]) -> bool {
+    if tool_calls.is_empty() || content.contains('\u{FFFD}') {
+        return false;
+    }
+    tool_calls.iter().all(|tc| {
+        matches!(tc.name.as_str(), "read_file" | "list_dir" | "grep" | "find_files")
+            && json::parse(&tc.arguments).is_ok()
+    })
+}
+
+fn parse_best_of_mode(v: &json::Val, msgs: &[json::Val], has_tools: bool) -> (usize, String, bool) {
+    let raw = v.get("best_of");
+    let adaptive_flag = v.get("adaptive_compute").and_then(|x| x.as_bool()).unwrap_or(false);
+    match raw {
+        Some(json::Val::Str(s)) if s.eq_ignore_ascii_case("auto") => {
+            let (n, reason) = classify_prompt_complexity(msgs, has_tools);
+            (n, format!("auto:{}", reason), true)
+        }
+        Some(json::Val::Num(n)) => {
+            let k = (*n as isize).clamp(1, 4) as usize;
+            (k, format!("fixed:{}", k), false)
+        }
+        _ if adaptive_flag => {
+            let (n, reason) = classify_prompt_complexity(msgs, has_tools);
+            (n, format!("auto:{}", reason), true)
+        }
+        _ => (1, "off".to_string(), false),
+    }
+}
+
 /// Execute a non-streaming OpenAI chat/completion request directly in-process
 /// with zero HTTP/TCP serialization overhead.
 pub fn complete_chat_value(
@@ -2263,10 +2471,15 @@ pub fn complete_chat_value(
         v.get("tools").and_then(|x| x.as_arr())
     };
     let known_tools = collect_tool_names(raw_tools);
+    let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+    let (target_n, best_of_mode, is_auto_mode) = if is_chat {
+        parse_best_of_mode(v, msgs_slice, raw_tools.map(|t| !t.is_empty()).unwrap_or(false))
+    } else {
+        (1, "off".to_string(), false)
+    };
 
     let (prompt, started_in_think) = if is_chat {
-        let raw_msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
-        let exp_msgs = expand_multimodal_messages(raw_msgs);
+        let exp_msgs = expand_multimodal_messages(msgs_slice);
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
         format_chat_prompt(
@@ -2283,30 +2496,122 @@ pub fn complete_chat_value(
         (v.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(), false)
     };
 
+    let user_text = if is_chat {
+        msgs_slice
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(|x| x.as_str()) == Some("user"))
+            .map(msg_visible_text)
+            .unwrap_or_default()
+    } else {
+        prompt.clone()
+    };
+
     let model_name = primary_alias(&state.model.model_alias);
     let req_id = format!("ferrum-{}", unix_now());
     let lang_c = resolve_request_output_lang(state, v, is_chat, &prompt);
-    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, lang_c.as_ref(), None)
-        .map_err(|e| (503u16, e))?;
+
+    struct Cand {
+        gen: GenResult,
+        reasoning: String,
+        content: String,
+        tcs: Vec<crate::chat::ToolCall>,
+        fr: &'static str,
+        base_score: f64,
+        sig: Option<String>,
+    }
+
+    let mut cands: Vec<Cand> = Vec::with_capacity(target_n);
+    let mut total_search_tokens = 0usize;
+    for idx in 0..target_n {
+        let mut p_i = params.clone();
+        if idx > 0 {
+            p_i.temperature = (params.temperature.max(0.35) + 0.12 * (idx - 1) as f32).min(1.0);
+            p_i.top_k = params.top_k.max(20);
+            p_i.top_p = 0.95;
+            p_i.seed = params.seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(idx as u64));
+        }
+        let gen = generate_for_prompt(state, &prompt, started_in_think, &p_i, slot_role, lang_c.as_ref(), None)
+            .map_err(|e| (503u16, e))?;
+        total_search_tokens += gen.eval_n;
+        let (reasoning, content, tcs, fr) = if is_chat {
+            let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+            let fr_s = if !tc.is_empty() { "tool_calls" } else { gen.finish_reason };
+            (r, c, tc, fr_s)
+        } else {
+            (String::new(), gen.text.clone(), Vec::new(), gen.finish_reason)
+        };
+        let base_score = if target_n > 1 {
+            score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text)
+        } else {
+            0.0
+        };
+        let sig = if target_n > 1 {
+            canonical_answer_signature(&content, &tcs, &user_text)
+        } else {
+            None
+        };
+        let early_exit = is_auto_mode && idx == 0 && target_n > 1 && is_clean_readonly_tool_call(&content, &tcs);
+        cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
+        if early_exit {
+            break;
+        }
+    }
+
+    let evaluated = cands.len();
+    let mut sig_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for c in &cands {
+        if let Some(ref s) = c.sig {
+            *sig_counts.entry(s.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut winner_idx = 0usize;
+    let mut winner_score = f64::NEG_INFINITY;
+    let mut consensus_count = 1usize;
+    for (idx, c) in cands.iter().enumerate() {
+        let cluster = c.sig.as_ref().and_then(|s| sig_counts.get(s).copied()).unwrap_or(1);
+        let total = c.base_score + 22.0 * (cluster.saturating_sub(1) as f64);
+        if total > winner_score {
+            winner_score = total;
+            winner_idx = idx;
+            consensus_count = cluster;
+        }
+    }
+    let win = cands.swap_remove(winner_idx);
+    let gen = win.gen;
+    let reasoning_out = win.reasoning;
+    let content_out = win.content;
+    let tcs = win.tcs;
+    let final_fr = win.fr;
 
     let mut usage = BTreeMap::new();
     usage.insert("prompt_tokens".to_string(), json::Val::Num(gen.prompt_n as f64));
     usage.insert("completion_tokens".to_string(), json::Val::Num(gen.eval_n as f64));
     usage.insert("total_tokens".to_string(), json::Val::Num((gen.prompt_n + gen.eval_n) as f64));
+    if evaluated > 1 {
+        usage.insert("total_completion_tokens_search".to_string(), json::Val::Num(total_search_tokens as f64));
+    }
 
     let timings_val = build_timings_json(&gen);
-    let telemetry_val = build_ferrum_telemetry_json(&gen);
+    let mut telemetry_map = match build_ferrum_telemetry_json(&gen) {
+        json::Val::Obj(m) => m,
+        _ => BTreeMap::new(),
+    };
+    telemetry_map.insert("best_of_mode".to_string(), json::Val::Str(best_of_mode));
+    telemetry_map.insert("candidates_evaluated".to_string(), json::Val::Num(evaluated as f64));
+    telemetry_map.insert("winner_index".to_string(), json::Val::Num(winner_idx as f64));
+    telemetry_map.insert("winner_score".to_string(), json::Val::Num(winner_score));
+    telemetry_map.insert("consensus_count".to_string(), json::Val::Num(consensus_count as f64));
+    let telemetry_val = json::Val::Obj(telemetry_map);
 
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
-    let (reasoning_out, content_out, tool_calls_json_out, final_fr) = if is_chat {
-        let (reasoning, content, tcs) =
-            extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+    let tool_calls_json_out = if is_chat {
         let mut msg = BTreeMap::new();
         msg.insert("role".to_string(), json::Val::Str("assistant".to_string()));
-        msg.insert("content".to_string(), json::Val::Str(content.clone()));
-        if !reasoning.is_empty() {
-            msg.insert("reasoning_content".to_string(), json::Val::Str(reasoning.clone()));
+        msg.insert("content".to_string(), json::Val::Str(content_out.clone()));
+        if !reasoning_out.is_empty() {
+            msg.insert("reasoning_content".to_string(), json::Val::Str(reasoning_out.clone()));
         }
         let tc_vals: Vec<json::Val> = tcs.iter().map(|t| t.to_openai_json()).collect();
         let tc_json = if tc_vals.is_empty() {
@@ -2314,22 +2619,18 @@ pub fn complete_chat_value(
         } else {
             json::Val::Arr(tc_vals.clone()).to_json()
         };
-        let fr = if !tcs.is_empty() {
+        if !tcs.is_empty() {
             msg.insert("tool_calls".to_string(), json::Val::Arr(tc_vals));
-            "tool_calls"
-        } else {
-            gen.finish_reason
-        };
+        }
         choice.insert("message".to_string(), json::Val::Obj(msg));
-        choice.insert("finish_reason".to_string(), json::Val::Str(fr.to_string()));
-        (reasoning, content, tc_json, fr)
+        choice.insert("finish_reason".to_string(), json::Val::Str(final_fr.to_string()));
+        tc_json
     } else {
         choice.insert("text".to_string(), json::Val::Str(gen.text.clone()));
         choice.insert("finish_reason".to_string(), json::Val::Str(gen.finish_reason.to_string()));
-        (String::new(), gen.text.clone(), "[]".to_string(), gen.finish_reason)
+        "[]".to_string()
     };
     if let Some(ref fw) = state.flywheel {
-        let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
         let messages_json = if is_chat {
             json::Val::Arr(msgs_slice.to_vec()).to_json()
         } else {
@@ -2757,6 +3058,39 @@ mod tests {
         let exp = expand_multimodal_messages(&msgs_in);
         let txt = exp[0].get("content").and_then(|v| v.as_str()).unwrap();
         assert!(txt.contains("BMP 2x1") && txt.contains("look"), "{}", txt);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v025_adaptive_best_of_n_complexity_and_consensus() {
+        let simple = vec![json::parse(r#"{"role":"user","content":"안녕하세요, 오늘 날씨 어때요?"}"#).unwrap()];
+        assert_eq!(classify_prompt_complexity(&simple, false), (1, "fast_simple"));
+
+        let hard = vec![json::parse(r#"{"role":"user","content":"Fix this compile error in Rust step by step. End with [ANS:32]."}"#).unwrap()];
+        assert_eq!(classify_prompt_complexity(&hard, false), (3, "deliberate_hard"));
+
+        let s_good = score_candidate("```rust\nfn f() { let x = 1; }\n```\n[ANS:32]", &[], "stop", None, "End with [ANS:32].");
+        let s_bad = score_candidate("```rust\nfn f() { let x = 1;\n```", &[], "length", None, "End with [ANS:32].");
+        assert!(s_good > s_bad + 80.0, "good={} bad={}", s_good, s_bad);
+        assert_eq!(canonical_answer_signature("Result [ANS: 32]", &[], "compute").as_deref(), Some("ans:32"));
+
+        let p = std::env::temp_dir().join(format!("ferrum_srv_v025_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-v025".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, true, None));
+        let req_simple = json::parse(r#"{"messages":[{"role":"user","content":"hi"}],"best_of":"auto","max_tokens":4,"temperature":0.0}"#).unwrap();
+        let r_s = complete_chat_value(&st, &req_simple, true).unwrap();
+        assert_eq!(r_s.get("ferrum_telemetry").and_then(|t| t.get("candidates_evaluated")).and_then(|x| x.as_usize()), Some(1));
+        assert_eq!(r_s.get("ferrum_telemetry").and_then(|t| t.get("best_of_mode")).and_then(|x| x.as_str()), Some("auto:fast_simple"));
+
+        let req_hard = json::parse(r#"{"messages":[{"role":"user","content":"Compute step by step [ANS:1]"}],"best_of":3,"max_tokens":4,"temperature":0.0}"#).unwrap();
+        let r_h = complete_chat_value(&st, &req_hard, true).unwrap();
+        assert_eq!(r_h.get("ferrum_telemetry").and_then(|t| t.get("candidates_evaluated")).and_then(|x| x.as_usize()), Some(3));
+        assert!(r_h.get("usage").and_then(|u| u.get("total_completion_tokens_search")).and_then(|x| x.as_usize()).unwrap_or(0) >= 3);
         let _ = std::fs::remove_file(&p);
     }
 }

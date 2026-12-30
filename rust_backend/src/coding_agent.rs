@@ -38,10 +38,10 @@ const MAX_CHAT_ENTRIES: usize = 600;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
 
 pub const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/build", "/plan", "/explore", "/review", "/mode", "/think", "/lang", "/perm",
+    "/help", "/build", "/plan", "/explore", "/review", "/mode", "/think", "/bestof", "/lang", "/perm",
     "/compact", "/fork", "/new", "/sessions", "/resume", "/undo", "/diff",
     "/spawn", "/jobs", "/job", "/merge", "/drop", "/cluster", "/council", "/consult",
-    "/ctm", "/memory", "/clear",
+    "/playbook", "/ctm", "/memory", "/clear",
 ];
 
 // ---------------------------------------------------------------------------
@@ -902,6 +902,17 @@ pub fn stream_chat_turn(
         if let Some(ol) = cfg.get("output_lang").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
             payload.insert("output_lang".to_string(), jstr(ol.trim()));
         }
+        if let Some(bo) = cfg.get("best_of") {
+            match bo {
+                json::Val::Str(s) if s.eq_ignore_ascii_case("auto") => {
+                    payload.insert("best_of".to_string(), jstr("auto"));
+                }
+                json::Val::Num(n) if *n >= 2.0 => {
+                    payload.insert("best_of".to_string(), jnum((*n).min(4.0)));
+                }
+                _ => {}
+            }
+        }
     }
     if !tools.is_empty() {
         payload.insert("tools".to_string(), json::Val::Arr(tools.to_vec()));
@@ -1404,7 +1415,13 @@ pub fn run_coding_turn(
     let mut turn_snaps = Vec::new();
     let mut seen_snaps = BTreeSet::new();
 
-    let expanded = expand_at_mentions(&sess.write_root, &sess.continuum, user_prompt);
+    let expanded_raw = expand_at_mentions(&sess.write_root, &sess.continuum, user_prompt);
+    let pb_hint = crate::agent::recall_mistake_playbook(&sess.state_dir, user_prompt);
+    let expanded = if pb_hint.is_empty() {
+        expanded_raw
+    } else {
+        format!("{}\n\n{}", expanded_raw, pb_hint)
+    };
     data.messages.push(jobj(vec![("role", jstr("user")), ("content", jstr(expanded))]));
     data.push_entry(EntryKind::User, &hms_now(), user_prompt, true);
     sess.event("say", "USER", user_prompt);
@@ -1469,6 +1486,8 @@ pub fn run_coding_turn(
     let mut last_answer = String::new();
     let mut chars_per_tok = CHARS_PER_TOK_INIT;
     let mut last_sent_chars = 0usize;
+    let mut consecutive_failures = 0usize;
+    let mut pending_failure: Option<(String, String)> = None;
 
     for step in 1..=max_tool_steps {
         sess.current_step = step;
@@ -1618,10 +1637,34 @@ pub fn run_coding_turn(
             if hooks.print_stdout {
                 eprintln!("\x1b[36m» {} {}\x1b[0m", tc.name, truncate_chars(&target_lbl, 80));
             }
-            let out = sess.execute_tool(&tc.name, args_map, 1);
+            let mut out = sess.execute_tool(&tc.name, args_map, 1);
             let ok = !out.starts_with("error:");
+            let has_diag = out.contains("[Auto-Diagnostics]");
+            let is_ver_cmd = matches!(tc.name.as_str(), "llm_shell" | "run_command" | "verify_hypothesis")
+                && (out.contains("exit=0") || ok && !out.contains("exit=1") && !out.contains("exit=101"));
+            if !ok || has_diag {
+                consecutive_failures += 1;
+                let sig = format!("{}:{}", tc.name, out.lines().next().unwrap_or("").chars().take(48).collect::<String>());
+                if pending_failure.is_none() {
+                    pending_failure = Some((sig, truncate_chars(&out, 140)));
+                }
+                if consecutive_failures >= 2 {
+                    out.push_str("\n[Cognitive Pivot: 2 consecutive verification failures. Do NOT repeat the same edit/guess. First isolate and test your assumption with verify_hypothesis or lsp_query, then apply a verified fix.]");
+                }
+            } else if is_ver_cmd || matches!(tc.name.as_str(), "edit_file" | "write_file" | "multi_edit") {
+                if let Some((ref sig, ref err_snip)) = pending_failure {
+                    if is_ver_cmd {
+                        let fix_sum = format!("resolved via {} ({})", tc.name, truncate_chars(&target_lbl, 60));
+                        crate::agent::record_mistake_playbook_lesson(&sess.state_dir, Some(&sess.continuum), sig, err_snip, &fix_sum);
+                        pending_failure = None;
+                        consecutive_failures = 0;
+                    }
+                } else if is_ver_cmd {
+                    consecutive_failures = 0;
+                }
+            }
             if !ok
-                || out.contains("[Auto-Diagnostics]")
+                || has_diag
                 || out.contains("[Continuum Scope Alert]")
                 || out.contains("[STALE:")
             {
@@ -1646,7 +1689,9 @@ pub fn run_coding_turn(
         }
         // Per-step dynamic cognitive routing (KV-prefix invariant via sampler reasoning_budget).
         if data.think == "auto" {
-            step_think_lv = if step_escalate {
+            step_think_lv = if consecutive_failures >= 2 {
+                ThinkLevel::XHigh
+            } else if step_escalate {
                 ThinkLevel::High
             } else {
                 match data.mode {
@@ -1963,10 +2008,11 @@ pub fn handle_slash_command(
     match low.as_str() {
         "/help" => Ok(
             "Commands: /build /plan /explore /review | /think <auto|off|low|med|high|xhigh> | \
-             /lang <off|auto|ko|en|ja|zh> | /perm <auto|ask> | /compact (Depth-1) | /fork [title] | \
-             /new [title] | /sessions | /resume <id> | /undo | /diff | \
+             /bestof <off|auto|2|3|4> | /lang <off|auto|ko|en|ja|zh> | /perm <auto|ask> | \
+             /compact (Depth-1) | /fork [title] | /new [title] | /sessions | /resume <id> | /undo | /diff | \
              /spawn <task> | /jobs | /job <id> | /merge <id> | /drop <id> | \
-             /cluster | /council <question> | /ctm init|status|packet|pin|adr|deadend|recall | /clear"
+             /cluster | /council <question> | /playbook [query|clear] | \
+             /ctm init|status|packet|pin|adr|deadend|recall | /clear"
                 .to_string(),
         ),
         "/build" => {
@@ -2011,6 +2057,37 @@ pub fn handle_slash_command(
             data.think = r.clone();
             let _ = data.save(&sess.state_dir);
             Ok(format!("think -> {}", r))
+        }
+        "/bestof" => {
+            if rest.is_empty() {
+                let cur = sess.cfg.get("best_of").map(|v| match v {
+                    json::Val::Str(s) => s.clone(),
+                    json::Val::Num(n) => (*n as usize).to_string(),
+                    _ => "off".into(),
+                }).unwrap_or_else(|| "off".into());
+                return Ok(format!("best_of={}", cur));
+            }
+            let r = rest.to_ascii_lowercase();
+            let new_val = match r.as_str() {
+                "off" | "1" | "none" => json::Val::Num(1.0),
+                "auto" => json::Val::Str("auto".into()),
+                "2" => json::Val::Num(2.0),
+                "3" => json::Val::Num(3.0),
+                "4" => json::Val::Num(4.0),
+                _ => return Err("usage: /bestof off|auto|2|3|4".to_string()),
+            };
+            if let json::Val::Obj(ref mut map) = sess.cfg {
+                map.insert("best_of".to_string(), new_val);
+            }
+            Ok(format!("best_of -> {}", r))
+        }
+        "/playbook" => {
+            if rest.eq_ignore_ascii_case("clear") {
+                crate::agent::clear_playbook(&sess.state_dir)?;
+                Ok("mistake_playbook cleared".to_string())
+            } else {
+                Ok(crate::agent::format_playbook_list(&sess.state_dir, rest))
+            }
         }
         "/lang" => {
             if rest.is_empty() {
@@ -2909,6 +2986,14 @@ mod tests {
         let _ = deny_thread.join();
         assert_eq!(ans2, "Permission respected.");
         assert!(!ws.join("src/blocked.rs").exists(), "denied write_file must not create file");
+
+        // 5. /bestof and /playbook slash commands
+        let bo_msg = handle_slash_command(&mut sess, &mut data, "/bestof auto").unwrap();
+        assert!(bo_msg.contains("auto"), "{}", bo_msg);
+        assert_eq!(handle_slash_command(&mut sess, &mut data, "/bestof").unwrap(), "best_of=auto");
+        let pb_empty = handle_slash_command(&mut sess, &mut data, "/playbook").unwrap();
+        assert!(pb_empty.contains("empty"), "{}", pb_empty);
+        assert!(handle_slash_command(&mut sess, &mut data, "/playbook clear").unwrap().contains("cleared"));
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&ws);

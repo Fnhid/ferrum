@@ -8,6 +8,7 @@ mod backend_cpu;
 mod backend_cuda;
 mod backend_rocm;
 mod backend_vulkan;
+mod bench_intel;
 mod chat;
 mod cluster;
 mod coding_agent;
@@ -24,6 +25,7 @@ mod lang_guard;
 mod llm_shell;
 mod lora;
 mod lora_gate;
+mod lora_train;
 mod lsp_client;
 mod model;
 mod mtp_distill;
@@ -58,7 +60,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.24.0";
+pub const FERRUM_VERSION: &str = "0.25.0";
 
 fn print_help() {
     println!(
@@ -79,7 +81,9 @@ fn print_help() {
            ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
            ferrum flywheel status|export|flush|mix [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
            ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> [--steps N]\n\
+           ferrum lora-train -m <base.gguf> --train <sft.jsonl> [--val val.jsonl] -o <lora.gguf>\n\
            ferrum lora-gate -m <base.gguf> --lora <cand.gguf> [--val sft_val.jsonl] [--promote-ota ota.json]\n\
+           ferrum bench-intel (--url <http://...> | -m <model.gguf>) [--best-of 1|2|3|4|auto]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -187,8 +191,14 @@ fn main() {
     if args.first().map(|s| s.as_str()) == Some("mtp-distill") {
         std::process::exit(mtp_distill::run_cli(&args[1..]));
     }
+    if args.first().map(|s| s.as_str()) == Some("lora-train") {
+        std::process::exit(lora_train::run_cli(&args[1..]));
+    }
     if args.first().map(|s| s.as_str()) == Some("lora-gate") {
         std::process::exit(lora_gate::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("bench-intel") {
+        std::process::exit(bench_intel::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("dflash-extract") {
         std::process::exit(dflash_extract::run_cli(&args[1..]));

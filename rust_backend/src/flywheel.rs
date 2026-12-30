@@ -1691,11 +1691,24 @@ pub fn mix_trajectories(cfg: &MixConfig) -> Result<json::Val, String> {
         if t.quality == "gold" {
             if let Some(rejs) = rej_by_prefix.remove(&t.pair_key) {
                 for rv in rejs {
+                    let chosen_txt = if t.content.trim().is_empty() && !t.tool_calls.is_empty() {
+                        json::Val::Arr(t.tool_calls.clone()).to_json()
+                    } else {
+                        t.content.clone()
+                    };
+                    let rej_txt = if rv.content.trim().is_empty() && !rv.tool_calls.is_empty() {
+                        json::Val::Arr(rv.tool_calls.clone()).to_json()
+                    } else {
+                        rv.content.clone()
+                    };
+                    if chosen_txt.trim().is_empty() || rej_txt.trim().is_empty() || chosen_txt == rej_txt {
+                        continue;
+                    }
                     let mut pair = BTreeMap::new();
                     pair.insert("conv_prefix_hash".to_string(), json::Val::Str(t.pair_key.clone()));
                     pair.insert("messages".to_string(), json::Val::Arr(t.messages.clone()));
-                    pair.insert("chosen".to_string(), json::Val::Str(t.content.clone()));
-                    pair.insert("rejected".to_string(), json::Val::Str(rv.content.clone()));
+                    pair.insert("chosen".to_string(), json::Val::Str(chosen_txt));
+                    pair.insert("rejected".to_string(), json::Val::Str(rej_txt));
                     pair.insert("chosen_source".to_string(), json::Val::Str(t.source_label.clone()));
                     pair.insert("rejected_source".to_string(), json::Val::Str(rv.source_label.clone()));
                     pair.insert("reject_reason".to_string(), json::Val::Str(rv.reject_reason.clone()));
