@@ -474,7 +474,7 @@ pub struct Slot {
     /// the other slot's KV, so own-slot reuse below this boundary is rounded
     /// down to a page boundary.
     pub shared_prefix_tokens: usize,
-    pub pending_mtp_refresh: Vec<(u32, Vec<f32>, usize)>, // (tok, h_trunk, pos)
+    pub pending_mtp_refresh: Vec<(u32, usize, usize)>, // (tok, verify_batch_idx, pos)
     pub live: Option<Arc<SlotLive>>,
 }
 

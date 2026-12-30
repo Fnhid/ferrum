@@ -1283,6 +1283,465 @@ fn build_timings_json(g: &GenResult) -> json::Val {
     json::Val::Obj(timings)
 }
 
+fn best_of_batch_enabled() -> bool {
+    !matches!(
+        std::env::var("FERRUM_BESTOF_BATCH").ok().as_deref().map(|s| s.trim()),
+        Some("0" | "false" | "FALSE" | "no" | "NO")
+    )
+}
+
+fn should_consensus_early_stop(
+    target_n: usize,
+    prev: &[(Option<&str>, &str, f64)],
+    cur_sig: Option<&str>,
+    cur_fr: &str,
+    cur_score: f64,
+) -> bool {
+    if target_n < 3 || prev.len() + 1 >= target_n || cur_fr == "length" || cur_score <= 0.0 {
+        return false;
+    }
+    let Some(sig) = cur_sig else {
+        return false;
+    };
+    prev.iter()
+        .any(|&(psig, pfr, pscore)| pfr != "length" && pscore > 0.0 && psig == Some(sig))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_best_of_n_batched(
+    state: &ServerState,
+    prompt: &str,
+    started_in_think: bool,
+    params_list: &[SamplingParams],
+    slot_role: SlotRole,
+    lang_constraint: Option<&ResolvedLangConstraint>,
+) -> Result<Option<Vec<GenResult>>, String> {
+    let req_k = params_list.len().min(4);
+    if req_k < 2 || !state.model.has_gpu_stream() || !state.model.cfg.arch.is_qwen4() || !best_of_batch_enabled() {
+        return Ok(None);
+    }
+    let prompt_ids = state.encode_prompt_cached(prompt);
+    let prompt_n = prompt_ids.len().max(1);
+    let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
+
+    let task_id0 = state.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let (slot_ids, reuse_n, fork0, mut slots_taken) = {
+        let mut pool = state.kv_pool.lock().unwrap();
+        state.model.sync_kv_pool_before_acquire(&mut pool);
+        let free_n = pool.slots.iter().filter(|s| !s.busy).count();
+        if free_n < 2 {
+            return Ok(None);
+        }
+        let acq = match pool.acquire_slot_with_role(&prompt_ids, slot_role) {
+            Some(a) => a,
+            None => return Ok(None),
+        };
+        let fork0 = pool.take_last_fork();
+        let s0 = acq.0;
+        let mut reuse_n = acq.1;
+        let ram_lcp = state.model.ram_peek_lcp(&prompt_ids);
+        if ram_lcp > reuse_n {
+            state.model.notify_slot_acquired(s0, 0);
+            if let Some(lcp) = state.model.ram_try_restore(s0, &prompt_ids, reuse_n) {
+                let sl = &mut pool.slots[s0];
+                sl.tokens = prompt_ids[..lcp].to_vec();
+                sl.ple_token_hist = prompt_ids[..lcp].to_vec();
+                sl.n_past = lcp;
+                sl.n_decoded = 0;
+                sl.pending_mtp_refresh.clear();
+                sl.checkpoints.retain(|c| c.pos <= lcp);
+                state.model.notify_slot_acquired(s0, lcp);
+                reuse_n = lcp;
+            } else if let Some(f) = fork0 {
+                let shared = state.model.notify_slot_forked(f);
+                if shared < reuse_n {
+                    reuse_n = if pool.slots[s0].has_recurrent { 0 } else { shared };
+                    if reuse_n == 0 { state.model.notify_slot_acquired(s0, 0); }
+                }
+            } else {
+                state.model.notify_slot_acquired(s0, reuse_n);
+            }
+        } else if let Some(f) = fork0 {
+            let shared = state.model.notify_slot_forked(f);
+            if shared < reuse_n {
+                reuse_n = if pool.slots[s0].has_recurrent { 0 } else { shared };
+                if reuse_n == 0 { state.model.notify_slot_acquired(s0, 0); }
+            }
+        } else {
+            state.model.notify_slot_acquired(s0, acq.1);
+        }
+
+        let mut picked = vec![s0];
+        for cand_id in 0..pool.slots.len() {
+            if picked.len() >= req_k {
+                break;
+            }
+            if cand_id != s0 && !pool.slots[cand_id].busy {
+                pool.clock = pool.clock.wrapping_add(1);
+                pool.slots[cand_id].busy = true;
+                pool.slots[cand_id].last_used_seq = pool.clock;
+                picked.push(cand_id);
+            }
+        }
+        if picked.len() < 2 {
+            pool.clock = pool.clock.wrapping_add(1);
+            pool.slots[s0].busy = false;
+            pool.slots[s0].last_used_seq = pool.clock;
+            state.model.notify_slot_released(s0);
+            return Ok(None);
+        }
+
+        let mut taken = Vec::with_capacity(picked.len());
+        for (idx, &sid) in picked.iter().enumerate() {
+            let slot_n_ctx = pool.slots[sid].n_ctx;
+            let mut placeholder = crate::kv_cache::Slot::new(
+                sid, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false,
+            );
+            placeholder.busy = true;
+            let tid = if idx == 0 { task_id0 } else { state.next_task_id.fetch_add(1, Ordering::Relaxed) };
+            let mut t = std::mem::replace(&mut pool.slots[sid], placeholder);
+            if idx == 0 && t.n_past > reuse_n {
+                t.n_past = reuse_n;
+                t.tokens.truncate(reuse_n);
+                t.ple_token_hist.truncate(reuse_n);
+                t.checkpoints.retain(|c| c.pos <= reuse_n);
+                if reuse_n == 0 { t.reset(); }
+            } else if idx > 0 {
+                t.reset();
+            }
+            t.id_task = tid;
+            t.n_prompt_tokens = prompt_n;
+            t.n_prompt_tokens_cache = if idx == 0 { reuse_n } else { prompt_n };
+            t.n_decoded = 0;
+            pool.slots[sid].id_task = tid;
+            pool.slots[sid].n_prompt_tokens = prompt_n;
+            pool.slots[sid].n_prompt_tokens_cache = t.n_prompt_tokens_cache;
+            let live = &state.slot_live[sid];
+            live.n_ctx.store(slot_n_ctx as u64, Ordering::Relaxed);
+            live.id_task.store(tid, Ordering::Relaxed);
+            live.n_prompt_tokens.store(prompt_n as u64, Ordering::Relaxed);
+            live.n_prompt_tokens_cache.store(t.n_prompt_tokens_cache as u64, Ordering::Relaxed);
+            live.n_prompt_tokens_processed.store(reuse_n as u64, Ordering::Relaxed);
+            live.n_past.store(reuse_n as u64, Ordering::Relaxed);
+            live.n_decoded.store(0, Ordering::Relaxed);
+            live.n_remain.store(params_list[idx].max_tokens as u64, Ordering::Relaxed);
+            live.busy.store(true, Ordering::Relaxed);
+            taken.push(t);
+        }
+        (picked, reuse_n, fork0, taken)
+    };
+    state.total_requests.fetch_add(1, Ordering::Relaxed);
+    let k_cnt = slot_ids.len();
+    let lang_mask = lang_constraint.map(|c| state.model.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars));
+    let output_lang_label = lang_constraint.map(|c| c.label.clone());
+
+    let res: Result<Vec<GenResult>, String> = (|| {
+        let t_prompt0 = Instant::now();
+        if let Some(f) = fork0.filter(|_| reuse_n > 0) {
+            state.model.sync_gpu_slot_after_fork(&slots_taken[0], f, reuse_n);
+        } else {
+            state.model.sync_gpu_slot_after_acquire(&slots_taken[0], reuse_n);
+        }
+        if let Some(ref bm) = lang_mask {
+            for &sid in &slot_ids {
+                state.model.set_slot_vocab_mask(sid, Some(bm));
+                state.model.set_slot_vocab_mask_active(sid, !started_in_think);
+            }
+        } else {
+            for &sid in &slot_ids {
+                state.model.set_slot_vocab_mask_active(sid, false);
+            }
+        }
+        let max_req_topk = params_list[..k_cnt].iter().map(|p| p.top_k).max().unwrap_or(40).max(1);
+        let all_topk_ok = params_list[..k_cnt].iter().all(|p| p.temperature <= 1e-5 || p.can_use_gpu_topk(crate::gpu_stream::MAX_GPU_TOPK));
+        let mut p_prefill = params_list[0].clone();
+        p_prefill.temperature = p_prefill.temperature.max(0.5);
+        p_prefill.top_k = max_req_topk.min(crate::gpu_stream::MAX_GPU_TOPK);
+        let want_full_prefill = !all_topk_ok;
+        let eval_slice = &prompt_ids[reuse_n..];
+        let (_fid, first_topk, first_logits) = state.model.eval_tokens_prefill_with_params(
+            &mut slots_taken[0],
+            eval_slice,
+            Some(&p_prefill),
+            true,
+            false,
+        );
+        let exact_tokens = slots_taken[0].n_past;
+        let s0_id = slot_ids[0];
+        let s0_tokens = slots_taken[0].tokens.clone();
+        let s0_ple = slots_taken[0].ple_token_hist.clone();
+        for i in 1..k_cnt {
+            if !state.model.fork_slot_exact_gpu(slot_ids[i], s0_id, exact_tokens) {
+                return Err("fork_slot_exact_gpu failed".to_string());
+            }
+            let sl = &mut slots_taken[i];
+            sl.tokens = s0_tokens.clone();
+            sl.ple_token_hist = s0_ple.clone();
+            sl.n_past = exact_tokens;
+            sl.shared_prefix_tokens = (exact_tokens / crate::gpu_stream::KV_PAGE_SIZE) * crate::gpu_stream::KV_PAGE_SIZE;
+            sl.pending_mtp_refresh.clear();
+        }
+        let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
+        let pp_tps_done = calc_pp_tps(prompt_n, reuse_n, prompt_ms);
+        for &sid in &slot_ids {
+            let live = &state.slot_live[sid];
+            live.n_prompt_tokens_processed.store(prompt_n as u64, Ordering::Relaxed);
+            live.n_past.store(exact_tokens as u64, Ordering::Relaxed);
+            SlotLive::set_f64(&live.prompt_ms_bits, prompt_ms);
+            SlotLive::set_f64(&live.pp_tps_bits, pp_tps_done);
+        }
+
+        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
+        let is_gemma4 = state.model.cfg.arch.is_gemma4();
+        let (think_end_tok, mut close_seq) = if is_muse {
+            (state.model.tok.eom_id, state.model.tok.encode("<|eom|><|start|>assistant ", false))
+        } else if is_gemma4 {
+            (state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id), state.model.tok.encode("\n<channel|>", false))
+        } else {
+            (state.model.tok.think_end_id, state.model.tok.encode("\n</think>\n", false))
+        };
+        if close_seq.is_empty() {
+            if let Some(tid) = think_end_tok { close_seq.push(tid); }
+        }
+
+        struct CandState {
+            sampler: Sampler,
+            guard: ThinkingGuard,
+            utf8_dec: crate::tokenizer::Utf8StreamDecoder,
+            history: Vec<u32>,
+            gen_ids: Vec<u32>,
+            raw_text: String,
+            cur_tok: u32,
+            finish_reason: &'static str,
+            eval_ms: f64,
+            done: bool,
+        }
+
+        let t_eval0 = Instant::now();
+        let mut cands: Vec<CandState> = Vec::with_capacity(k_cnt);
+        let mut active: Vec<usize> = Vec::with_capacity(k_cnt);
+        for i in 0..k_cnt {
+            let p = &params_list[i];
+            let mut sampler = Sampler::new(p.seed);
+            let mut guard = ThinkingGuard::new(
+                started_in_think, p.reasoning_budget, state.model.tok.think_start_id, think_end_tok, close_seq.clone(),
+            );
+            let cur_tok = if let Some(forced) = guard.next_forced() {
+                forced
+            } else if !first_topk.is_empty() && !want_full_prefill {
+                if p.temperature <= 1e-5 {
+                    first_topk[0].0
+                } else {
+                    sampler.sample_from_topk(&first_topk, p)
+                }
+            } else if !first_logits.is_empty() {
+                let mut lg = first_logits.clone();
+                if !guard.in_think {
+                    if let Some(ref bm) = lang_mask {
+                        VocabLangTable::apply_bitmask_to_logits(bm, &mut lg);
+                    }
+                }
+                sampler.sample(&mut lg, &prompt_ids, p)
+            } else {
+                0
+            };
+            let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
+            let mut history = prompt_ids.clone();
+            let mut gen_ids = Vec::with_capacity(p.max_tokens.min(1024));
+            let mut raw_text = String::new();
+            let mut finish_reason = "length";
+            let mut done = p.max_tokens == 0;
+            if !done {
+                guard.observe(cur_tok);
+                if state.model.tok.is_stop(cur_tok) {
+                    finish_reason = "stop";
+                    done = true;
+                } else {
+                    let piece = utf8_dec.push_token(&state.model.tok, cur_tok);
+                    if is_muse && !piece.is_empty() { guard.observe_piece_muse(&piece); }
+                    if lang_mask.is_some() {
+                        state.model.set_slot_vocab_mask_active(slot_ids[i], !guard.in_think);
+                    }
+                    if !piece.is_empty() { raw_text.push_str(&piece); }
+                    gen_ids.push(cur_tok);
+                    history.push(cur_tok);
+                    slots_taken[i].n_decoded += 1;
+                    if p.stop.iter().any(|s| !s.is_empty() && raw_text.ends_with(s)) {
+                        for s in &p.stop {
+                            if !s.is_empty() && raw_text.ends_with(s) {
+                                let nl = raw_text.len() - s.len();
+                                raw_text.truncate(nl);
+                                break;
+                            }
+                        }
+                        finish_reason = "stop";
+                        done = true;
+                    } else if gen_ids.len() >= p.max_tokens {
+                        done = true;
+                    }
+                }
+            }
+            if !done && slots_taken[i].n_past < slots_taken[i].n_ctx {
+                active.push(i);
+            }
+            cands.push(CandState {
+                sampler, guard, utf8_dec, history, gen_ids, raw_text, cur_tok, finish_reason, eval_ms: 0.0, done,
+            });
+        }
+
+        while !active.is_empty() {
+            let need_full = active.iter().any(|&i| {
+                let p = &params_list[i];
+                let mid_u8 = lang_constraint.is_some() && !cands[i].guard.in_think && cands[i].utf8_dec.has_pending();
+                mid_u8 || (p.temperature > 1e-5 && !p.can_use_gpu_topk(crate::gpu_stream::MAX_GPU_TOPK))
+            });
+            let mut temporarily_unmasked = Vec::new();
+            let lm = if need_full {
+                for &i in &active {
+                    if lang_mask.is_some() && !cands[i].guard.in_think && cands[i].utf8_dec.has_pending() {
+                        state.model.set_slot_vocab_mask_active(slot_ids[i], false);
+                        temporarily_unmasked.push(i);
+                    }
+                }
+                crate::gpu_stream::LogitMode::Full
+            } else if active.iter().all(|&i| params_list[i].temperature <= 1e-5) {
+                crate::gpu_stream::LogitMode::Argmax
+            } else {
+                let mk = active.iter().map(|&i| params_list[i].top_k).max().unwrap_or(40).min(crate::gpu_stream::MAX_GPU_TOPK);
+                crate::gpu_stream::LogitMode::TopK(mk.max(1))
+            };
+            let cur_toks: Vec<u32> = active.iter().map(|&i| cands[i].cur_tok).collect();
+            // Gather `&mut Slot` slice for `active` indices safely via index sorting.
+            let mut active_refs: Vec<(usize, &mut crate::kv_cache::Slot)> = Vec::with_capacity(active.len());
+            for (j, sl) in slots_taken.iter_mut().enumerate() {
+                if active.contains(&j) {
+                    active_refs.push((j, sl));
+                }
+            }
+            active_refs.sort_by_key(|(j, _)| active.iter().position(|&a| a == *j).unwrap_or(0));
+            let mut slot_muts: Vec<&mut crate::kv_cache::Slot> = active_refs.into_iter().map(|(_, s)| s).collect();
+            let step_out = state.model.forward_multi_slot_lockstep(&mut slot_muts, &cur_toks, lm)?;
+            for i in temporarily_unmasked {
+                state.model.set_slot_vocab_mask_active(slot_ids[i], !cands[i].guard.in_think);
+            }
+            let vocab = state.model.cfg.vocab_size;
+            let mut next_active = Vec::with_capacity(active.len());
+            for (ai, &i) in active.iter().enumerate() {
+                let p = &params_list[i];
+                let c = &mut cands[i];
+                let next_tok = if let Some(forced) = c.guard.next_forced() {
+                    forced
+                } else if !step_out.argmax_ids.is_empty() {
+                    step_out.argmax_ids[ai]
+                } else if !step_out.topk.is_empty() {
+                    if p.temperature <= 1e-5 {
+                        step_out.topk[ai][0].0
+                    } else {
+                        c.sampler.sample_from_topk(&step_out.topk[ai], p)
+                    }
+                } else {
+                    let mut lg = step_out.logits[ai * vocab..(ai + 1) * vocab].to_vec();
+                    if let (Some(lc), false) = (lang_constraint, c.guard.in_think) {
+                        if c.utf8_dec.has_pending() {
+                            state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                &state.model.tok, c.utf8_dec.pending_bytes(), lc.allowed_scripts, &lc.exempt_chars, &mut lg,
+                            );
+                        }
+                    }
+                    c.sampler.sample(&mut lg, &c.history, p)
+                };
+                c.cur_tok = next_tok;
+                c.guard.observe(next_tok);
+                if state.model.tok.is_stop(next_tok) {
+                    c.finish_reason = "stop";
+                    c.done = true;
+                    c.eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    let piece = c.utf8_dec.push_token(&state.model.tok, next_tok);
+                    if is_muse && !piece.is_empty() { c.guard.observe_piece_muse(&piece); }
+                    if lang_mask.is_some() {
+                        state.model.set_slot_vocab_mask_active(slot_ids[i], !c.guard.in_think);
+                    }
+                    if !piece.is_empty() { c.raw_text.push_str(&piece); }
+                    c.gen_ids.push(next_tok);
+                    c.history.push(next_tok);
+                    slots_taken[i].n_decoded += 1;
+                    if p.stop.iter().any(|s| !s.is_empty() && c.raw_text.ends_with(s)) {
+                        for s in &p.stop {
+                            if !s.is_empty() && c.raw_text.ends_with(s) {
+                                let nl = c.raw_text.len() - s.len();
+                                c.raw_text.truncate(nl);
+                                break;
+                            }
+                        }
+                        c.finish_reason = "stop";
+                        c.done = true;
+                        c.eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+                    } else if c.gen_ids.len() >= p.max_tokens || slots_taken[i].n_past >= slots_taken[i].n_ctx {
+                        c.done = true;
+                        c.eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                if !c.done {
+                    next_active.push(i);
+                }
+                let live = &state.slot_live[slot_ids[i]];
+                live.n_decoded.store(slots_taken[i].n_decoded as u64, Ordering::Relaxed);
+                live.n_past.store(slots_taken[i].n_past as u64, Ordering::Relaxed);
+                live.n_remain.store(p.max_tokens.saturating_sub(c.gen_ids.len()) as u64, Ordering::Relaxed);
+            }
+            active = next_active;
+        }
+        let wall_eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+        let mut out = Vec::with_capacity(k_cnt);
+        for (i, mut c) in cands.into_iter().enumerate() {
+            if c.finish_reason == "length" {
+                c.utf8_dec.drop_incomplete_trailing_prefix();
+            }
+            let rem = c.utf8_dec.flush();
+            if !rem.is_empty() { c.raw_text.push_str(&rem); }
+            let ev_ms = if c.eval_ms > 0.0 { c.eval_ms } else { wall_eval_ms };
+            out.push(GenResult {
+                text: c.raw_text,
+                prompt_n,
+                eval_n: c.gen_ids.len(),
+                reuse_n: if i == 0 { reuse_n } else { prompt_n },
+                prompt_ms: if i == 0 { prompt_ms } else { 0.0 },
+                eval_ms: ev_ms,
+                finish_reason: c.finish_reason,
+                draft_accepted: 0,
+                draft_proposed: 0,
+                use_gpu_stream: true,
+                slot_id: slot_ids[i],
+                slot_n_ctx: slots_taken[i].n_ctx,
+                n_past_end: slots_taken[i].n_past,
+                mtp_accept_ema: slots_taken[i].mtp_accept_ema,
+                checkpoint_positions: slots_taken[i].checkpoint_positions(),
+                output_lang_label: output_lang_label.clone(),
+            });
+        }
+        state.model.save_prefill_checkpoint_from_mapped(&mut slots_taken[0]);
+        state.model.save_slot_checkpoint_gpu(&mut slots_taken[0]);
+        state.model.ram_snapshot_slot(&slots_taken[0]);
+        Ok(out)
+    })();
+
+    {
+        let mut pool = state.kv_pool.lock().unwrap();
+        for (i, mut sl) in slots_taken.into_iter().enumerate() {
+            let sid = slot_ids[i];
+            pool.clock = pool.clock.wrapping_add(1);
+            sl.busy = false;
+            sl.last_used_seq = pool.clock;
+            pool.slots[sid] = sl;
+            state.model.set_slot_vocab_mask_active(sid, false);
+            state.model.notify_slot_released(sid);
+            state.slot_live[sid].busy.store(false, Ordering::Relaxed);
+        }
+    }
+    res.map(Some)
+}
+
 fn generate_for_prompt(
     state: &ServerState,
     prompt: &str,
@@ -2525,6 +2984,8 @@ pub fn complete_chat_value(
 
     let mut cands: Vec<Cand> = Vec::with_capacity(target_n);
     let mut total_search_tokens = 0usize;
+    let has_tools_nonempty = raw_tools.map(|t| !t.is_empty()).unwrap_or(false);
+    let mut params_all: Vec<SamplingParams> = Vec::with_capacity(target_n);
     for idx in 0..target_n {
         let mut p_i = params.clone();
         if idx > 0 {
@@ -2537,30 +2998,73 @@ pub fn complete_chat_value(
                 p_i.reasoning_budget = Some(((p_i.max_tokens * pct) / 100).max(96) as i64);
             }
         }
-        let gen = generate_for_prompt(state, &prompt, started_in_think, &p_i, slot_role, lang_c.as_ref(), None)
-            .map_err(|e| (503u16, e))?;
-        total_search_tokens += gen.eval_n;
-        let (reasoning, content, tcs, fr) = if is_chat {
-            let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
-            let fr_s = if !tc.is_empty() { "tool_calls" } else { gen.finish_reason };
-            (r, c, tc, fr_s)
-        } else {
-            (String::new(), gen.text.clone(), Vec::new(), gen.finish_reason)
-        };
-        let base_score = if target_n > 1 {
-            score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text)
-        } else {
-            0.0
-        };
-        let sig = if target_n > 1 {
-            canonical_answer_signature(&content, &tcs, &user_text)
-        } else {
-            None
-        };
-        let early_exit = is_auto_mode && idx == 0 && target_n > 1 && is_clean_readonly_tool_call(&content, &tcs);
-        cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
-        if early_exit {
-            break;
+        params_all.push(p_i);
+    }
+
+    let mut batched_done = false;
+    let mut stop_search = false;
+    if target_n >= 2 && target_n <= 4 && (!is_auto_mode || !has_tools_nonempty) {
+        if let Ok(Some(batch_gens)) = generate_best_of_n_batched(
+            state, &prompt, started_in_think, &params_all, slot_role, lang_c.as_ref(),
+        ) {
+            batched_done = true;
+            for gen in batch_gens {
+                total_search_tokens += gen.eval_n;
+                let (reasoning, content, tcs, fr) = if is_chat {
+                    let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+                    let fr_s = if !tc.is_empty() { "tool_calls" } else { gen.finish_reason };
+                    (r, c, tc, fr_s)
+                } else {
+                    (String::new(), gen.text.clone(), Vec::new(), gen.finish_reason)
+                };
+                let base_score = score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text);
+                let sig = canonical_answer_signature(&content, &tcs, &user_text);
+                cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
+            }
+            if target_n >= 3 && cands.len() == 2 {
+                let prev = [(cands[0].sig.as_deref(), cands[0].fr, cands[0].base_score)];
+                if should_consensus_early_stop(target_n, &prev, cands[1].sig.as_deref(), cands[1].fr, cands[1].base_score) {
+                    stop_search = true;
+                }
+            }
+        }
+    }
+
+    let start_idx = if batched_done { cands.len() } else { 0 };
+    if !stop_search {
+        for idx in start_idx..target_n {
+            let p_i = &params_all[idx];
+            let gen = generate_for_prompt(state, &prompt, started_in_think, p_i, slot_role, lang_c.as_ref(), None)
+                .map_err(|e| (503u16, e))?;
+            total_search_tokens += gen.eval_n;
+            let (reasoning, content, tcs, fr) = if is_chat {
+                let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+                let fr_s = if !tc.is_empty() { "tool_calls" } else { gen.finish_reason };
+                (r, c, tc, fr_s)
+            } else {
+                (String::new(), gen.text.clone(), Vec::new(), gen.finish_reason)
+            };
+            let base_score = if target_n > 1 {
+                score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text)
+            } else {
+                0.0
+            };
+            let sig = if target_n > 1 {
+                canonical_answer_signature(&content, &tcs, &user_text)
+            } else {
+                None
+            };
+            let prev_meta: Vec<(Option<&str>, &str, f64)> = cands
+                .iter()
+                .map(|c| (c.sig.as_deref(), c.fr, c.base_score))
+                .collect();
+            let consensus_exit = should_consensus_early_stop(target_n, &prev_meta, sig.as_deref(), fr, base_score);
+            let early_exit = (is_auto_mode && idx == 0 && target_n > 1 && is_clean_readonly_tool_call(&content, &tcs))
+                || consensus_exit;
+            cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
+            if early_exit {
+                break;
+            }
         }
     }
 
@@ -3131,5 +3635,18 @@ mod tests {
         assert_eq!(r_h.get("ferrum_telemetry").and_then(|t| t.get("candidates_evaluated")).and_then(|x| x.as_usize()), Some(3));
         assert!(r_h.get("usage").and_then(|u| u.get("total_completion_tokens_search")).and_then(|x| x.as_usize()).unwrap_or(0) >= 3);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v026_bestof_consensus_early_stop_unit() {
+        let clean0 = [(Some("ans:42"), "stop", 15.0)];
+        assert!(should_consensus_early_stop(3, &clean0, Some("ans:42"), "stop", 12.0));
+        assert!(!should_consensus_early_stop(3, &clean0, Some("ans:99"), "stop", 12.0));
+        assert!(!should_consensus_early_stop(3, &clean0, Some("ans:42"), "length", 12.0));
+        assert!(!should_consensus_early_stop(3, &clean0, Some("ans:42"), "stop", 0.0));
+        assert!(!should_consensus_early_stop(3, &clean0, None, "stop", 12.0));
+        assert!(!should_consensus_early_stop(2, &clean0, Some("ans:42"), "stop", 12.0));
+        let trunc0 = [(Some("ans:42"), "length", 15.0)];
+        assert!(!should_consensus_early_stop(3, &trunc0, Some("ans:42"), "stop", 12.0));
     }
 }

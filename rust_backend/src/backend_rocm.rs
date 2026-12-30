@@ -53,6 +53,18 @@ type HipMemcpyPeerAsync = unsafe extern "C" fn(
     *const core::ffi::c_void, i32,
     usize, *mut core::ffi::c_void,
 ) -> i32;
+type HipStreamBeginCapture = unsafe extern "C" fn(*mut core::ffi::c_void, u32) -> i32;
+type HipStreamEndCapture = unsafe extern "C" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
+type HipGraphInstantiate = unsafe extern "C" fn(
+    *mut *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut *mut core::ffi::c_void,
+    *mut core::ffi::c_char,
+    usize,
+) -> i32;
+type HipGraphLaunch = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
+type HipGraphExecDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+type HipGraphDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type HipModuleGetFunction = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
 type HipModuleUnload = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
@@ -88,6 +100,7 @@ const HIP_STREAM_NON_BLOCKING: u32 = 1;
 const HIP_HOST_MALLOC_PORTABLE: u32 = 0x01;
 const HIP_HOST_MALLOC_MAPPED: u32 = 0x02;
 const HIP_EVENT_DISABLE_TIMING: u32 = 0x02;
+const HIP_STREAM_CAPTURE_MODE_RELAXED: u32 = 2;
 
 struct HipApi {
     _lib: DynLib,
@@ -116,6 +129,12 @@ struct HipApi {
     can_access_peer: Option<HipDeviceCanAccessPeer>,
     enable_peer_access: Option<HipDeviceEnablePeerAccess>,
     memcpy_peer_async: Option<HipMemcpyPeerAsync>,
+    stream_begin_capture: Option<HipStreamBeginCapture>,
+    stream_end_capture: Option<HipStreamEndCapture>,
+    graph_instantiate: Option<HipGraphInstantiate>,
+    graph_launch: Option<HipGraphLaunch>,
+    graph_exec_destroy: Option<HipGraphExecDestroy>,
+    graph_destroy: Option<HipGraphDestroy>,
     module_load: HipModuleLoadData,
     module_get_fn: HipModuleGetFunction,
     module_unload: HipModuleUnload,
@@ -233,6 +252,12 @@ fn load_hip_api() -> Result<HipApi, String> {
                     can_access_peer: lib.raw_sym("hipDeviceCanAccessPeer").ok().map(|p| std::mem::transmute(p)),
                     enable_peer_access: lib.raw_sym("hipDeviceEnablePeerAccess").ok().map(|p| std::mem::transmute(p)),
                     memcpy_peer_async: lib.raw_sym("hipMemcpyPeerAsync").ok().map(|p| std::mem::transmute(p)),
+                    stream_begin_capture: lib.raw_sym("hipStreamBeginCapture").ok().map(|p| std::mem::transmute(p)),
+                    stream_end_capture: lib.raw_sym("hipStreamEndCapture").ok().map(|p| std::mem::transmute(p)),
+                    graph_instantiate: lib.raw_sym("hipGraphInstantiate").ok().map(|p| std::mem::transmute(p)),
+                    graph_launch: lib.raw_sym("hipGraphLaunch").ok().map(|p| std::mem::transmute(p)),
+                    graph_exec_destroy: lib.raw_sym("hipGraphExecDestroy").ok().map(|p| std::mem::transmute(p)),
+                    graph_destroy: lib.raw_sym("hipGraphDestroy").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("hipModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("hipModuleGetFunction")?),
                     module_unload: std::mem::transmute(lib.raw_sym("hipModuleUnload")?),
@@ -1601,6 +1626,63 @@ impl StreamGpuDevice for RocmBackend {
             if let Some(sync) = self.api.event_sync {
                 self.set_device_active();
                 unsafe { let _ = sync(ev); }
+            }
+        }
+    }
+    fn supports_graph_capture(&self) -> bool {
+        self.api.stream_begin_capture.is_some()
+            && self.api.stream_end_capture.is_some()
+            && self.api.graph_instantiate.is_some()
+            && self.api.graph_launch.is_some()
+            && self.api.graph_exec_destroy.is_some()
+            && self.api.graph_destroy.is_some()
+    }
+    unsafe fn raw_stream_begin_capture(&self) -> Result<(), String> {
+        let f = self.api.stream_begin_capture.ok_or_else(|| "hipStreamBeginCapture unavailable".to_string())?;
+        self.set_device_active();
+        let rc = f(self.stream, HIP_STREAM_CAPTURE_MODE_RELAXED);
+        if rc != 0 {
+            Err(format!("hipStreamBeginCapture failed: {}", rc))
+        } else {
+            Ok(())
+        }
+    }
+    unsafe fn raw_stream_end_capture_and_instantiate(&self) -> Result<*mut core::ffi::c_void, String> {
+        let end_fn = self.api.stream_end_capture.ok_or_else(|| "hipStreamEndCapture unavailable".to_string())?;
+        let inst_fn = self.api.graph_instantiate.ok_or_else(|| "hipGraphInstantiate unavailable".to_string())?;
+        let destroy_g = self.api.graph_destroy.ok_or_else(|| "hipGraphDestroy unavailable".to_string())?;
+        self.set_device_active();
+        let mut graph: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc_end = end_fn(self.stream, &mut graph);
+        if rc_end != 0 || graph.is_null() {
+            return Err(format!("hipStreamEndCapture failed: {}", rc_end));
+        }
+        let mut exec: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc_inst = inst_fn(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0);
+        let _ = destroy_g(graph);
+        if rc_inst != 0 || exec.is_null() {
+            return Err(format!("hipGraphInstantiate failed: {}", rc_inst));
+        }
+        Ok(exec)
+    }
+    unsafe fn raw_graph_launch(&self, graph_exec: *mut core::ffi::c_void) -> Result<(), String> {
+        if graph_exec.is_null() {
+            return Err("null hip graph_exec".to_string());
+        }
+        let f = self.api.graph_launch.ok_or_else(|| "hipGraphLaunch unavailable".to_string())?;
+        self.set_device_active();
+        let rc = f(graph_exec, self.stream);
+        if rc != 0 {
+            Err(format!("hipGraphLaunch failed: {}", rc))
+        } else {
+            Ok(())
+        }
+    }
+    unsafe fn raw_graph_destroy(&self, graph_exec: *mut core::ffi::c_void) {
+        if !graph_exec.is_null() {
+            if let Some(f) = self.api.graph_exec_destroy {
+                self.set_device_active();
+                let _ = f(graph_exec);
             }
         }
     }

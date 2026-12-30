@@ -77,6 +77,20 @@ type CuMemcpyPeerAsync = unsafe extern "C" fn(
     *const core::ffi::c_void, *mut core::ffi::c_void,
     usize, *mut core::ffi::c_void,
 ) -> i32;
+type CuStreamBeginCapture = unsafe extern "C" fn(*mut core::ffi::c_void, u32) -> i32;
+type CuStreamEndCapture = unsafe extern "C" fn(*mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
+type CuGraphInstantiateWithFlags =
+    unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, u64) -> i32;
+type CuGraphInstantiate = unsafe extern "C" fn(
+    *mut *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut *mut core::ffi::c_void,
+    *mut core::ffi::c_char,
+    usize,
+) -> i32;
+type CuGraphLaunch = unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> i32;
+type CuGraphExecDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+type CuGraphDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type CuModuleGetFunction =
     unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
@@ -110,6 +124,7 @@ const CU_STREAM_NON_BLOCKING: u32 = 0x01;
 const CU_MEMHOSTALLOC_PORTABLE: u32 = 0x01;
 const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
 const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
+const CU_STREAM_CAPTURE_MODE_RELAXED: u32 = 2;
 const CU_DEVICE_ATTRIBUTE_CC_MAJOR: i32 = 75;
 const CU_DEVICE_ATTRIBUTE_CC_MINOR: i32 = 76;
 
@@ -149,6 +164,13 @@ struct CudaApi {
     can_access_peer: Option<CuDeviceCanAccessPeer>,
     ctx_enable_peer: Option<CuCtxEnablePeerAccess>,
     memcpy_peer_async: Option<CuMemcpyPeerAsync>,
+    stream_begin_capture: Option<CuStreamBeginCapture>,
+    stream_end_capture: Option<CuStreamEndCapture>,
+    graph_instantiate_flags: Option<CuGraphInstantiateWithFlags>,
+    graph_instantiate: Option<CuGraphInstantiate>,
+    graph_launch: Option<CuGraphLaunch>,
+    graph_exec_destroy: Option<CuGraphExecDestroy>,
+    graph_destroy: Option<CuGraphDestroy>,
     module_load: CuModuleLoadData,
     module_get_fn: CuModuleGetFunction,
     module_unload: CuModuleUnload,
@@ -263,6 +285,17 @@ fn load_cuda_api() -> Result<CudaApi, String> {
                     can_access_peer: lib.raw_sym("cuDeviceCanAccessPeer").ok().map(|p| std::mem::transmute(p)),
                     ctx_enable_peer: lib.raw_sym("cuCtxEnablePeerAccess").ok().map(|p| std::mem::transmute(p)),
                     memcpy_peer_async: lib.raw_sym("cuMemcpyPeerAsync").ok().map(|p| std::mem::transmute(p)),
+                    stream_begin_capture: sym_v2(&lib, "cuStreamBeginCapture_v2", "cuStreamBeginCapture")
+                        .ok()
+                        .map(|p| std::mem::transmute(p)),
+                    stream_end_capture: lib.raw_sym("cuStreamEndCapture").ok().map(|p| std::mem::transmute(p)),
+                    graph_instantiate_flags: lib.raw_sym("cuGraphInstantiateWithFlags").ok().map(|p| std::mem::transmute(p)),
+                    graph_instantiate: sym_v2(&lib, "cuGraphInstantiate_v2", "cuGraphInstantiate")
+                        .ok()
+                        .map(|p| std::mem::transmute(p)),
+                    graph_launch: lib.raw_sym("cuGraphLaunch").ok().map(|p| std::mem::transmute(p)),
+                    graph_exec_destroy: lib.raw_sym("cuGraphExecDestroy").ok().map(|p| std::mem::transmute(p)),
+                    graph_destroy: lib.raw_sym("cuGraphDestroy").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("cuModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("cuModuleGetFunction")?),
                     module_unload: std::mem::transmute(lib.raw_sym("cuModuleUnload")?),
@@ -1882,6 +1915,78 @@ impl StreamGpuDevice for CudaBackend {
         if let Some(f) = self.api.event_destroy {
             self.ensure_ctx();
             unsafe { let _ = f(ev); }
+        }
+    }
+
+    fn supports_graph_capture(&self) -> bool {
+        self.api.stream_begin_capture.is_some()
+            && self.api.stream_end_capture.is_some()
+            && (self.api.graph_instantiate_flags.is_some() || self.api.graph_instantiate.is_some())
+            && self.api.graph_launch.is_some()
+            && self.api.graph_exec_destroy.is_some()
+            && self.api.graph_destroy.is_some()
+    }
+
+    unsafe fn raw_stream_begin_capture(&self) -> Result<(), String> {
+        let f = self.api.stream_begin_capture.ok_or_else(|| "cuStreamBeginCapture unavailable".to_string())?;
+        self.ensure_ctx();
+        let rc = f(self.stream, CU_STREAM_CAPTURE_MODE_RELAXED);
+        if rc != 0 {
+            Err(format!("cuStreamBeginCapture failed: {}", rc))
+        } else {
+            Ok(())
+        }
+    }
+
+    unsafe fn raw_stream_end_capture_and_instantiate(&self) -> Result<*mut core::ffi::c_void, String> {
+        let end_fn = self.api.stream_end_capture.ok_or_else(|| "cuStreamEndCapture unavailable".to_string())?;
+        let launch_check = self.api.graph_launch;
+        if launch_check.is_none() {
+            return Err("cuGraphLaunch unavailable".to_string());
+        }
+        let destroy_g = self.api.graph_destroy.ok_or_else(|| "cuGraphDestroy unavailable".to_string())?;
+        self.ensure_ctx();
+        let mut graph: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc_end = end_fn(self.stream, &mut graph);
+        if rc_end != 0 || graph.is_null() {
+            return Err(format!("cuStreamEndCapture failed: {}", rc_end));
+        }
+        let mut exec: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc_inst = if let Some(f) = self.api.graph_instantiate_flags {
+            f(&mut exec, graph, 0)
+        } else if let Some(f) = self.api.graph_instantiate {
+            f(&mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+        } else {
+            let _ = destroy_g(graph);
+            return Err("cuGraphInstantiate unavailable".to_string());
+        };
+        let _ = destroy_g(graph);
+        if rc_inst != 0 || exec.is_null() {
+            return Err(format!("cuGraphInstantiate failed: {}", rc_inst));
+        }
+        Ok(exec)
+    }
+
+    unsafe fn raw_graph_launch(&self, graph_exec: *mut core::ffi::c_void) -> Result<(), String> {
+        if graph_exec.is_null() {
+            return Err("null graph_exec".to_string());
+        }
+        let f = self.api.graph_launch.ok_or_else(|| "cuGraphLaunch unavailable".to_string())?;
+        self.ensure_ctx();
+        let rc = f(graph_exec, self.stream);
+        if rc != 0 {
+            Err(format!("cuGraphLaunch failed: {}", rc))
+        } else {
+            Ok(())
+        }
+    }
+
+    unsafe fn raw_graph_destroy(&self, graph_exec: *mut core::ffi::c_void) {
+        if !graph_exec.is_null() {
+            if let Some(f) = self.api.graph_exec_destroy {
+                self.ensure_ctx();
+                let _ = f(graph_exec);
+            }
         }
     }
 }

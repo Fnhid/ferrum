@@ -2004,6 +2004,95 @@ impl Model {
         }
     }
 
+    /// Exact GPU-side slot fork at an arbitrary (possibly non-page-aligned) `exact_tokens`,
+    /// sharing full pages refcounted, copying the tail KV page / SWA ring rows, and mirroring
+    /// all recurrent DeltaNet/PLE/`h_trunk` state in VRAM for lockstep `Best-of-N` decoding.
+    pub fn fork_slot_exact_gpu(&self, dst: usize, src: usize, exact_tokens: usize) -> bool {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.fork_slot_exact_gpu(&devs, dst, src, exact_tokens)
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            dual.fork_slot_exact_gpu(dev0, dev1, dst, src, exact_tokens)
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.fork_slot_exact_gpu(rocm, dst, src, exact_tokens)
+        } else {
+            false
+        }
+    }
+
+    /// Step `K` slots positioned at identical `pos` in a single batched GPU trunk pass so
+    /// model weights are read once instead of `K` times.
+    pub fn forward_multi_slot_lockstep(
+        &self,
+        slots: &mut [&mut Slot],
+        cur_toks: &[u32],
+        logit_mode: LogitMode,
+    ) -> Result<crate::gpu_stream::TrunkBatchOut, String> {
+        let k_cnt = slots.len();
+        if k_cnt == 0 || k_cnt != cur_toks.len() {
+            return Err("invalid lockstep slot/token length".to_string());
+        }
+        let pos = slots[0].n_past;
+        if slots.iter().any(|s| s.n_past != pos || pos >= s.n_ctx) {
+            return Err("lockstep slots must share identical valid n_past".to_string());
+        }
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let mut emb_batch = vec![0.0f32; k_cnt * d];
+        let mut ple_batch = if has_ple { vec![0.0f32; k_cnt * ple_in_dim] } else { Vec::new() };
+        let mut slot_ids = Vec::with_capacity(k_cnt);
+        let mut base_hist = Vec::with_capacity(k_cnt);
+        for (i, sl) in slots.iter_mut().enumerate() {
+            let tok = cur_toks[i];
+            self.embed_row(tok, &mut emb_batch[i * d..(i + 1) * d]);
+            base_hist.push(sl.ple_token_hist.len());
+            sl.ple_token_hist.push(tok);
+            if has_ple {
+                self.gather_ple_row(&sl.ple_token_hist, &mut ple_batch[i * ple_in_dim..(i + 1) * ple_in_dim]);
+            }
+            slot_ids.push(sl.id);
+        }
+        let ppn_ctx = self.ppn_stream.as_ref().zip(self.stream_gpu_list());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+            Some(self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
+            single_ctx.map(|(p, _)| p.lock_decode_step())
+        } else {
+            None
+        };
+        let res = if let Some((ppn, devs)) = ppn_ctx {
+            ppn.forward_multi_slot_lockstep(&devs, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_multi_slot_lockstep(dev0, dev1, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_multi_slot_lockstep(rocm, &self.cfg, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        drop(step_guard);
+        drop(_dual_guard);
+        match res {
+            Ok(out) => {
+                for (i, sl) in slots.iter_mut().enumerate() {
+                    sl.tokens.push(cur_toks[i]);
+                    sl.n_past = pos + 1;
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                for (i, sl) in slots.iter_mut().enumerate() {
+                    sl.ple_token_hist.truncate(base_hist[i]);
+                }
+                Err(e)
+            }
+        }
+    }
+
     pub fn notify_slot_released(&self, slot_id: usize) {
         if let Some(ppn) = &self.ppn_stream {
             ppn.on_slot_released(slot_id);
@@ -2081,11 +2170,11 @@ impl Model {
             let mut r_embs = Vec::new();
             let mut r_h_idx = Vec::new();
             let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
-            for (bi, (rtok, _rh, _rpos)) in slot.pending_mtp_refresh.iter().enumerate() {
+            for &(rtok, rh_idx, _rpos) in &slot.pending_mtp_refresh {
                 let mut re = vec![0.0f32; d];
-                self.embed_row(*rtok, &mut re);
+                self.embed_row(rtok, &mut re);
                 r_embs.extend_from_slice(&re);
-                r_h_idx.push(bi);
+                r_h_idx.push(rh_idx);
             }
             slot.pending_mtp_refresh.clear();
             let _ = if let Some((ppn, devs)) = ppn_ctx {
@@ -2397,11 +2486,19 @@ impl Model {
                 let mtp_kv_ms: f64;
                 let trunk_out = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
                     let _dg = if snap0_b >= 0 { Some(self.dual_step_mu.lock().unwrap()) } else { None };
-                    let res = ppn.forward_trunk_batch(
-                        &devs, slot.id, pos0, chunk,
-                        &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
-                        logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
-                    );
+                    let res = if chunk >= 128 && !do_dflash_chunk {
+                        ppn.forward_prefill_pipelined(
+                            &devs, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    } else {
+                        ppn.forward_trunk_batch(
+                            &devs, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    };
                     let out = match res {
                         Ok(o) => o,
                         Err(e) => {
@@ -2438,11 +2535,19 @@ impl Model {
                     } else {
                         None
                     };
-                    let res = dual.forward_trunk_batch(
-                        dev0, dev1, slot.id, pos0, chunk,
-                        &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
-                        logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
-                    );
+                    let res = if chunk >= 128 && !do_dflash_chunk {
+                        dual.forward_prefill_pipelined(
+                            dev0, dev1, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    } else {
+                        dual.forward_trunk_batch(
+                            dev0, dev1, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    };
                     let out = match res {
                         Ok(o) => o,
                         Err(e) => {
@@ -2677,11 +2782,11 @@ impl Model {
             let mut r_embs = Vec::new();
             let mut r_h_idx = Vec::new();
             let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
-            for (bi, (rtok, _rh, _rpos)) in slot.pending_mtp_refresh.iter().enumerate() {
+            for &(rtok, rh_idx, _rpos) in &slot.pending_mtp_refresh {
                 let mut re = vec![0.0f32; d];
-                self.embed_row(*rtok, &mut re);
+                self.embed_row(rtok, &mut re);
                 r_embs.extend_from_slice(&re);
-                r_h_idx.push(bi);
+                r_h_idx.push(rh_idx);
             }
             slot.pending_mtp_refresh.clear();
             (r_embs, r_h_idx, r_pos0)
@@ -2692,9 +2797,9 @@ impl Model {
         slot.ple_token_hist.push(cur_tok);
         let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
         let ple_hist_for_overlap = &slot.ple_token_hist;
-        let (mut drafts, mtp_d1_margin, mtp_d2_margin) = if eff_draft > 0 {
+        let (mut drafts, mtp_d1_margin, mtp_d2_margin, d1_runner_up) = if eff_draft > 0 {
             let draft_res = if let Some((ppn, devs)) = ppn_ctx {
-                ppn.mtp_refresh_and_draft(
+                ppn.mtp_refresh_and_draft_with_runner_up(
                     devs, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
                     &cur_emb, pos - 1, eff_draft,
@@ -2705,7 +2810,7 @@ impl Model {
                     },
                 )
             } else if let Some((dual, (dev0, dev1))) = dual_ctx {
-                dual.mtp_refresh_and_draft(
+                dual.mtp_refresh_and_draft_with_runner_up(
                     dev0, dev1, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
                     &cur_emb, pos - 1, eff_draft,
@@ -2716,7 +2821,7 @@ impl Model {
                     },
                 )
             } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
-                sg.mtp_refresh_and_draft(
+                sg.mtp_refresh_and_draft_with_runner_up(
                     rocm, &self.cfg, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
                     &cur_emb, pos - 1, eff_draft,
@@ -2728,10 +2833,10 @@ impl Model {
                     },
                 )
             } else {
-                Ok((Vec::new(), 0.0, 0.0))
+                Ok((Vec::new(), 0.0, 0.0, None))
             };
-            let (mut ds, d1_margin, d2_margin) = match draft_res {
-                Ok(triple) => triple,
+            let (mut ds, d1_margin, d2_margin, d1_id2) = match draft_res {
+                Ok(quad) => quad,
                 Err(e) => {
                     drop(step_guard);
                     drop(_dual_guard);
@@ -2766,17 +2871,32 @@ impl Model {
                     ds.truncate(2);
                 }
             }
-            (ds, d1_margin, d2_margin)
+            (ds, d1_margin, d2_margin, d1_id2)
         } else {
             if has_ple {
                 self.gather_ple_row(ple_hist_for_overlap, &mut cur_ple);
             }
-            (Vec::new(), 0.0, 0.0)
+            (Vec::new(), 0.0, 0.0, None)
         };
         let _ = &mut drafts;
 
-        // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)]!
-        let b_cnt = 1 + drafts.len();
+        // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)] or Y-Tree B=4
+        //    [0: cur_tok, 1: d1_a, 2: d2_aa, 3: d1_b]!
+        let is_greedy = params.temperature <= 1e-5;
+        let ytree_d1_b = if is_greedy
+            && crate::gpu_stream::mtp_tree_enabled()
+            && max_draft >= 3
+            && self.cfg.arch.is_qwen4()
+            && drafts.len() == 2
+            && pos + 4 <= slot.n_ctx
+            && (0.05..=2.40).contains(&mtp_d1_margin)
+        {
+            d1_runner_up.filter(|&id| id != drafts[0] && (id as usize) < self.cfg.vocab_size)
+        } else {
+            None
+        };
+        let use_ytree = ytree_d1_b.is_some();
+        let b_cnt = if use_ytree { 4 } else { 1 + drafts.len() };
         let mut emb_batch = vec![0.0f32; b_cnt * d];
         emb_batch[..d].copy_from_slice(&cur_emb);
         for (i, &dt) in drafts.iter().enumerate() {
@@ -2792,6 +2912,14 @@ impl Model {
                 self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[(i + 1) * ple_in_dim..(i + 2) * ple_in_dim]);
             }
         }
+        if let Some(d1_b) = ytree_d1_b {
+            self.embed_row(d1_b, &mut emb_batch[3 * d..4 * d]);
+            slot.ple_token_hist.truncate(base_hist_len + 1);
+            slot.ple_token_hist.push(d1_b);
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[3 * ple_in_dim..4 * ple_in_dim]);
+            }
+        }
         let (snap0_b, snap1_b) = if b_cnt >= 3 {
             (0, 1)
         } else if b_cnt == 2 {
@@ -2799,7 +2927,8 @@ impl Model {
         } else {
             (-1, -1)
         };
-        let is_greedy = params.temperature <= 1e-5;
+        let tree_depths = if use_ytree { 0x1210u64 } else { 0u64 };
+        let tree_anc = if use_ytree { 0x010fu64 } else { 0u64 };
         let logit_mode = if is_greedy {
             LogitMode::Argmax
         } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
@@ -2808,22 +2937,25 @@ impl Model {
             LogitMode::Full
         };
         let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
-            ppn.forward_trunk_batch(
+            ppn.forward_trunk_batch_tree(
                 devs, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
                 logit_mode, false, b_cnt >= 2, true,
+                tree_depths, tree_anc,
             )
         } else if let Some((dual, (dev0, dev1))) = dual_ctx {
-            dual.forward_trunk_batch(
+            dual.forward_trunk_batch_tree(
                 dev0, dev1, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
                 logit_mode, false, b_cnt >= 2, true,
+                tree_depths, tree_anc,
             )
         } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
-            sg.forward_trunk_batch(
+            sg.forward_trunk_batch_tree(
                 rocm, &self.cfg, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
                 logit_mode, false, b_cnt >= 2, true,
+                tree_depths, tree_anc,
             )
         } else {
             Err("gpu_stream unavailable".to_string())
@@ -2851,15 +2983,74 @@ impl Model {
                 sg.set_last_h_from_batch(rocm, slot.id, batch_idx);
             }
         };
+        let compact_branch_b = || {
+            if let Some((ppn, devs)) = ppn_ctx {
+                ppn.set_last_h_from_batch(devs, slot.id, 3);
+                ppn.compact_tree_kv_and_taps(devs, slot.id, pos, &[0, 3]);
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.set_last_h_from_batch(dev0, dev1, slot.id, 3);
+                dual.compact_tree_kv_and_taps(dev0, dev1, slot.id, pos, &[0, 3]);
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.set_last_h_from_batch(rocm, slot.id, 3);
+                sg.compact_tree_kv_and_taps(rocm, slot.id, pos, &[0, 3]);
+            }
+        };
 
-        // 3. Verify drafts sequentially (exact argmax if greedy, 1-sync on-GPU Top-K or full-vocab
-        //    lossless Leviathan sampling if temp > 0) and rollback GPU snap on mismatch!
+        // 3. Verify drafts sequentially (or 4-case Y-Tree greedy verify with Branch-B rescue!)
         let draft_proposed = drafts.len();
         let mut accepted = 0usize;
         let mut out_toks = Vec::with_capacity(b_cnt);
         let mut keep_b = 1usize;
         let mut hit_stop_spec = false;
-        if is_greedy {
+        if let Some(d1_b) = ytree_d1_b {
+            let argmax_ids = &trunk_out.argmax_ids;
+            let d1_a = drafts[0];
+            let d2_aa = drafts[1];
+            if argmax_ids[0] == d1_a {
+                accepted = 1;
+                out_toks.push(d1_a);
+                if self.should_stop_spec_after(params, d1_a) {
+                    rollback_to(0, 0);
+                    hit_stop_spec = true;
+                } else {
+                    slot.pending_mtp_refresh.push((d1_a, 0, pos));
+                    keep_b = 2;
+                    if argmax_ids[1] == d2_aa {
+                        accepted = 2;
+                        out_toks.push(d2_aa);
+                        if self.should_stop_spec_after(params, d2_aa) {
+                            rollback_to(1, 1);
+                            hit_stop_spec = true;
+                        } else {
+                            slot.pending_mtp_refresh.push((d2_aa, 1, pos + 1));
+                            keep_b = 3;
+                            // Live recurrent state was overwritten by b=3 (`[0, 3]`); restore snap_bufs[2] (`[0, 1, 2]`).
+                            rollback_to(2, 2);
+                            out_toks.push(argmax_ids[2]);
+                        }
+                    } else {
+                        out_toks.push(argmax_ids[1]);
+                        rollback_to(1, 1);
+                    }
+                }
+            } else if argmax_ids[0] == d1_b {
+                accepted = 1;
+                out_toks.push(d1_b);
+                if self.should_stop_spec_after(params, d1_b) {
+                    rollback_to(0, 0);
+                    hit_stop_spec = true;
+                } else {
+                    slot.pending_mtp_refresh.push((d1_b, 0, pos));
+                    keep_b = 2;
+                    compact_branch_b();
+                    out_toks.push(argmax_ids[3]);
+                }
+            } else {
+                out_toks.push(argmax_ids[0]);
+                rollback_to(0, 0);
+            }
+            let _ = hit_stop_spec;
+        } else if is_greedy {
             let argmax_ids = &trunk_out.argmax_ids;
             let mut di = 0usize;
             while di < drafts.len() {
@@ -2873,7 +3064,7 @@ impl Model {
                         hit_stop_spec = true;
                         break;
                     }
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
                     keep_b = di + 2;
                     di += 1;
                 } else {
@@ -2902,7 +3093,7 @@ impl Model {
                         hit_stop_spec = true;
                         break;
                     }
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
                     keep_b = di + 2;
                     di += 1;
                 } else {
@@ -2952,7 +3143,7 @@ impl Model {
                     if rp_active {
                         tmp_hist.push(tok);
                     }
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
                     keep_b = di + 2;
                     di += 1;
                 } else {
@@ -3001,10 +3192,10 @@ impl Model {
         }
 
         slot.tokens.push(cur_tok);
-        for i in 0..(keep_b - 1) {
-            slot.tokens.push(drafts[i]);
-        }
-        slot.ple_token_hist.truncate(base_hist_len + keep_b);
+        slot.tokens.extend_from_slice(&out_toks[..keep_b - 1]);
+        slot.ple_token_hist.truncate(base_hist_len);
+        slot.ple_token_hist.push(cur_tok);
+        slot.ple_token_hist.extend_from_slice(&out_toks[..keep_b - 1]);
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))
     }
