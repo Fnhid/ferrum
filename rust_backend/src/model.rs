@@ -172,6 +172,8 @@ pub struct LoadOptions {
     pub draft_model_path: Option<std::path::PathBuf>,
     pub mtp_patch_path: Option<std::path::PathBuf>,
     pub lora_adapters: Vec<crate::lora::LoraSpec>,
+    pub output_lang: String,
+    pub output_lang_strict: bool,
     pub vram_reserve_mb: u64,
     pub preserve_thinking: bool,
 }
@@ -195,6 +197,8 @@ impl Default for LoadOptions {
             draft_model_path: None,
             mtp_patch_path: None,
             lora_adapters: Vec::new(),
+            output_lang: "off".to_string(),
+            output_lang_strict: false,
             vram_reserve_mb: 512,
             preserve_thinking: true,
         }
@@ -910,6 +914,7 @@ pub struct Model {
     pub gguf: Arc<GgufModelFile>,
     pub cfg: ModelConfig,
     pub tok: Tokenizer,
+    pub vocab_lang: crate::lang_guard::VocabLangTable,
     pub engine: HybridEngine,
     pub opts: LoadOptions,
     pub model_alias: String,
@@ -1031,6 +1036,21 @@ impl Model {
         }
         let tok = Tokenizer::from_gguf(&gguf_raw);
         let cfg = ModelConfig::from_gguf(&gguf_raw, tok.vocab_size());
+        let vocab_lang = crate::lang_guard::VocabLangTable::build(&tok, cfg.vocab_size);
+        if opts.output_lang == "off" {
+            if let Ok(ol) = std::env::var("FERRUM_OUTPUT_LANG") {
+                if !ol.trim().is_empty() {
+                    opts.output_lang = ol.trim().to_string();
+                }
+            }
+        }
+        if !opts.output_lang_strict {
+            if let Ok(os) = std::env::var("FERRUM_OUTPUT_LANG_STRICT") {
+                if matches!(os.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
+                    opts.output_lang_strict = true;
+                }
+            }
+        }
         let mut lora_specs = opts.lora_adapters.clone();
         if lora_specs.is_empty() {
             if let Ok(env_l) = std::env::var("FERRUM_LORA") {
@@ -1240,6 +1260,19 @@ impl Model {
             }
         }
 
+        // Always cache small 1D norms/biases/scalars (and 2D conv1d weights) as f32 even when
+        // GPU stream plans are active so CPU-side helpers (collapse_hc_to_final_x, MTP extract)
+        // never miss norm weights.
+        for (name, ti) in &gguf.tensors {
+            let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
+                || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
+            if is_cached_f32 {
+                let mut v = vec![0.0f32; ti.n_elements()];
+                dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
+                f32_cache.insert(name.clone(), v);
+            }
+        }
+
         if gpu_stream.is_none() && dual_stream.is_none() && ppn_stream.is_none() {
             let vram_budget = engine.total_gpu_vram_free(reserve);
 
@@ -1252,13 +1285,15 @@ impl Model {
 
             for (_tier, _lidx, name) in names {
                 let ti = &gguf.tensors[&name];
-                // Cache small 1D norms/biases/scalars AND 2D conv1d weights directly as f32.
+                // Small 1D norms/biases/scalars and 2D conv1d weights were cached above.
                 let is_cached_f32 = (ti.dims.len() == 1 && ti.n_elements() <= 65536)
                     || (name.ends_with("conv1d.weight") && ti.n_elements() <= 131072);
                 if is_cached_f32 {
-                    let mut v = vec![0.0f32; ti.n_elements()];
-                    dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
-                    f32_cache.insert(name.clone(), v);
+                    if !f32_cache.contains_key(&name) {
+                        let mut v = vec![0.0f32; ti.n_elements()];
+                        dequantize_row(ti.qtype, gguf.tensor_bytes(ti), &mut v);
+                        f32_cache.insert(name.clone(), v);
+                    }
                     cpu_bytes_resident += ti.byte_len as u64;
                     n_cpu_tensors += 1;
                     continue;
@@ -1381,6 +1416,7 @@ impl Model {
             gguf,
             cfg,
             tok,
+            vocab_lang,
             engine,
             opts,
             model_alias,
@@ -1565,6 +1601,18 @@ impl Model {
 
     pub fn expert_residency_stats(&self) -> Option<crate::gpu_stream::ExpertResidencyStats> {
         self.gpu_stream.as_ref().and_then(|p| p.expert_residency_stats())
+    }
+
+    pub fn rebalance_expert_residency(
+        &self,
+        max_swaps: usize,
+        min_drift_pct: f64,
+    ) -> Result<crate::gpu_stream::ExpertRebalanceReport, String> {
+        if let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) {
+            plan.rebalance_expert_residency(dev, &self.gguf, max_swaps, min_drift_pct)
+        } else {
+            Ok(crate::gpu_stream::ExpertRebalanceReport::default())
+        }
     }
 
     pub fn flush_expert_hist(&self) {
@@ -1956,6 +2004,95 @@ impl Model {
         }
     }
 
+    /// Exact GPU-side slot fork at an arbitrary (possibly non-page-aligned) `exact_tokens`,
+    /// sharing full pages refcounted, copying the tail KV page / SWA ring rows, and mirroring
+    /// all recurrent DeltaNet/PLE/`h_trunk` state in VRAM for lockstep `Best-of-N` decoding.
+    pub fn fork_slot_exact_gpu(&self, dst: usize, src: usize, exact_tokens: usize) -> bool {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.fork_slot_exact_gpu(&devs, dst, src, exact_tokens)
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            dual.fork_slot_exact_gpu(dev0, dev1, dst, src, exact_tokens)
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.fork_slot_exact_gpu(rocm, dst, src, exact_tokens)
+        } else {
+            false
+        }
+    }
+
+    /// Step `K` slots positioned at identical `pos` in a single batched GPU trunk pass so
+    /// model weights are read once instead of `K` times.
+    pub fn forward_multi_slot_lockstep(
+        &self,
+        slots: &mut [&mut Slot],
+        cur_toks: &[u32],
+        logit_mode: LogitMode,
+    ) -> Result<crate::gpu_stream::TrunkBatchOut, String> {
+        let k_cnt = slots.len();
+        if k_cnt == 0 || k_cnt != cur_toks.len() {
+            return Err("invalid lockstep slot/token length".to_string());
+        }
+        let pos = slots[0].n_past;
+        if slots.iter().any(|s| s.n_past != pos || pos >= s.n_ctx) {
+            return Err("lockstep slots must share identical valid n_past".to_string());
+        }
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let mut emb_batch = vec![0.0f32; k_cnt * d];
+        let mut ple_batch = if has_ple { vec![0.0f32; k_cnt * ple_in_dim] } else { Vec::new() };
+        let mut slot_ids = Vec::with_capacity(k_cnt);
+        let mut base_hist = Vec::with_capacity(k_cnt);
+        for (i, sl) in slots.iter_mut().enumerate() {
+            let tok = cur_toks[i];
+            self.embed_row(tok, &mut emb_batch[i * d..(i + 1) * d]);
+            base_hist.push(sl.ple_token_hist.len());
+            sl.ple_token_hist.push(tok);
+            if has_ple {
+                self.gather_ple_row(&sl.ple_token_hist, &mut ple_batch[i * ple_in_dim..(i + 1) * ple_in_dim]);
+            }
+            slot_ids.push(sl.id);
+        }
+        let ppn_ctx = self.ppn_stream.as_ref().zip(self.stream_gpu_list());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+            Some(self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
+            single_ctx.map(|(p, _)| p.lock_decode_step())
+        } else {
+            None
+        };
+        let res = if let Some((ppn, devs)) = ppn_ctx {
+            ppn.forward_multi_slot_lockstep(&devs, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_multi_slot_lockstep(dev0, dev1, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_multi_slot_lockstep(rocm, &self.cfg, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        drop(step_guard);
+        drop(_dual_guard);
+        match res {
+            Ok(out) => {
+                for (i, sl) in slots.iter_mut().enumerate() {
+                    sl.tokens.push(cur_toks[i]);
+                    sl.n_past = pos + 1;
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                for (i, sl) in slots.iter_mut().enumerate() {
+                    sl.ple_token_hist.truncate(base_hist[i]);
+                }
+                Err(e)
+            }
+        }
+    }
+
     pub fn notify_slot_released(&self, slot_id: usize) {
         if let Some(ppn) = &self.ppn_stream {
             ppn.on_slot_released(slot_id);
@@ -1963,6 +2100,144 @@ impl Model {
             dual.on_slot_released(slot_id);
         } else if let Some(plan) = &self.gpu_stream {
             plan.on_slot_released(slot_id);
+        }
+    }
+
+    pub fn set_slot_vocab_mask(&self, slot_id: usize, bits: Option<&[u32]>) {
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.set_slot_vocab_mask(&devs, slot_id, bits);
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            dual.set_slot_vocab_mask(dev0, dev1, slot_id, bits);
+        } else if let (Some(plan), Some(rocm)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.set_slot_vocab_mask(rocm, slot_id, bits);
+        }
+    }
+
+    #[inline]
+    fn should_stop_spec_after(&self, params: &crate::sampler::SamplingParams, tok: u32) -> bool {
+        params.stop_spec_after_tok == Some(tok)
+            || (params.stop_spec_on_partial_utf8 && self.vocab_lang.has_trailing_utf8(tok))
+    }
+
+    /// Evaluate a single token at `slot.n_past` with GPU vocab masking temporarily disabled,
+    /// keeping `blk.40` MTP KV and `DFlash2` SWA KV contiguous across the 1-token CPU-masked
+    /// UTF-8 continuation step, then restore `vocab_mask_active = restore_mask_active`.
+    pub fn forward_single_unmasked_with_spec_refresh(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        want_mtp: bool,
+        want_dflash: bool,
+        restore_mask_active: bool,
+    ) -> Vec<f32> {
+        let ppn_devs = self.stream_gpu_list();
+        let ppn_ctx = self.ppn_stream.as_ref().zip(ppn_devs.as_deref());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        let pos = slot.n_past;
+        if ppn_ctx.is_none() && dual_ctx.is_none() && single_ctx.is_none() {
+            self.set_slot_vocab_mask_active(slot.id, false);
+            let lg = self.forward_token(slot, cur_tok, pos);
+            slot.tokens.push(cur_tok);
+            slot.n_past = pos + 1;
+            self.set_slot_vocab_mask_active(slot.id, restore_mask_active);
+            return lg;
+        }
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let mut cur_emb = vec![0.0f32; d];
+        self.embed_row(cur_tok, &mut cur_emb);
+        slot.ple_token_hist.push(cur_tok);
+        let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+        if has_ple {
+            self.gather_ple_row(&slot.ple_token_hist, &mut cur_ple);
+        }
+
+        let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+            Some(self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
+            single_ctx.map(|(p, _)| p.lock_decode_step())
+        } else {
+            None
+        };
+        self.set_slot_vocab_mask_active(slot.id, false);
+
+        if want_mtp && pos > 0 {
+            let mut r_embs = Vec::new();
+            let mut r_h_idx = Vec::new();
+            let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
+            for &(rtok, rh_idx, _rpos) in &slot.pending_mtp_refresh {
+                let mut re = vec![0.0f32; d];
+                self.embed_row(rtok, &mut re);
+                r_embs.extend_from_slice(&re);
+                r_h_idx.push(rh_idx);
+            }
+            slot.pending_mtp_refresh.clear();
+            let _ = if let Some((ppn, devs)) = ppn_ctx {
+                ppn.mtp_refresh_and_draft(devs, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.mtp_refresh_and_draft(dev0, dev1, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.mtp_refresh_and_draft(rocm, &self.cfg, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else {
+                Ok((Vec::new(), 0.0, 0.0))
+            };
+        } else {
+            slot.pending_mtp_refresh.clear();
+        }
+
+        let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
+            ppn.forward_trunk_batch(
+                devs, slot.id, pos, 1, &cur_emb, &cur_ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            )
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch(
+                dev0, dev1, slot.id, pos, 1, &cur_emb, &cur_ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            )
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch(
+                rocm, &self.cfg, slot.id, pos, 1, &cur_emb, &cur_ple,
+                -1, -1, false, LogitMode::Full, true, false, true,
+            )
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        let logits = match trunk_res {
+            Ok(out) => {
+                if want_dflash {
+                    if let Some(df) = &self.dflash {
+                        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                        let _ = df.inject_kv(single_ctx, t_dual, slot.id, pos, 1);
+                    }
+                }
+                slot.tokens.push(cur_tok);
+                slot.n_past = pos + 1;
+                out.logits
+            }
+            Err(_) => {
+                slot.ple_token_hist.pop();
+                vec![0.0f32; self.cfg.vocab_size]
+            }
+        };
+        self.set_slot_vocab_mask_active(slot.id, restore_mask_active);
+        drop(step_guard);
+        drop(_dual_guard);
+        logits
+    }
+
+    pub fn set_slot_vocab_mask_active(&self, slot_id: usize, active: bool) {
+        if let Some(ppn) = &self.ppn_stream {
+            ppn.set_slot_vocab_mask_active(slot_id, active);
+        } else if let Some(dual) = &self.dual_stream {
+            dual.set_slot_vocab_mask_active(slot_id, active);
+        } else if let Some(plan) = &self.gpu_stream {
+            plan.set_slot_vocab_mask_active(slot_id, active);
         }
     }
 
@@ -2211,11 +2486,19 @@ impl Model {
                 let mtp_kv_ms: f64;
                 let trunk_out = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
                     let _dg = if snap0_b >= 0 { Some(self.dual_step_mu.lock().unwrap()) } else { None };
-                    let res = ppn.forward_trunk_batch(
-                        &devs, slot.id, pos0, chunk,
-                        &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
-                        logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
-                    );
+                    let res = if chunk >= 128 && !do_dflash_chunk {
+                        ppn.forward_prefill_pipelined(
+                            &devs, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    } else {
+                        ppn.forward_trunk_batch(
+                            &devs, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    };
                     let out = match res {
                         Ok(o) => o,
                         Err(e) => {
@@ -2252,11 +2535,19 @@ impl Model {
                     } else {
                         None
                     };
-                    let res = dual.forward_trunk_batch(
-                        dev0, dev1, slot.id, pos0, chunk,
-                        &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
-                        logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
-                    );
+                    let res = if chunk >= 128 && !do_dflash_chunk {
+                        dual.forward_prefill_pipelined(
+                            dev0, dev1, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    } else {
+                        dual.forward_trunk_batch(
+                            dev0, dev1, slot.id, pos0, chunk,
+                            &emb_batch, &ple_batch, snap0_b, -1, snap0_b >= 0,
+                            logit_mode, true, do_mtp_chunk, is_last || snap0_b >= 0,
+                        )
+                    };
                     let out = match res {
                         Ok(o) => o,
                         Err(e) => {
@@ -2491,11 +2782,11 @@ impl Model {
             let mut r_embs = Vec::new();
             let mut r_h_idx = Vec::new();
             let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
-            for (bi, (rtok, _rh, _rpos)) in slot.pending_mtp_refresh.iter().enumerate() {
+            for &(rtok, rh_idx, _rpos) in &slot.pending_mtp_refresh {
                 let mut re = vec![0.0f32; d];
-                self.embed_row(*rtok, &mut re);
+                self.embed_row(rtok, &mut re);
                 r_embs.extend_from_slice(&re);
-                r_h_idx.push(bi);
+                r_h_idx.push(rh_idx);
             }
             slot.pending_mtp_refresh.clear();
             (r_embs, r_h_idx, r_pos0)
@@ -2506,9 +2797,9 @@ impl Model {
         slot.ple_token_hist.push(cur_tok);
         let mut cur_ple = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
         let ple_hist_for_overlap = &slot.ple_token_hist;
-        let (mut drafts, mtp_d1_margin, mtp_d2_margin) = if eff_draft > 0 {
+        let (mut drafts, mtp_d1_margin, mtp_d2_margin, d1_runner_up) = if eff_draft > 0 {
             let draft_res = if let Some((ppn, devs)) = ppn_ctx {
-                ppn.mtp_refresh_and_draft(
+                ppn.mtp_refresh_and_draft_with_runner_up(
                     devs, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
                     &cur_emb, pos - 1, eff_draft,
@@ -2519,7 +2810,7 @@ impl Model {
                     },
                 )
             } else if let Some((dual, (dev0, dev1))) = dual_ctx {
-                dual.mtp_refresh_and_draft(
+                dual.mtp_refresh_and_draft_with_runner_up(
                     dev0, dev1, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
                     &cur_emb, pos - 1, eff_draft,
@@ -2530,7 +2821,7 @@ impl Model {
                     },
                 )
             } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
-                sg.mtp_refresh_and_draft(
+                sg.mtp_refresh_and_draft_with_runner_up(
                     rocm, &self.cfg, slot.id,
                     &r_embs, &r_h_idx, r_pos0,
                     &cur_emb, pos - 1, eff_draft,
@@ -2542,10 +2833,10 @@ impl Model {
                     },
                 )
             } else {
-                Ok((Vec::new(), 0.0, 0.0))
+                Ok((Vec::new(), 0.0, 0.0, None))
             };
-            let (mut ds, d1_margin, d2_margin) = match draft_res {
-                Ok(triple) => triple,
+            let (mut ds, d1_margin, d2_margin, d1_id2) = match draft_res {
+                Ok(quad) => quad,
                 Err(e) => {
                     drop(step_guard);
                     drop(_dual_guard);
@@ -2580,17 +2871,47 @@ impl Model {
                     ds.truncate(2);
                 }
             }
-            (ds, d1_margin, d2_margin)
+            (ds, d1_margin, d2_margin, d1_id2)
         } else {
             if has_ple {
                 self.gather_ple_row(ple_hist_for_overlap, &mut cur_ple);
             }
-            (Vec::new(), 0.0, 0.0)
+            (Vec::new(), 0.0, 0.0, None)
         };
         let _ = &mut drafts;
 
-        // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)]!
-        let b_cnt = 1 + drafts.len();
+        // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)] or Y-Tree B=4
+        //    [0: cur_tok, 1: d1_a, 2: d2_aa, 3: d1_b]!
+        let is_greedy = params.temperature <= 1e-5;
+        let has_snap2 = if let Some((ppn, _)) = ppn_ctx {
+            ppn.can_draft3()
+        } else if let Some((dual, _)) = dual_ctx {
+            dual.can_draft3()
+        } else if let Some((plan, _)) = single_ctx {
+            plan.can_draft3()
+        } else {
+            false
+        };
+        let ytree_max_margin = std::env::var("FERRUM_MTP_YTREE_MAX_MARGIN")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.05)
+            .unwrap_or(2.40);
+        let ytree_d1_b = if is_greedy
+            && crate::gpu_stream::mtp_tree_enabled()
+            && max_draft >= 3
+            && has_snap2
+            && self.cfg.arch.is_qwen4()
+            && drafts.len() == 2
+            && pos + 4 <= slot.n_ctx
+            && (0.05..=ytree_max_margin).contains(&mtp_d1_margin)
+        {
+            d1_runner_up.filter(|&id| id != drafts[0] && (id as usize) < self.cfg.vocab_size)
+        } else {
+            None
+        };
+        let use_ytree = ytree_d1_b.is_some();
+        let b_cnt = if use_ytree { 4 } else { 1 + drafts.len() };
         let mut emb_batch = vec![0.0f32; b_cnt * d];
         emb_batch[..d].copy_from_slice(&cur_emb);
         for (i, &dt) in drafts.iter().enumerate() {
@@ -2606,6 +2927,14 @@ impl Model {
                 self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[(i + 1) * ple_in_dim..(i + 2) * ple_in_dim]);
             }
         }
+        if let Some(d1_b) = ytree_d1_b {
+            self.embed_row(d1_b, &mut emb_batch[3 * d..4 * d]);
+            slot.ple_token_hist.truncate(base_hist_len + 1);
+            slot.ple_token_hist.push(d1_b);
+            if has_ple {
+                self.gather_ple_row(&slot.ple_token_hist, &mut ple_batch[3 * ple_in_dim..4 * ple_in_dim]);
+            }
+        }
         let (snap0_b, snap1_b) = if b_cnt >= 3 {
             (0, 1)
         } else if b_cnt == 2 {
@@ -2613,7 +2942,8 @@ impl Model {
         } else {
             (-1, -1)
         };
-        let is_greedy = params.temperature <= 1e-5;
+        let tree_depths = if use_ytree { 0x1210u64 } else { 0u64 };
+        let tree_anc = if use_ytree { 0x010fu64 } else { 0u64 };
         let logit_mode = if is_greedy {
             LogitMode::Argmax
         } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
@@ -2622,22 +2952,25 @@ impl Model {
             LogitMode::Full
         };
         let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
-            ppn.forward_trunk_batch(
+            ppn.forward_trunk_batch_tree(
                 devs, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
                 logit_mode, false, b_cnt >= 2, true,
+                tree_depths, tree_anc,
             )
         } else if let Some((dual, (dev0, dev1))) = dual_ctx {
-            dual.forward_trunk_batch(
+            dual.forward_trunk_batch_tree(
                 dev0, dev1, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
                 logit_mode, false, b_cnt >= 2, true,
+                tree_depths, tree_anc,
             )
         } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
-            sg.forward_trunk_batch(
+            sg.forward_trunk_batch_tree(
                 rocm, &self.cfg, slot.id, pos, b_cnt,
                 &emb_batch, &ple_batch, snap0_b, snap1_b, false,
                 logit_mode, false, b_cnt >= 2, true,
+                tree_depths, tree_anc,
             )
         } else {
             Err("gpu_stream unavailable".to_string())
@@ -2665,21 +2998,88 @@ impl Model {
                 sg.set_last_h_from_batch(rocm, slot.id, batch_idx);
             }
         };
+        let compact_branch_b = || {
+            if let Some((ppn, devs)) = ppn_ctx {
+                ppn.set_last_h_from_batch(devs, slot.id, 3);
+                ppn.compact_tree_kv_and_taps(devs, slot.id, pos, &[0, 3]);
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.set_last_h_from_batch(dev0, dev1, slot.id, 3);
+                dual.compact_tree_kv_and_taps(dev0, dev1, slot.id, pos, &[0, 3]);
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.set_last_h_from_batch(rocm, slot.id, 3);
+                sg.compact_tree_kv_and_taps(rocm, slot.id, pos, &[0, 3]);
+            }
+        };
 
-        // 3. Verify drafts sequentially (exact argmax if greedy, 1-sync on-GPU Top-K or full-vocab
-        //    lossless Leviathan sampling if temp > 0) and rollback GPU snap on mismatch!
+        // 3. Verify drafts sequentially (or 4-case Y-Tree greedy verify with Branch-B rescue!)
         let draft_proposed = drafts.len();
         let mut accepted = 0usize;
         let mut out_toks = Vec::with_capacity(b_cnt);
         let mut keep_b = 1usize;
-        if is_greedy {
+        let mut hit_stop_spec = false;
+        if let Some(d1_b) = ytree_d1_b {
+            let argmax_ids = &trunk_out.argmax_ids;
+            let d1_a = drafts[0];
+            let d2_aa = drafts[1];
+            if argmax_ids[0] == d1_a {
+                accepted = 1;
+                out_toks.push(d1_a);
+                if self.should_stop_spec_after(params, d1_a) {
+                    rollback_to(0, 0);
+                    hit_stop_spec = true;
+                } else {
+                    slot.pending_mtp_refresh.push((d1_a, 0, pos));
+                    keep_b = 2;
+                    if argmax_ids[1] == d2_aa {
+                        accepted = 2;
+                        out_toks.push(d2_aa);
+                        if self.should_stop_spec_after(params, d2_aa) {
+                            rollback_to(1, 1);
+                            hit_stop_spec = true;
+                        } else {
+                            slot.pending_mtp_refresh.push((d2_aa, 1, pos + 1));
+                            keep_b = 3;
+                            // Live recurrent state was overwritten by b=3 (`[0, 3]`); restore snap_bufs[2] (`[0, 1, 2]`).
+                            rollback_to(2, 2);
+                            out_toks.push(argmax_ids[2]);
+                        }
+                    } else {
+                        out_toks.push(argmax_ids[1]);
+                        rollback_to(1, 1);
+                    }
+                }
+            } else if argmax_ids[0] == d1_b {
+                accepted = 1;
+                out_toks.push(d1_b);
+                if self.should_stop_spec_after(params, d1_b) {
+                    rollback_to(0, 0);
+                    hit_stop_spec = true;
+                } else {
+                    slot.pending_mtp_refresh.push((d1_b, 0, pos));
+                    keep_b = 2;
+                    compact_branch_b();
+                    out_toks.push(argmax_ids[3]);
+                }
+            } else {
+                out_toks.push(argmax_ids[0]);
+                rollback_to(0, 0);
+            }
+            let _ = hit_stop_spec;
+        } else if is_greedy {
             let argmax_ids = &trunk_out.argmax_ids;
             let mut di = 0usize;
             while di < drafts.len() {
                 if argmax_ids[di] == drafts[di] {
                     accepted += 1;
                     out_toks.push(drafts[di]);
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    if self.should_stop_spec_after(params, drafts[di]) {
+                        if b_cnt > di + 1 {
+                            rollback_to(di, di);
+                        }
+                        hit_stop_spec = true;
+                        break;
+                    }
+                    slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
                     keep_b = di + 2;
                     di += 1;
                 } else {
@@ -2690,7 +3090,7 @@ impl Model {
                     break;
                 }
             }
-            if di == drafts.len() {
+            if !hit_stop_spec && di == drafts.len() {
                 out_toks.push(argmax_ids[di]);
             }
         } else if !trunk_out.topk.is_empty() {
@@ -2701,7 +3101,14 @@ impl Model {
                 if ok {
                     accepted += 1;
                     out_toks.push(tok);
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    if self.should_stop_spec_after(params, tok) {
+                        if b_cnt > di + 1 {
+                            rollback_to(di, di);
+                        }
+                        hit_stop_spec = true;
+                        break;
+                    }
+                    slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
                     keep_b = di + 2;
                     di += 1;
                 } else {
@@ -2712,7 +3119,7 @@ impl Model {
                     break;
                 }
             }
-            if di == drafts.len() {
+            if !hit_stop_spec && di == drafts.len() {
                 let (_, bonus) = sampler.verify_or_sample_from_topk(&tk_rows[di], params, None);
                 out_toks.push(bonus);
             }
@@ -2741,10 +3148,17 @@ impl Model {
                 if ok {
                     accepted += 1;
                     out_toks.push(tok);
+                    if self.should_stop_spec_after(params, tok) {
+                        if b_cnt > di + 1 {
+                            rollback_to(di, di);
+                        }
+                        hit_stop_spec = true;
+                        break;
+                    }
                     if rp_active {
                         tmp_hist.push(tok);
                     }
-                    slot.pending_mtp_refresh.push((drafts[di], Vec::new(), pos + di));
+                    slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
                     keep_b = di + 2;
                     di += 1;
                 } else {
@@ -2755,7 +3169,7 @@ impl Model {
                     break;
                 }
             }
-            if di == drafts.len() {
+            if !hit_stop_spec && di == drafts.len() {
                 let (_, bonus) = sampler.verify_or_sample_draft(
                     &logits_all[di * vocab..(di + 1) * vocab],
                     &tmp_hist,
@@ -2793,10 +3207,10 @@ impl Model {
         }
 
         slot.tokens.push(cur_tok);
-        for i in 0..(keep_b - 1) {
-            slot.tokens.push(drafts[i]);
-        }
-        slot.ple_token_hist.truncate(base_hist_len + keep_b);
+        slot.tokens.extend_from_slice(&out_toks[..keep_b - 1]);
+        slot.ple_token_hist.truncate(base_hist_len);
+        slot.ple_token_hist.push(cur_tok);
+        slot.ple_token_hist.extend_from_slice(&out_toks[..keep_b - 1]);
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))
     }
@@ -3336,7 +3750,14 @@ impl Model {
             }
         }
 
-        self.project_logits(x)
+        let mut xn = vec![0.0f32; c.n_embd];
+        if let Some(ow) = self.f32_vec("output_norm.weight") {
+            rms_norm(x, ow, c.rms_eps, &mut xn);
+        } else {
+            xn.copy_from_slice(x);
+        }
+        slot.last_final_x = xn;
+        self.project_logits_raw(&slot.last_final_x)
     }
 
     fn forward_qwen4(&self, slot: &mut Slot, emb: &mut [f32], pos: usize) -> Vec<f32> {
@@ -3385,20 +3806,95 @@ impl Model {
 
         // Collapse HC streams back to n_embd using final `output_hc_*` mixer (no separate output_norm!).
         let mut final_x = vec![0.0f32; c.n_embd];
+        self.collapse_hc_to_final_x(&res_hc, &mut final_x);
+        slot.last_final_x = final_x;
+        self.project_logits_raw(&slot.last_final_x)
+    }
+
+    /// Collapse post-trunk residual (`res_hc`, length `n_embd * hc_count`) into the exact
+    /// pre-`output.weight` vector `final_x` (length `n_embd`) matching `forward_qwen4`.
+    pub fn collapse_hc_to_final_x(&self, res_hc: &[f32], final_x: &mut [f32]) {
+        let c = &self.cfg;
+        let hc = c.hc_count.max(1);
+        final_x.fill(0.0);
         let mut dummy_inj = vec![0.0f32; hc];
         if self.f32_vec("output_hc_norm.weight").is_some() && self.tinfo("output_hc_down.weight").is_some() {
-            self.hc_mix_named("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", &res_hc, &mut final_x, &mut dummy_inj);
-            self.project_logits_raw(&final_x)
+            self.hc_mix_named("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", res_hc, final_x, &mut dummy_inj);
         } else if self.f32_vec("hc_out_norm.weight").is_some() || self.tinfo("hc_out_norm.weight").is_some() {
-            self.hc_mix_named("hc_out_norm.weight", "hc_out_down.weight", "hc_out_up.weight", &res_hc, &mut final_x, &mut dummy_inj);
-            self.project_logits(&final_x)
+            let mut raw = vec![0.0f32; c.n_embd];
+            self.hc_mix_named("hc_out_norm.weight", "hc_out_down.weight", "hc_out_up.weight", res_hc, &mut raw, &mut dummy_inj);
+            if let Some(ow) = self.f32_vec("output_norm.weight") {
+                rms_norm(&raw, ow, c.rms_eps, final_x);
+            } else {
+                final_x.copy_from_slice(&raw);
+            }
         } else {
+            let mut raw = vec![0.0f32; c.n_embd];
             for s in 0..hc {
-                for d in 0..c.n_embd {
-                    final_x[d] += res_hc[s * c.n_embd + d] / hc as f32;
+                if (s + 1) * c.n_embd <= res_hc.len() {
+                    for d in 0..c.n_embd {
+                        raw[d] += res_hc[s * c.n_embd + d] / hc as f32;
+                    }
                 }
             }
-            self.project_logits(&final_x)
+            if let Some(ow) = self.f32_vec("output_norm.weight") {
+                rms_norm(&raw, ow, c.rms_eps, final_x);
+            } else {
+                final_x.copy_from_slice(&raw);
+            }
+        }
+    }
+
+    /// Read the exact pre-`output.weight` hidden vector (`len = n_embd`) produced by the most
+    /// recent `eval_tokens_prefill(..., true, false)` or `forward_token` call on `slot`.
+    pub fn read_last_final_x(&self, slot: &mut Slot) -> Result<Vec<f32>, String> {
+        let d = self.cfg.n_embd;
+        let hc = self.cfg.hc_count.max(1);
+        if self.has_gpu_stream() {
+            let mut final_x = vec![0.0f32; d];
+            let got_fx = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                ppn.read_slot_final_x(&devs, slot.id, &mut final_x)
+            } else if let (Some(dual), Some((d0, d1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+                dual.read_slot_final_x(d0, d1, slot.id, &mut final_x)
+            } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+                plan.read_slot_final_x(dev, slot.id, &mut final_x)
+            } else {
+                false
+            };
+            if got_fx {
+                return Ok(final_x);
+            }
+            let hc_dim = d * hc;
+            let mut h_buf = vec![0.0f32; hc_dim];
+            let ok = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+                ppn.read_slot_h_trunk(&devs, slot.id, &mut h_buf)
+            } else if let (Some(dual), Some((d0, d1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+                dual.read_slot_h_trunk(d0, d1, slot.id, &mut h_buf)
+            } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+                plan.read_slot_h_trunk(dev, slot.id, &mut h_buf)
+            } else {
+                false
+            };
+            if !ok {
+                return Err("GPU stream failed to read h_trunk residual".to_string());
+            }
+            final_x.fill(0.0);
+            if hc > 1 || self.f32_vec("output_hc_norm.weight").is_some() || self.tinfo("hc_out_norm.weight").is_some() {
+                self.collapse_hc_to_final_x(&h_buf, &mut final_x);
+            } else if let Some(ow) = self.f32_vec("output_norm.weight") {
+                rms_norm(&h_buf[..d], ow, self.cfg.rms_eps, &mut final_x);
+            } else {
+                final_x.copy_from_slice(&h_buf[..d]);
+            }
+            Ok(final_x)
+        } else if slot.last_final_x.len() == d {
+            Ok(slot.last_final_x.clone())
+        } else if slot.last_h_nextn.len() == d * hc {
+            let mut final_x = vec![0.0f32; d];
+            self.collapse_hc_to_final_x(&slot.last_h_nextn, &mut final_x);
+            Ok(final_x)
+        } else {
+            Err("no cached pre-logit hidden vector in slot".to_string())
         }
     }
 
@@ -4472,6 +4968,7 @@ impl Model {
         logits
     }
 
+    #[allow(dead_code)]
     fn project_logits(&self, x: &[f32]) -> Vec<f32> {
         let c = &self.cfg;
         let mut xn = vec![0.0f32; c.n_embd];
@@ -4734,6 +5231,9 @@ impl Model {
                     let next_b = idx + 1;
                     out_toks.push(target_tok);
                     accepted += 1;
+                    if self.should_stop_spec_after(params, target_tok) {
+                        break;
+                    }
                     accepted_b.push(next_b);
                     cur_b = next_b;
                 } else {
@@ -4764,6 +5264,9 @@ impl Model {
                 out_toks.push(tok);
                 if let Some(next_b) = next_opt {
                     accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        break;
+                    }
                     accepted_b.push(next_b);
                     cur_b = next_b;
                 } else {
@@ -4805,10 +5308,13 @@ impl Model {
                 let (next_opt, tok) = sampler.verify_tree_children_draft(row, &tmp_hist, params, &ch_buf);
                 out_toks.push(tok);
                 if let Some(next_b) = next_opt {
+                    accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        break;
+                    }
                     if rp_active {
                         tmp_hist.push(tok);
                     }
-                    accepted += 1;
                     accepted_b.push(next_b);
                     cur_b = next_b;
                 } else {
@@ -5057,8 +5563,12 @@ impl Model {
             for (i, &dt) in drafts.iter().enumerate() {
                 if ids[i] == dt {
                     accepted += 1;
-                    keep_b += 1;
                     out_toks.push(dt);
+                    if self.should_stop_spec_after(params, dt) {
+                        all_ok = false;
+                        break;
+                    }
+                    keep_b += 1;
                 } else {
                     out_toks.push(ids[i]);
                     all_ok = false;
@@ -5076,6 +5586,10 @@ impl Model {
                 out_toks.push(tok);
                 if ok {
                     accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        all_ok = false;
+                        break;
+                    }
                     keep_b += 1;
                 } else {
                     all_ok = false;
@@ -5110,10 +5624,14 @@ impl Model {
                 );
                 out_toks.push(tok);
                 if ok {
+                    accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        all_ok = false;
+                        break;
+                    }
                     if rp_active {
                         tmp_hist.push(tok);
                     }
-                    accepted += 1;
                     keep_b += 1;
                 } else {
                     all_ok = false;
@@ -6664,6 +7182,373 @@ pub mod tests {
                 vec![crate::lora::LoraSpec { path: lora_p, scale_override: None }],
                 &[1, 3, 2, 6, 4],
             );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn v022_output_lang_allows_chinese_in_think_and_masks_output_across_cpu_gpu_pp2_tp2() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v022_lang_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Vocab layout (16 tokens):
+        // 0: <|im_end|>, 1: <think>, 2: </think>, 3: 中 (Hanzi - highest raw logit!),
+        // 4: 한 (Hangul - second highest raw logit!), 5: a (Latin), 6..15: ASCII filler
+        let vocab_strs = [
+            "<|im_end|>", "<think>", "</think>", "中", "한", "a",
+            "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
+        ];
+        let tok_types: Vec<u32> = vocab_strs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| if i <= 2 { 3 } else { 1 })
+            .collect();
+        let (vocab, embd, ff, n_heads, n_kv, hd) = (16usize, 64usize, 64usize, 4usize, 2usize, 16usize);
+        let q_d = n_heads * hd;
+        let kv_d = n_kv * hd;
+        let ones = vec![1.0f32; embd];
+        let zeros = vec![0.0f32; q_d * embd];
+        // Make all token embeddings identical positive unit-ish vector along dim 0 so output.weight row 3 ("中")
+        // strictly wins raw logit everywhere, and row 4 ("한") strictly wins when row 3 is masked!
+        let mut tok_emb = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            tok_emb[t * embd] = 1.0;
+        }
+        let mut w_out = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            w_out[t * embd] = match t {
+                3 => 8.0, // 中
+                4 => 5.0, // 한
+                5 => 2.0, // a
+                _ => -1.0,
+            };
+        }
+        let z_kv = vec![0.0f32; kv_d * embd];
+        let z_ff = vec![0.0f32; ff * embd];
+        let z_fd = vec![0.0f32; embd * ff];
+        let toks: Vec<GgufValue> = vocab_strs.iter().map(|s| GgufValue::Str(s.to_string())).collect();
+        let raw = GgufBuilder::new()
+            .kv_str("general.architecture", "glm4")
+            .kv_str("general.name", "mini-glm4-lang-v022")
+            .kv_u32("glm4.embedding_length", embd as u32)
+            .kv_u32("glm4.block_count", 2)
+            .kv_u32("glm4.attention.head_count", n_heads as u32)
+            .kv_u32("glm4.attention.head_count_kv", n_kv as u32)
+            .kv_u32("glm4.attention.key_length", hd as u32)
+            .kv_u32("glm4.feed_forward_length", ff as u32)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .kv_arr("tokenizer.ggml.token_type", tok_types.into_iter().map(GgufValue::U32).collect())
+            .kv_u32("tokenizer.ggml.eos_token_id", 0)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output.weight", vec![embd, vocab], &w_out)
+            .tensor_f32("blk.0.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.0.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.0.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_down.weight", vec![ff, embd], &z_fd)
+            .tensor_f32("blk.1.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.1.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.1.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_down.weight", vec![ff, embd], &z_fd)
+            .build();
+        let model_p = dir.join("mini_lang.gguf");
+        std::fs::write(&model_p, raw).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            let pol = crate::lang_guard::OutputLangPolicy::parse("ko", true).unwrap();
+            let c = pol.resolve_for_request("안녕", "", "안녕").unwrap();
+
+            // 1. CPU: unmasked in <think> emits 中 (3); masked post-</think> emits 한 (4)
+            let m_cpu = Model::load(&model_p, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+            let mask = m_cpu.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars);
+            assert!(!crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 3));
+            assert!(crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 4));
+            let mut pool_c = m_cpu.new_kv_pool();
+            let (sc, _, _) = pool_c.acquire_slot(&[1]).unwrap();
+            let lg_unmasked = m_cpu.eval_tokens(&mut pool_c.slots[sc], &[1]);
+            let best_unmasked = lg_unmasked.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(best_unmasked, 3, "CPU inside <think> must emit Hanzi 3 unmasked");
+            let mut lg_masked = lg_unmasked;
+            crate::lang_guard::VocabLangTable::apply_bitmask_to_logits(&mask, &mut lg_masked);
+            let best_masked = lg_masked.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(best_masked, 4, "CPU post-</think> must emit Hangul 4");
+
+            // 2. Single-GPU, PP=2, TP=2: Argmax & TopK parity
+            let eng_gpu = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            if eng_gpu.gpu.is_none() {
+                return;
+            }
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 1;
+            opts.n_ctx = 64;
+            opts.unified_kv = true;
+            let m_gpu = Model::load(&model_p, eng_gpu, opts, None).unwrap();
+            let mut pg = m_gpu.new_kv_pool();
+            let (sg, r0, _) = pg.acquire_slot(&[1]).unwrap();
+            m_gpu.notify_slot_acquired(sg, r0);
+            m_gpu.set_slot_vocab_mask(sg, Some(&mask));
+            m_gpu.set_slot_vocab_mask_active(sg, false);
+            let (u_id, _) = m_gpu.eval_single_argmax(&mut pg.slots[sg], 1);
+            assert_eq!(u_id, Some(3), "single-GPU inside <think> must emit 3");
+            m_gpu.set_slot_vocab_mask_active(sg, true);
+            let (m_id, _) = m_gpu.eval_single_argmax(&mut pg.slots[sg], 2);
+            assert_eq!(m_id, Some(4), "single-GPU post-</think> Argmax must emit 4");
+            let mut tk_sp = crate::sampler::SamplingParams::default();
+            tk_sp.temperature = 0.8;
+            tk_sp.top_k = 4;
+            tk_sp.top_p = 1.0;
+            let mut smp = crate::sampler::Sampler::new(7);
+            let tk_id = m_gpu.eval_single_sampled(&mut pg.slots[sg], 4, &mut smp, &[], &tk_sp);
+            assert_ne!(tk_id, Some(3), "single-GPU post-</think> TopK must never emit masked 3");
+            m_gpu.set_slot_vocab_mask_active(sg, false);
+
+            // Verify PP=2 and TP=2 with DualStreamPlan
+            let mut emb1 = vec![0.0f32; embd];
+            m_cpu.embed_row(1, &mut emb1);
+            let eng_d = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            let dev0 = eng_d.gpu.as_ref().unwrap().as_stream_device().unwrap();
+            let dev1 = eng_d.gpu_peer.as_ref().unwrap_or(eng_d.gpu.as_ref().unwrap()).as_stream_device().unwrap();
+            for (label, mode) in [("PP=2", MultiGpuMode::Pp), ("TP=2", MultiGpuMode::Tp)] {
+                let mut dual = DualStreamPlan::try_build_with_split(
+                    dev0, dev1, &m_cpu.gguf, &m_cpu.cfg,
+                    1, 64, 64, true, KvQuant::F16, KvQuant::F16, 64, 0, mode, None,
+                ).unwrap();
+                dual.on_slot_acquired(0, 0);
+                dual.set_slot_vocab_mask(dev0, dev1, 0, Some(&mask));
+                dual.set_slot_vocab_mask_active(0, false);
+                let out_u = dual.forward_trunk_batch(dev0, dev1, 0, 0, 1, &emb1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                assert_eq!(out_u.argmax_ids, vec![3], "{label} inside <think> must emit 3");
+                dual.set_slot_vocab_mask_active(0, true);
+                let out_m = dual.forward_trunk_batch(dev0, dev1, 0, 1, 1, &emb1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                assert_eq!(out_m.argmax_ids, vec![4], "{label} post-</think> Argmax must emit 4");
+                let out_tk = dual.forward_trunk_batch(dev0, dev1, 0, 2, 1, &emb1, &[], -1, -1, false, LogitMode::TopK(3), true, false, true).unwrap();
+                let ids: Vec<u32> = out_tk.topk[0].iter().map(|&(i, _)| i).collect();
+                assert!(!ids.contains(&3), "{label} post-</think> TopK must exclude masked 3 (got {ids:?})");
+                assert!(ids.contains(&4), "{label} post-</think> TopK must include 4 (got {ids:?})");
+                dual.set_slot_vocab_mask_active(0, false);
+                dual.free_all(dev0, dev1);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn v0221_speculative_split_utf8_and_think_boundary_no_ufffd() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v0221_utf8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build minimal GPT-2 byte->char encoder for split UTF-8 byte prefixes.
+        let mut b2c = ['\0'; 256];
+        let mut extra = 0u32;
+        for b in 0u32..=255 {
+            let direct = (0x21..=0x7E).contains(&b)
+                || (0xA1..=0xAC).contains(&b)
+                || (0xAE..=0xFF).contains(&b);
+            if direct {
+                b2c[b as usize] = char::from_u32(b).unwrap();
+            } else {
+                b2c[b as usize] = char::from_u32(256 + extra).unwrap();
+                extra += 1;
+            }
+        }
+        let enc_bytes = |bs: &[u8]| -> String { bs.iter().map(|&b| b2c[b as usize]).collect() };
+
+        // Vocab layout (16 tokens):
+        // 0: <|im_end|>, 1: <think>, 2: </think>, 3: 中 (Hanzi), 4: 한 (Hangul),
+        // 5: [0xED, 0x82] (킴 prefix), 6: <0xB4> (킴 cont),
+        // 7: [0xE2, 0x9D] (❌ prefix), 8: <0x8C> (❌ cont),
+        // 9..15: ASCII filler
+        let tok_kim_pre = enc_bytes(&[0xED, 0x82]);
+        let tok_x_pre = enc_bytes(&[0xE2, 0x9D]);
+        let vocab_strs: [&str; 16] = [
+            "<|im_end|>", "<think>", "</think>", "中", "한",
+            &tok_kim_pre, "<0xB4>", &tok_x_pre, "<0x8C>",
+            "a", "b", "c", "d", "e", "f", "g",
+        ];
+        let tok_types: Vec<u32> = (0..16)
+            .map(|i| match i {
+                0..=2 => 3,
+                6 | 8 => 6,
+                _ => 1,
+            })
+            .collect();
+        let (vocab, embd, ff, n_heads, n_kv, hd) = (16usize, 64usize, 64usize, 4usize, 2usize, 16usize);
+        let q_d = n_heads * hd;
+        let kv_d = n_kv * hd;
+        let ones = vec![1.0f32; embd];
+        let zeros = vec![0.0f32; q_d * embd];
+        // Dim 0 drives split-UTF8 test (input token 1); dim 1 drives </think> boundary test (input token 9).
+        let mut tok_emb = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            if t == 9 {
+                tok_emb[t * embd + 1] = 1.0;
+            } else {
+                tok_emb[t * embd] = 1.0;
+            }
+        }
+        let mut w_out = vec![0.0f32; vocab * embd];
+        for t in 0..vocab {
+            w_out[t * embd] = match t {
+                5 => 9.0, // [0xED, 0x82]
+                6 => 8.0, // <0xB4>
+                3 => 7.0, // 中
+                4 => 5.0, // 한
+                7 => 4.0, // [0xE2, 0x9D]
+                8 => 3.0, // <0x8C>
+                _ => -1.0,
+            };
+            w_out[t * embd + 1] = match t {
+                2 => 12.0, // </think>
+                3 => 10.0, // 中
+                4 => 5.0,  // 한
+                _ => -1.0,
+            };
+        }
+        let z_kv = vec![0.0f32; kv_d * embd];
+        let z_ff = vec![0.0f32; ff * embd];
+        let z_fd = vec![0.0f32; embd * ff];
+        let toks: Vec<GgufValue> = vocab_strs.iter().map(|s| GgufValue::Str(s.to_string())).collect();
+        let merges = vec![GgufValue::Str("a b".to_string())];
+        let raw = GgufBuilder::new()
+            .kv_str("general.architecture", "glm4")
+            .kv_str("general.name", "mini-glm4-v0221-utf8")
+            .kv_u32("glm4.embedding_length", embd as u32)
+            .kv_u32("glm4.block_count", 2)
+            .kv_u32("glm4.attention.head_count", n_heads as u32)
+            .kv_u32("glm4.attention.head_count_kv", n_kv as u32)
+            .kv_u32("glm4.attention.key_length", hd as u32)
+            .kv_u32("glm4.feed_forward_length", ff as u32)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .kv_arr("tokenizer.ggml.merges", merges)
+            .kv_arr("tokenizer.ggml.token_type", tok_types.into_iter().map(GgufValue::U32).collect())
+            .kv_u32("tokenizer.ggml.eos_token_id", 0)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &tok_emb)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output.weight", vec![embd, vocab], &w_out)
+            .tensor_f32("blk.0.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.0.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.0.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.0.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.0.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.0.ffn_down.weight", vec![ff, embd], &z_fd)
+            .tensor_f32("blk.1.attn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.attn_q.weight", vec![embd, q_d], &zeros)
+            .tensor_f32("blk.1.attn_k.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_v.weight", vec![embd, kv_d], &z_kv)
+            .tensor_f32("blk.1.attn_output.weight", vec![q_d, embd], &zeros)
+            .tensor_f32("blk.1.ffn_norm.weight", vec![embd], &ones)
+            .tensor_f32("blk.1.ffn_gate.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_up.weight", vec![embd, ff], &z_ff)
+            .tensor_f32("blk.1.ffn_down.weight", vec![ff, embd], &z_fd)
+            .build();
+        let model_p = dir.join("mini_utf8.gguf");
+        std::fs::write(&model_p, raw).unwrap();
+
+        let res = std::panic::catch_unwind(|| {
+            // 1. Verify decoder helper drops valid truncated prefix but keeps invalid bytes as U+FFFD.
+            let mut d_trunc = crate::tokenizer::Utf8StreamDecoder::default();
+            assert_eq!(d_trunc.push_bytes(&[0xED, 0x82]), "");
+            d_trunc.drop_incomplete_trailing_prefix();
+            assert_eq!(d_trunc.flush(), "");
+            let mut d_bad = crate::tokenizer::Utf8StreamDecoder::default();
+            let _ = d_bad.push_bytes(&[0xFF]);
+            d_bad.drop_incomplete_trailing_prefix();
+            // push_bytes already turned lone 0xFF into U+FFFD (pending empty)
+            assert_eq!(d_bad.pending_bytes().len(), 0);
+
+            // 2. Verify CPU token decoding + trailing UTF-8 flags + mid-UTF8 masking for both 킴 and ❌.
+            let m_cpu = Model::load(&model_p, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+            assert_eq!(m_cpu.tok.decode_token_bytes(5), vec![0xED, 0x82]);
+            assert_eq!(m_cpu.tok.decode_token_bytes(6), vec![0xB4]);
+            assert_eq!(m_cpu.tok.decode_token_bytes(7), vec![0xE2, 0x9D]);
+            assert_eq!(m_cpu.tok.decode_token_bytes(8), vec![0x8C]);
+            assert!(m_cpu.vocab_lang.has_trailing_utf8(5));
+            assert!(m_cpu.vocab_lang.has_trailing_utf8(7));
+            assert!(!m_cpu.vocab_lang.has_trailing_utf8(4));
+            let pol = crate::lang_guard::OutputLangPolicy::parse("ko", true).unwrap();
+            let c = pol.resolve_for_request("안녕", "", "안녕").unwrap();
+            let mask = m_cpu.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars);
+            assert!(crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 5));
+            assert!(!crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 6));
+            assert!(crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 7));
+            assert!(!crate::lang_guard::VocabLangTable::is_token_allowed(&mask, 8));
+
+            let mut lg_x = vec![0.0f32; vocab];
+            lg_x[8] = 6.0;
+            lg_x[5] = 10.0;
+            m_cpu.vocab_lang.apply_mid_utf8_cpu_mask(&m_cpu.tok, &[0xE2, 0x9D], c.allowed_scripts, &c.exempt_chars, &mut lg_x);
+            let best_x = lg_x.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+            assert_eq!(best_x, 8);
+            let mut dec_x = crate::tokenizer::Utf8StreamDecoder::default();
+            let sx = format!("{}{}", dec_x.push_token(&m_cpu.tok, 7), dec_x.push_token(&m_cpu.tok, best_x));
+            assert_eq!(sx, "❌");
+
+            // 3. Verify GPU N-gram speculative boundary stops cleanly with keep_b == out_toks.len().
+            let eng_gpu = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            if eng_gpu.gpu.is_none() {
+                return;
+            }
+            let mut opts = LoadOptions::default();
+            opts.n_slots = 1;
+            opts.n_ctx = 64;
+            opts.unified_kv = true;
+            let m_gpu = Model::load(&model_p, eng_gpu, opts, None).unwrap();
+            let mut pg = m_gpu.new_kv_pool();
+            let (sg, r0, _) = pg.acquire_slot(&[1]).unwrap();
+            m_gpu.notify_slot_acquired(sg, r0);
+            m_gpu.set_slot_vocab_mask(sg, Some(&mask));
+            m_gpu.set_slot_vocab_mask_active(sg, true);
+            // Seed history so N-gram proposes [5, 6] after cur_tok = 1.
+            pg.slots[sg].tokens = vec![10, 1, 5, 6, 11, 10];
+            pg.slots[sg].n_past = 6;
+            let mut sp = crate::sampler::SamplingParams::default();
+            sp.temperature = 0.0;
+            sp.stop_spec_on_partial_utf8 = true;
+            let mut smp = crate::sampler::Sampler::new(1);
+            let (_, _, out_toks) = m_gpu.gpu_ngram_step_with_sampler(&mut pg.slots[sg], 1, 2, &mut smp, &[], &sp).unwrap();
+            assert_eq!(out_toks, vec![5], "must accept split-UTF8 prefix 5 and stop before cont 6");
+            assert_eq!(pg.slots[sg].n_past, 7, "keep_b must equal out_toks.len() (1)");
+            let mut dec_k = crate::tokenizer::Utf8StreamDecoder::default();
+            assert_eq!(dec_k.push_token(&m_gpu.tok, 5), "");
+            assert_eq!(dec_k.pending_bytes(), &[0xED, 0x82]);
+            let mut lg_k = m_gpu.forward_single_unmasked_with_spec_refresh(&mut pg.slots[sg], 5, false, false, true);
+            assert_eq!(pg.slots[sg].n_past, 8);
+            m_gpu.vocab_lang.apply_mid_utf8_cpu_mask(&m_gpu.tok, dec_k.pending_bytes(), c.allowed_scripts, &c.exempt_chars, &mut lg_k);
+            let next_k = smp.sample(&mut lg_k, &[], &sp);
+            assert_eq!(next_k, 6, "mid-UTF8 CPU mask must pick Hangul cont <0xB4> (6)");
+            assert_eq!(dec_k.push_token(&m_gpu.tok, next_k), "킴");
+            assert_eq!(dec_k.flush(), "");
+
+            // Also test </think> boundary stop keeps keep_b == out_toks.len().
+            m_gpu.set_slot_vocab_mask_active(sg, false);
+            pg.slots[sg].tokens.extend_from_slice(&[12, 9, 2, 3, 13, 12]);
+            pg.slots[sg].n_past = pg.slots[sg].tokens.len();
+            let pos_before = pg.slots[sg].n_past;
+            sp.stop_spec_on_partial_utf8 = false;
+            sp.stop_spec_after_tok = Some(2);
+            let (_, _, out_th) = m_gpu.gpu_ngram_step_with_sampler(&mut pg.slots[sg], 9, 2, &mut smp, &[], &sp).unwrap();
+            assert_eq!(out_th, vec![2], "must stop immediately after </think> (2) before Hanzi (3)");
+            assert_eq!(pg.slots[sg].n_past, pos_before + 1, "keep_b must equal out_toks.len() on think_end stop");
+            m_gpu.set_slot_vocab_mask_active(sg, false);
         });
         let _ = std::fs::remove_dir_all(&dir);
         res.unwrap();

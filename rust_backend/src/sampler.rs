@@ -17,6 +17,13 @@ pub struct SamplingParams {
     pub max_tokens: usize,
     pub stop: Vec<String>,
     pub reasoning_budget: Option<i64>, // None = unlimited, >=0 = max thinking tokens
+    /// Optional boundary token ID (e.g. `</think>`): speculative verification stops
+    /// accepting further draft tokens after emitting this token so the very next token
+    /// is evaluated with the post-think output language mask active.
+    pub stop_spec_after_tok: Option<u32>,
+    /// When `true`, speculative verification stops accepting further draft tokens after
+    /// emitting a partial UTF-8 prefix token so the continuation byte is masked accurately on CPU.
+    pub stop_spec_on_partial_utf8: bool,
 }
 
 impl Default for SamplingParams {
@@ -32,6 +39,8 @@ impl Default for SamplingParams {
             max_tokens: 512,
             stop: Vec::new(),
             reasoning_budget: None,
+            stop_spec_after_tok: None,
+            stop_spec_on_partial_utf8: false,
         }
     }
 }
@@ -142,8 +151,14 @@ impl Sampler {
         let inv_t = 1.0 / params.temperature;
         out.reserve(k);
         for &(id, raw_v) in &topk[..k] {
-            let v = if raw_v.is_nan() { f32::NEG_INFINITY } else { raw_v * inv_t };
-            out.push((id as usize, v));
+            if !raw_v.is_finite() || raw_v <= -1e29f32 {
+                continue;
+            }
+            out.push((id as usize, raw_v * inv_t));
+        }
+        if out.is_empty() {
+            out.push((topk[0].0 as usize, 1.0));
+            return;
         }
         out.sort_unstable_by(|a, b| {
             b.1.partial_cmp(&a.1)
@@ -619,6 +634,7 @@ pub struct ThinkingGuard {
     pub think_end_id: Option<u32>,
     pub close_seq: Vec<u32>,
     pub pending: VecDeque<u32>,
+    muse_hdr_tail: String,
 }
 
 impl ThinkingGuard {
@@ -639,6 +655,36 @@ impl ThinkingGuard {
             think_end_id,
             close_seq,
             pending: VecDeque::new(),
+            muse_hdr_tail: String::new(),
+        }
+    }
+
+    /// Track Muse Glimmer multi-turn `<|start|>assistant to=self<|message|>` headers so
+    /// reasoning blocks re-enter `in_think = true` until the matching `<|eom|>`.
+    pub fn observe_piece_muse(&mut self, piece: &str) {
+        if piece.is_empty() {
+            return;
+        }
+        self.muse_hdr_tail.push_str(piece);
+        if self.muse_hdr_tail.len() > 96 {
+            let mut cut = self.muse_hdr_tail.len() - 96;
+            while cut < self.muse_hdr_tail.len() && !self.muse_hdr_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.muse_hdr_tail.drain(..cut);
+        }
+        if let Some(st) = self.muse_hdr_tail.rfind("<|start|>") {
+            let after = &self.muse_hdr_tail[st..];
+            if let Some(mp) = after.find("<|message|>") {
+                let hdr = &after[..mp];
+                if hdr.contains("assistant") && hdr.contains("to=self") {
+                    self.in_think = true;
+                } else if hdr.contains("assistant") && hdr.contains("to=") {
+                    self.in_think = false;
+                }
+                let consumed = st + mp + "<|message|>".len();
+                self.muse_hdr_tail.drain(..consumed);
+            }
         }
     }
 

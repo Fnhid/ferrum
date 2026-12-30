@@ -690,9 +690,14 @@ pub enum ConsoleKey {
     Enter,
     Esc,
     Backspace,
+    Delete,
     Tab,
     Up,
     Down,
+    Left,
+    Right,
+    Home,
+    End,
     PageUp,
     PageDown,
     CtrlC,
@@ -1861,6 +1866,21 @@ pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
                 if vk == 0x28 {
                     return Some(ConsoleKey::Down);
                 }
+                if vk == 0x25 {
+                    return Some(ConsoleKey::Left);
+                }
+                if vk == 0x27 {
+                    return Some(ConsoleKey::Right);
+                }
+                if vk == 0x24 {
+                    return Some(ConsoleKey::Home);
+                }
+                if vk == 0x23 {
+                    return Some(ConsoleKey::End);
+                }
+                if vk == 0x2E {
+                    return Some(ConsoleKey::Delete);
+                }
                 if vk == 0x21 {
                     return Some(ConsoleKey::PageUp);
                 }
@@ -1927,6 +1947,11 @@ pub fn poll_console_key(timeout_ms: u64) -> Option<ConsoleKey> {
                 match &seq[..n as usize] {
                     b"[A" => Some(ConsoleKey::Up),
                     b"[B" => Some(ConsoleKey::Down),
+                    b"[D" => Some(ConsoleKey::Left),
+                    b"[C" => Some(ConsoleKey::Right),
+                    b"[H" | b"[1~" | b"OH" => Some(ConsoleKey::Home),
+                    b"[F" | b"[4~" | b"OF" => Some(ConsoleKey::End),
+                    b"[3~" => Some(ConsoleKey::Delete),
                     b"[5~" => Some(ConsoleKey::PageUp),
                     b"[6~" => Some(ConsoleKey::PageDown),
                     _ => Some(ConsoleKey::Esc),

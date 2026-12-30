@@ -300,6 +300,7 @@ pub struct OtaConfig {
     pub flywheel_max_mb: u64,
     pub mtp_patch: Option<String>,
     pub lora: Vec<String>,
+    pub output_lang: Option<String>,
     pub auto_tune: bool,
     pub auto_tune_on_start: bool,
     pub auto_tune_tokens: usize,
@@ -353,6 +354,7 @@ impl OtaConfig {
             flywheel_max_mb: 512,
             mtp_patch: None,
             lora: Vec::new(),
+            output_lang: None,
             auto_tune: true,
             auto_tune_on_start: true,
             auto_tune_tokens: 192,
@@ -530,6 +532,7 @@ pub fn parse_config(v: &json::Val, base: &Path) -> OtaConfig {
     } else {
         Vec::new()
     };
+    c.output_lang = s("output_lang").filter(|x| !x.trim().is_empty());
     if let Some(x) = b("auto_tune") {
         c.auto_tune = x;
     }
@@ -1468,6 +1471,7 @@ pub struct Gateway {
     reinstall_now: AtomicBool,
     handoff_now: AtomicBool,
     autotune_now: AtomicBool,
+    reload_now: AtomicBool,
     drain_now: AtomicBool,
     stop: AtomicBool,
 }
@@ -1504,6 +1508,7 @@ impl Gateway {
             reinstall_now: AtomicBool::new(false),
             handoff_now: AtomicBool::new(false),
             autotune_now: AtomicBool::new(false),
+            reload_now: AtomicBool::new(false),
             drain_now: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
@@ -1617,7 +1622,7 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
     let local = peer.ip().is_loopback();
     match (method, path) {
         ("GET", "/ota/status") => write_simple(client, 200, "OK", &gw.status_json()),
-        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") | ("POST", "/ota/drain") if !local => {
+        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") | ("POST", "/ota/reload") | ("POST", "/ota/drain") if !local => {
             write_simple(client, 403, "Forbidden", r#"{"error":"control endpoints are loopback-only"}"#)
         }
         ("POST", "/ota/check") => {
@@ -1635,6 +1640,10 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
         ("POST", "/ota/autotune") => {
             gw.autotune_now.store(true, Ordering::SeqCst);
             write_simple(client, 202, "Accepted", r#"{"queued":"autotune"}"#)
+        }
+        ("POST", "/ota/reload") => {
+            gw.reload_now.store(true, Ordering::SeqCst);
+            write_simple(client, 202, "Accepted", r#"{"queued":"reload"}"#)
         }
         ("POST", "/ota/drain") => {
             gw.drain_now.store(true, Ordering::SeqCst);
@@ -2819,6 +2828,7 @@ fn backend_command_fw(
     let mut has_fw_arg = false;
     let mut has_mtp_patch_arg = false;
     let mut has_lora_arg = false;
+    let mut has_output_lang_arg = false;
     while i < args.len() {
         if args[i] == "--port" || args[i] == "--host" {
             i += 2;
@@ -2832,6 +2842,9 @@ fn backend_command_fw(
         }
         if args[i] == "--lora" || args[i] == "--lora-scaled" {
             has_lora_arg = true;
+        }
+        if args[i] == "--output-lang" {
+            has_output_lang_arg = true;
         }
         a.push(args[i].clone());
         i += 1;
@@ -2848,6 +2861,13 @@ fn backend_command_fw(
         for lp in &cfg.lora {
             if !lp.trim().is_empty() {
                 a.extend(["--lora".to_string(), lp.trim().to_string()]);
+            }
+        }
+    }
+    if !has_output_lang_arg {
+        if let Some(ref ol) = cfg.output_lang {
+            if !ol.trim().is_empty() {
+                a.extend(["--output-lang".to_string(), ol.trim().to_string()]);
             }
         }
     }
@@ -3492,6 +3512,21 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
     let mut health_fail = 0u32;
     let mut last_health = Instant::now();
     let mut restart_backoff = 5u64;
+    let mut live_cfg = cfg.clone();
+    let cfg_path_opt: Option<PathBuf> = {
+        let mut p = None;
+        let mut k = 0usize;
+        while k + 1 < cli_args.len() {
+            if cli_args[k] == "-c" || cli_args[k] == "--config" {
+                p = Some(PathBuf::from(&cli_args[k + 1]));
+                break;
+            }
+            k += 1;
+        }
+        p
+    };
+    let mut active_adapter_sig = (live_cfg.lora.clone(), live_cfg.mtp_patch.clone());
+    let mut last_cfg_poll = Instant::now();
     let mut manual_autotune = false;
     let mut next_autotune_try = Instant::now() + Duration::from_secs(3);
     loop {
@@ -3544,6 +3579,71 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
             manual_autotune = true;
             autotune_pending = true;
             next_autotune_try = Instant::now();
+        }
+
+        // Zero-downtime adapter hot-reload (`lora` / `mtp_patch` changes in `ota.json`).
+        let force_reload = gw.reload_now.swap(false, Ordering::SeqCst);
+        if force_reload || last_cfg_poll.elapsed() >= Duration::from_secs(15) {
+            last_cfg_poll = Instant::now();
+            if let Some(ref cp) = cfg_path_opt {
+                if let Ok(disk_cfg) = load_config(Some(cp)) {
+                    let disk_sig = (disk_cfg.lora.clone(), disk_cfg.mtp_patch.clone());
+                    if disk_sig != active_adapter_sig || force_reload {
+                        if gw.in_flight() == 0 && backend_idle_at(&live_cfg, &base, true, &auth).0 {
+                            olog(&format!(
+                                "reloading adapters (lora={} mtp_patch={:?})",
+                                disk_cfg.lora.len(),
+                                disk_cfg.mtp_patch
+                            ));
+                            gw.set_mode(GwMode::Hold);
+                            gw.set_phase("reloading adapters");
+                            stop_backend(&mut bp, &live_cfg);
+                            match start_backend_with_overrides(&disk_cfg, &binary, &auth, &running_ov.0, &running_ov.1) {
+                                Ok(b) => {
+                                    bp = b;
+                                    live_cfg.lora = disk_cfg.lora;
+                                    live_cfg.mtp_patch = disk_cfg.mtp_patch;
+                                    active_adapter_sig = (live_cfg.lora.clone(), live_cfg.mtp_patch.clone());
+                                    sset(&mut st, "last_error", json::Val::Null);
+                                    sset(&mut st, "last_reload", jsv(&iso_timestamp_now()));
+                                    gw.set_mode(GwMode::Run);
+                                    gw.set_phase("running");
+                                }
+                                Err(e) => {
+                                    olog(&format!("adapter reload failed, reverting: {}", e));
+                                    sset(&mut st, "last_error", jsv(&format!("adapter reload failed: {}", e)));
+                                    // Revert ota.json adapter keys and restore previous working backend.
+                                    if let Ok(raw) = fs::read_to_string(cp) {
+                                        if let Ok(json::Val::Obj(mut obj)) = json::parse(&raw) {
+                                            if live_cfg.lora.is_empty() {
+                                                obj.remove("lora");
+                                            } else {
+                                                obj.insert("lora".to_string(), json::Val::Arr(live_cfg.lora.iter().map(|s| jsv(s)).collect()));
+                                            }
+                                            match live_cfg.mtp_patch {
+                                                Some(ref mp) => { obj.insert("mtp_patch".to_string(), jsv(mp)); }
+                                                None => { obj.remove("mtp_patch"); }
+                                            }
+                                            let tmp = cp.with_extension("json.revert");
+                                            let _ = fs::write(&tmp, format!("{}\n", json::Val::Obj(obj).to_json()));
+                                            let _ = fs::rename(&tmp, cp);
+                                        }
+                                    }
+                                    if let Ok(b_old) = start_backend_with_overrides(&live_cfg, &binary, &auth, &running_ov.0, &running_ov.1) {
+                                        bp = b_old;
+                                    }
+                                    gw.set_mode(GwMode::Run);
+                                    gw.set_phase("running");
+                                }
+                            }
+                            publish(&live_cfg, &gw, &mut st, &bp, &backend_ver);
+                        } else if force_reload {
+                            // Retry next loop tick once idle.
+                            gw.reload_now.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
         }
 
         let reinstall = gw.reinstall_now.swap(false, Ordering::SeqCst);
@@ -3672,9 +3772,10 @@ fn print_ota_help() {
            ferrum ota daemon   -c ota.json [--listen HOST:PORT[,HOST:PORT]] [--port N]\n\
            ferrum ota status   [-c ota.json]\n\
            ferrum ota autotune [-c ota.json]\n\
+           ferrum ota reload   [-c ota.json]\n\
            ferrum ota gateway  --listen HOST:PORT --backend HOST:PORT\n\
          \n\
-         Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff | /ota/autotune, GET /ota/status"
+         Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff | /ota/autotune | /ota/reload, GET /ota/status"
     );
 }
 
@@ -3864,6 +3965,24 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
                 Err(e) => {
                     eprintln!("ferrum ota autotune: {}", e);
+                    1
+                }
+            }
+        }
+        "reload" => {
+            let port = cfg
+                .listen
+                .as_deref()
+                .and_then(|l| parse_listen_addrs(l).into_iter().next())
+                .and_then(|a| a.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+                .unwrap_or(8080);
+            match http_plain("POST", &format!("http://127.0.0.1:{}/ota/reload", port), &[], Some(b"{}"), Duration::from_secs(10)) {
+                Ok((code, body)) => {
+                    println!("{}", String::from_utf8_lossy(&body));
+                    if (200..300).contains(&code) { 0 } else { 1 }
+                }
+                Err(e) => {
+                    eprintln!("ferrum ota reload: {}", e);
                     1
                 }
             }

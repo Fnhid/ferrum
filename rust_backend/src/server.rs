@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::chat::{
@@ -18,6 +18,7 @@ use crate::chat::{
     format_chat_prompt, json,
 };
 use crate::kv_cache::{KvPool, SlotLive, SlotRole};
+use crate::lang_guard::{OutputLangPolicy, ResolvedLangConstraint, VocabLangTable};
 use crate::model::{Model, SpecType};
 use crate::sampler::{Sampler, SamplingParams, ThinkingGuard};
 
@@ -31,11 +32,13 @@ pub struct ServerState {
     pub prefix_tok_cache: Mutex<VecDeque<(u64, String, Vec<u32>)>>,
     pub active_agent_status: Mutex<Option<json::Val>>,
     pub flywheel: Option<Arc<crate::flywheel::FlywheelCollector>>,
+    pub output_lang_policy: RwLock<OutputLangPolicy>,
     pub next_task_id: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
     pub total_gen_tokens: AtomicU64,
     pub total_requests: AtomicU64,
     pub prefix_cache_hits: AtomicU64,
+    pub last_rebalance_unix: AtomicU64,
 }
 
 impl ServerState {
@@ -57,6 +60,11 @@ impl ServerState {
             s.live = Some(Arc::clone(&live));
             slot_live.push(live);
         }
+        let init_lang = OutputLangPolicy::parse(&model.opts.output_lang, model.opts.output_lang_strict)
+            .unwrap_or_else(|e| {
+                eprintln!("ferrum: invalid output_lang ({}), defaulting to off", e);
+                OutputLangPolicy::default()
+            });
         Self {
             model,
             kv_pool: Mutex::new(pool),
@@ -67,11 +75,13 @@ impl ServerState {
             prefix_tok_cache: Mutex::new(VecDeque::with_capacity(8)),
             active_agent_status: Mutex::new(None),
             flywheel: None,
+            output_lang_policy: RwLock::new(init_lang),
             next_task_id: AtomicU64::new(1),
             total_prompt_tokens: AtomicU64::new(0),
             total_gen_tokens: AtomicU64::new(0),
             total_requests: AtomicU64::new(0),
             prefix_cache_hits: AtomicU64::new(0),
+            last_rebalance_unix: AtomicU64::new(0),
         }
     }
 
@@ -235,76 +245,119 @@ const STUDIO_UI_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Ferrum Studio</title>
+<title>Ferrum Studio v0.24</title>
 <style>
 :root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--bd:#30363d;--tx:#e6edf3;--mut:#8b949e;--acc:#58a6ff;--ok:#3fb950;--warn:#d29922}
 body{margin:0;padding:18px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--bg);color:var(--tx);font-size:13px}
-h1{font-size:16px;margin:0 0 12px}h2{font-size:13px;margin:0 0 8px;color:var(--acc)}
+h1{font-size:16px;margin:0}h2{font-size:13px;margin:0 0 8px;color:var(--acc)}
+.tabs{display:flex;gap:6px;margin:12px 0}.tab{background:#161b22;border:1px solid var(--bd);color:var(--tx);padding:6px 12px;border-radius:6px;cursor:pointer}
+.tab.active{background:#1f6feb;border-color:#388bfd;font-weight:700}.pane{display:none}.pane.active{display:block}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:12px}
-.bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}
-.bar>i{display:block;height:100%;background:var(--acc)}
+.bar{height:8px;background:#21262d;border-radius:4px;overflow:hidden;margin:4px 0}.bar>i{display:block;height:100%;background:var(--acc)}
 input,textarea,button,select{background:#0d1117;color:var(--tx);border:1px solid var(--bd);border-radius:6px;padding:6px 8px;font:inherit}
-button{background:#238636;border-color:#2ea043;cursor:pointer;font-weight:600}
-button:disabled{opacity:.5}
-pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;color:#c9d1d9;max-height:280px;overflow:auto}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
-.mut{color:var(--mut)}
+button{background:#238636;border-color:#2ea043;cursor:pointer;font-weight:600}button.sec{background:#21262d;border-color:var(--bd)}button:disabled{opacity:.5}
+pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;color:#c9d1d9;max-height:300px;overflow:auto}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px}.mut{color:var(--mut)}
 </style>
 </head>
 <body>
 <div class="row">
-  <h1>Ferrum Unified Backend &amp; Harness Studio</h1>
+  <h1>Ferrum Unified Studio</h1>
   <span class="mut" id="hdr-meta">connecting...</span>
   <span style="flex:1"></span>
   <input id="apikey" type="password" placeholder="Optional API Key (Bearer)" style="width:220px">
 </div>
-<div class="grid">
-  <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div></div>
-  <div class="card"><h2>Agent Harness Status</h2><div id="agent" class="mut">loading...</div></div>
+<div class="tabs">
+  <button class="tab active" onclick="showTab(0)">[1] Engine, Residency &amp; Cluster</button>
+  <button class="tab" onclick="showTab(1)">[2] Interactive Code Agent</button>
+  <button class="tab" onclick="showTab(2)">[3] Continuum 4-Tier Memory</button>
 </div>
-<div class="card" style="margin-top:12px">
-  <h2>Run In-Process Agent Task</h2>
-  <div class="row">
-    <select id="think"><option value="auto">think: auto</option><option value="low">low</option><option value="med">med</option><option value="high">high</option></select>
-    <select id="quality"><option value="strict">quality: strict</option><option value="standard">standard</option><option value="fast">fast</option></select>
-    <button id="runbtn" onclick="runTask()">Run Task</button>
+<div class="pane active" id="pane-0">
+  <div class="grid">
+    <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div></div>
+    <div class="card"><h2>Expert Residency &amp; Rebalance</h2><div id="residency" class="mut">loading...</div><div class="row" style="margin-top:8px"><button onclick="rebalanceNow()">Rebalance Now</button><span id="reb-out" class="mut"></span></div></div>
+    <div class="card"><h2>Cluster Peers</h2><div id="cluster" class="mut">loading...</div></div>
+    <div class="card"><h2>Flywheel &amp; Agent Status</h2><div id="agent" class="mut">loading...</div><pre id="flywheel"></pre></div>
   </div>
-  <textarea id="task" rows="3" style="width:100%;box-sizing:border-box" placeholder="Enter autonomous engineering task..."></textarea>
-  <pre id="out"></pre>
+</div>
+<div class="pane" id="pane-1">
+  <div class="card">
+    <h2>Code Agent &amp; Multimodal Chat</h2>
+    <div class="row">
+      <select id="mode"><option value="chat">Stream Chat (/v1/chat/completions)</option><option value="agent">Autonomous Agent (/v1/agent/run)</option></select>
+      <select id="think"><option value="auto">think: auto</option><option value="low">low</option><option value="med">med</option><option value="high">high</option></select>
+      <select id="lang"><option value="">lang: default</option><option value="ko">ko</option><option value="en">en</option><option value="ja">ja</option><option value="zh">zh</option></select>
+      <input type="file" id="imgfile" accept="image/*" style="max-width:210px">
+      <button id="runbtn" onclick="runTask()">Send</button>
+    </div>
+    <textarea id="task" rows="4" style="width:100%;box-sizing:border-box" placeholder="Ask a coding question or attach an image (PNG/BMP/PPM/JPEG/SVG)..."></textarea>
+    <pre id="out"></pre>
+  </div>
+</div>
+<div class="pane" id="pane-2">
+  <div class="card">
+    <h2>Continuum 4-Tier Short-Context Long-Horizon Memory</h2>
+    <div id="ctm-bars" class="mut">loading...</div>
+    <pre id="ctm-json"></pre>
+  </div>
 </div>
 <script>
 const keyEl=document.getElementById('apikey');
 keyEl.value=sessionStorage.getItem('ferrum_key')||'';
 keyEl.oninput=()=>sessionStorage.setItem('ferrum_key',keyEl.value.trim());
 function hdrs(){const h={'Content-Type':'application/json'};if(keyEl.value.trim())h['Authorization']='Bearer '+keyEl.value.trim();return h;}
+function showTab(i){document.querySelectorAll('.tab').forEach((b,k)=>b.classList.toggle('active',k===i));document.querySelectorAll('.pane').forEach((p,k)=>p.classList.toggle('active',k===i));}
 async function poll(){
   try{
-    const [pr,sl,ag]=await Promise.all([fetch('/props',{headers:hdrs()}),fetch('/slots',{headers:hdrs()}),fetch('/v1/agent/status',{headers:hdrs()})]);
-    if(pr.ok){const p=await pr.json();document.getElementById('hdr-meta').textContent=`${p.model_alias} | ${p.ferrum_backend} | v${p.ferrum_version||''}`;}
+    const [pr,sl,ag,cl,ct,fw]=await Promise.all([
+      fetch('/props',{headers:hdrs()}),fetch('/slots',{headers:hdrs()}),fetch('/v1/agent/status',{headers:hdrs()}),
+      fetch('/v1/cluster/status',{headers:hdrs()}),fetch('/v1/continuum/status',{headers:hdrs()}),fetch('/v1/flywheel/status',{headers:hdrs()})
+    ]);
+    if(pr.ok){
+      const p=await pr.json();document.getElementById('hdr-meta').textContent=`${p.model_alias} | ${p.ferrum_backend} | v${p.ferrum_version||''}`;
+      const er=p.expert_residency;
+      document.getElementById('residency').innerHTML=er?`<div><b>${er.resident_slots}/${er.total_slots}</b> resident | live <b>${er.live_covered_pct}%</b> | opt ${er.optimal_covered_pct}% | drift ${er.drift_pct}% | reb ${er.rebalance_count||0} (${er.rebalance_swaps||0} swaps)</div><div class="bar"><i style="width:${Math.min(100,er.live_covered_pct||0)}%"></i></div>`:'<span class="mut">full VRAM or disabled</span>';
+    }
     if(sl.ok){
       const arr=await sl.json();
-      document.getElementById('slots').innerHTML=arr.map(s=>{
-        const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));
-        const t=s.timings||{};
-        return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>'} | ${s.n_past}/${s.n_ctx} tok (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} t/s | tg ${(t.predicted_per_second||0).toFixed(1)} t/s<div class="bar"><i style="width:${pct}%"></i></div></div>`;
-      }).join('');
+      document.getElementById('slots').innerHTML=arr.map(s=>{const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));const t=s.timings||{};return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>'} | ${s.n_past}/${s.n_ctx} (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} | tg ${(t.predicted_per_second||0).toFixed(1)}<div class="bar"><i style="width:${pct}%"></i></div></div>`;}).join('');
     }
-    if(ag.ok){
-      const a=await ag.json();
-      document.getElementById('agent').innerHTML=`<div><b>state:</b> ${a.state||'idle'} (${a.phase||''}) | <b>step:</b> ${a.step||0}/${a.max_steps||0} | <b>think:</b> ${a.think_level||'-'}</div><div class="mut">${a.title||''}</div><pre>${JSON.stringify(a.stats||{},null,2)}</pre>`;
+    if(ag.ok){const a=await ag.json();document.getElementById('agent').innerHTML=`<div><b>state:</b> ${a.state||'idle'} (${a.phase||''}) | step ${a.step||0}/${a.max_steps||0} | think ${a.think_level||'-'}</div>`;}
+    if(fw.ok){const f=await fw.json();document.getElementById('flywheel').textContent=JSON.stringify(f.flywheel||{},null,2);}
+    if(cl.ok){const c=await cl.json();document.getElementById('cluster').innerHTML=(c.peers||[]).map(p=>`<div><b>${p.name}</b> ${p.healthy?'<span style="color:#3fb950">UP</span>':'<span style="color:#f85149">DOWN</span>'} | ctx ${p.n_ctx} | slots ${p.free_slots}/${p.total_slots} | tg ${p.last_tg_tps}</div>`).join('')||'<span class="mut">single node</span>';}
+    if(ct.ok){
+      const c=await ct.json();const l0p=Math.min(100,Math.round(100*(c.l0_tokens||0)/Math.max(1,c.l0_max_tokens||800)));
+      document.getElementById('ctm-bars').innerHTML=`<div><b>L0 Invariants:</b> ${c.l0_tokens||0}/${c.l0_max_tokens||0} tok (${c.invariants||0}/${c.max_invariants||0}) | <b>Packet:</b> ${c.packet_tokens||0}/${c.packet_budget||0} tok</div><div class="bar"><i style="width:${l0p}%"></i></div><div><b>L1 Tasks:</b> ${c.tasks_done||0}/${c.tasks_total||0} | <b>L2 Vault:</b> ${c.vault_items||0} | <b>L3:</b> ADR ${c.adrs||0} / Fact ${c.facts||0} / DeadEnd ${c.dead_ends||0}</div>`;
+      document.getElementById('ctm-json').textContent=JSON.stringify(c,null,2);
     }
   }catch(e){document.getElementById('hdr-meta').textContent='offline';}
 }
+async function rebalanceNow(){
+  const o=document.getElementById('reb-out');o.textContent='swapping...';
+  try{const r=await fetch('/v1/experts/rebalance',{method:'POST',headers:hdrs(),body:JSON.stringify({max_swaps:32,min_drift_pct:0.5})});const j=await r.json();o.textContent=`swaps=${j.swaps_performed||0} ${j.covered_before_pct||0}%→${j.covered_after_pct||0}% (${j.elapsed_ms||0}ms)`;poll();}catch(e){o.textContent='err';}
+}
+async function readImgDataUrl(){
+  const f=document.getElementById('imgfile').files[0];if(!f)return null;
+  return new Promise((res,rej)=>{const rd=new FileReader();rd.onload=()=>res(rd.result);rd.onerror=rej;rd.readAsDataURL(f);});
+}
 async function runTask(){
-  const btn=document.getElementById('runbtn'),out=document.getElementById('out');
-  btn.disabled=true;out.textContent='running in-process agent...';
+  const btn=document.getElementById('runbtn'),out=document.getElementById('out');btn.disabled=true;out.textContent='';
   try{
-    const r=await fetch('/v1/agent/run',{method:'POST',headers:hdrs(),body:JSON.stringify({task:document.getElementById('task').value,think:document.getElementById('think').value,quality:document.getElementById('quality').value})});
-    const j=await r.json();out.textContent=r.ok?(j.answer||JSON.stringify(j,null,2)):('ERROR '+r.status+': '+JSON.stringify(j));
+    const mode=document.getElementById('mode').value,txt=document.getElementById('task').value,lang=document.getElementById('lang').value,img=await readImgDataUrl();
+    if(mode==='agent'){
+      const r=await fetch('/v1/agent/run',{method:'POST',headers:hdrs(),body:JSON.stringify({task:txt,think:document.getElementById('think').value,quality:'strict'})});
+      const j=await r.json();out.textContent=r.ok?(j.answer||JSON.stringify(j,null,2)):('ERROR '+r.status+': '+JSON.stringify(j));
+    }else{
+      const content=img?[{type:'text',text:txt||'Inspect image.'},{type:'image_url',image_url:{url:img}}]:txt;
+      const body={messages:[{role:'user',content}],stream:true};if(lang)body.output_lang=lang;
+      const r=await fetch('/v1/chat/completions',{method:'POST',headers:hdrs(),body:JSON.stringify(body)});
+      const reader=r.body.getReader(),dec=new TextDecoder();let buf='';
+      while(true){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});const lines=buf.split('\n');buf=lines.pop()||'';for(const l of lines){if(!l.startsWith('data:'))continue;const d=l.slice(5).trim();if(d==='[DONE]')break;try{const j=JSON.parse(d);const c=j.choices?.[0]?.delta?.content||'';out.textContent+=c;}catch(_){}}}
+    }
   }catch(e){out.textContent='ERROR: '+e;}finally{btn.disabled=false;poll();}
 }
-poll();setInterval(poll,1500);
+poll();setInterval(poll,2000);
 </script>
 </body></html>"#;
 
@@ -541,6 +594,10 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                     root.insert("lora_adapters".to_string(), lora.to_json_val());
                 } else {
                     root.insert("lora_adapters".to_string(), json::Val::Arr(Vec::new()));
+                }
+                {
+                    let pol = state.output_lang_policy.read().unwrap();
+                    root.insert("output_lang".to_string(), json::Val::Str(pol.label().to_string()));
                 }
                 root.insert("ferrum_prefix_cache_hits".to_string(), json::Val::Num(state.prefix_cache_hits.load(Ordering::Relaxed) as f64));
                 root.insert("supports_reasoning_effort".to_string(), json::Val::Bool(true));
@@ -806,6 +863,118 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 }
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
             }
+            ("POST", "/v1/experts/rebalance") => {
+                let req_v = json::parse(&body_str).ok();
+                let max_swaps = req_v
+                    .as_ref()
+                    .and_then(|v| v.get("max_swaps"))
+                    .and_then(|x| x.as_usize())
+                    .unwrap_or(32)
+                    .clamp(1, 256);
+                let min_drift = req_v
+                    .as_ref()
+                    .and_then(|v| v.get("min_drift_pct"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.0);
+                // Hold kv_pool lock so zero decode kernels access exp_map during swap.
+                let _pool_guard = state.kv_pool.lock().unwrap();
+                match state.model.rebalance_expert_residency(max_swaps, min_drift) {
+                    Ok(rep) => {
+                        state.last_rebalance_unix.store(unix_now(), Ordering::Relaxed);
+                        let mut m = BTreeMap::new();
+                        m.insert("swaps_performed".to_string(), json::Val::Num(rep.swaps_performed as f64));
+                        m.insert("layers_touched".to_string(), json::Val::Num(rep.layers_touched as f64));
+                        m.insert("covered_before_pct".to_string(), json::Val::Num((rep.covered_before_pct * 100.0).round() / 100.0));
+                        m.insert("covered_after_pct".to_string(), json::Val::Num((rep.covered_after_pct * 100.0).round() / 100.0));
+                        m.insert("drift_after_pct".to_string(), json::Val::Num((rep.drift_after_pct * 100.0).round() / 100.0));
+                        m.insert("bytes_copied".to_string(), json::Val::Num(rep.bytes_copied as f64));
+                        m.insert("elapsed_ms".to_string(), json::Val::Num((rep.elapsed_ms * 100.0).round() / 100.0));
+                        write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+                    }
+                    Err(e) => {
+                        let mut m = BTreeMap::new();
+                        m.insert("error".to_string(), json::Val::Str(e));
+                        write_json_conn(&mut writer, 500, "Internal Server Error", &json::Val::Obj(m), keep_alive);
+                    }
+                }
+            }
+            ("GET", "/v1/cluster/status") => {
+                let (cfg, cfg_dir) = if let Some(ref d) = state.agent_cfg_dir {
+                    crate::agent::load_agent_config(Some(&d.join("ferrum-harness.json").to_string_lossy()), None)
+                } else {
+                    (crate::agent::default_agent_config(), std::path::PathBuf::from("."))
+                };
+                let p_base = cfg
+                    .get("backend")
+                    .and_then(|b| b.get("api_base"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("http://127.0.0.1:8080/v1");
+                let p_key = state.api_key.as_deref().unwrap_or("");
+                let _ = cfg_dir;
+                let st = crate::cluster::cluster_status_json(&cfg, p_base, p_key);
+                write_json_conn(&mut writer, 200, "OK", &st, keep_alive);
+            }
+            ("GET", "/v1/continuum/status") => {
+                let ws = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let store = crate::continuum::ContinuumStore::new(&ws);
+                let sum = store.summary();
+                let mut m = BTreeMap::new();
+                m.insert("initialized".to_string(), json::Val::Bool(sum.initialized));
+                m.insert("profile".to_string(), json::Val::Str(sum.profile));
+                m.insert("l0_tokens".to_string(), json::Val::Num(sum.l0_tokens as f64));
+                m.insert("l0_max_tokens".to_string(), json::Val::Num(sum.l0_max_tokens as f64));
+                m.insert("invariants".to_string(), json::Val::Num(sum.invariants as f64));
+                m.insert("max_invariants".to_string(), json::Val::Num(sum.max_invariants as f64));
+                m.insert("packet_tokens".to_string(), json::Val::Num(sum.packet_tokens as f64));
+                m.insert("packet_budget".to_string(), json::Val::Num(sum.packet_budget as f64));
+                m.insert("adrs".to_string(), json::Val::Num(sum.adrs as f64));
+                m.insert("facts".to_string(), json::Val::Num(sum.facts as f64));
+                m.insert("dead_ends".to_string(), json::Val::Num(sum.dead_ends as f64));
+                m.insert("vault_items".to_string(), json::Val::Num(sum.vault_items as f64));
+                m.insert("episodes".to_string(), json::Val::Num(sum.episodes as f64));
+                m.insert("tasks_done".to_string(), json::Val::Num(sum.tasks_done as f64));
+                m.insert("tasks_total".to_string(), json::Val::Num(sum.tasks_total as f64));
+                m.insert("active_task".to_string(), json::Val::Str(sum.active_task));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("GET", "/v1/output-lang") => {
+                let pol = state.output_lang_policy.read().unwrap();
+                let mut m = BTreeMap::new();
+                m.insert("output_lang".to_string(), json::Val::Str(pol.label().to_string()));
+                m.insert("strict".to_string(), json::Val::Bool(pol.strict));
+                m.insert("active".to_string(), json::Val::Bool(pol.is_active()));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("POST", "/v1/output-lang") => {
+                let Ok(v) = json::parse(&body_str) else {
+                    write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"invalid json"}}"#, keep_alive);
+                    if close_after { return Ok(()); }
+                    continue;
+                };
+                let spec = v
+                    .get("output_lang")
+                    .or_else(|| v.get("lang"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("off");
+                let strict = v.get("strict").and_then(|x| x.as_bool()).unwrap_or(false);
+                match OutputLangPolicy::parse(spec, strict) {
+                    Ok(pol) => {
+                        let mut m = BTreeMap::new();
+                        m.insert("output_lang".to_string(), json::Val::Str(pol.label().to_string()));
+                        m.insert("strict".to_string(), json::Val::Bool(pol.strict));
+                        m.insert("active".to_string(), json::Val::Bool(pol.is_active()));
+                        *state.output_lang_policy.write().unwrap() = pol;
+                        write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+                    }
+                    Err(e) => {
+                        let mut em = BTreeMap::new();
+                        em.insert("message".to_string(), json::Val::Str(e));
+                        let mut root = BTreeMap::new();
+                        root.insert("error".to_string(), json::Val::Obj(em));
+                        write_json_conn(&mut writer, 400, "Bad Request", &json::Val::Obj(root), keep_alive);
+                    }
+                }
+            }
             ("POST", "/v1/completions") => {
                 let streamed = handle_completion(&mut writer, &state, &body_str, false, keep_alive);
                 if streamed {
@@ -878,6 +1047,159 @@ struct GenResult {
     n_past_end: usize,
     mtp_accept_ema: f32,
     checkpoint_positions: Vec<usize>,
+    output_lang_label: Option<String>,
+}
+
+fn msg_visible_text(msg: &json::Val) -> String {
+    match msg.get("content") {
+        Some(json::Val::Str(s)) => s.clone(),
+        Some(json::Val::Arr(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                    out.push_str(t);
+                    out.push('\n');
+                } else if p.get("type").and_then(|x| x.as_str()) == Some("image_url") {
+                    if let Some(u) = p
+                        .get("image_url")
+                        .and_then(|iu| iu.get("url").or(Some(iu)))
+                        .and_then(|x| x.as_str())
+                    {
+                        if u.starts_with("data:image/") {
+                            if let Ok(card) = crate::vision::analyze_data_uri(u, "attachment") {
+                                out.push_str(&card);
+                                out.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn expand_multimodal_messages(msgs: &[json::Val]) -> std::borrow::Cow<'_, [json::Val]> {
+    let has_img = msgs.iter().any(|m| {
+        m.get("content")
+            .and_then(|c| c.as_arr())
+            .map(|parts| parts.iter().any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url")))
+            .unwrap_or(false)
+    });
+    if !has_img {
+        return std::borrow::Cow::Borrowed(msgs);
+    }
+    let out: Vec<json::Val> = msgs
+        .iter()
+        .map(|m| {
+            let mut obj = match m.clone() {
+                json::Val::Obj(map) => map,
+                other => return other,
+            };
+            if let Some(json::Val::Arr(parts)) = obj.get("content").cloned() {
+                let mut chunks = Vec::new();
+                for p in parts {
+                    if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                        chunks.push(t.to_string());
+                    } else if p.get("type").and_then(|x| x.as_str()) == Some("image_url") {
+                        if let Some(u) = p
+                            .get("image_url")
+                            .and_then(|iu| iu.get("url").or(Some(iu)))
+                            .and_then(|x| x.as_str())
+                        {
+                            if u.starts_with("data:image/") {
+                                match crate::vision::analyze_data_uri(u, "image") {
+                                    Ok(card) => chunks.push(card),
+                                    Err(e) => chunks.push(format!("[Visual Attachment ERROR: {}]", e)),
+                                }
+                            }
+                        }
+                    }
+                }
+                obj.insert("content".to_string(), json::Val::Str(chunks.join("\n\n")));
+            }
+            json::Val::Obj(obj)
+        })
+        .collect();
+    std::borrow::Cow::Owned(out)
+}
+
+fn maybe_auto_rebalance_experts(state: &ServerState) {
+    if std::env::var("FERRUM_EXPERT_AUTO_REBALANCE").ok().as_deref() == Some("0") {
+        return;
+    }
+    let now = unix_now();
+    let last = state.last_rebalance_unix.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 60 {
+        return;
+    }
+    let Some(er) = state.model.expert_residency_stats() else {
+        return;
+    };
+    if er.drift_pct < 2.0 {
+        return;
+    }
+    if let Ok(_guard) = state.kv_pool.try_lock() {
+        if state.slot_live.iter().any(|sl| sl.busy.load(Ordering::Relaxed)) {
+            return;
+        }
+        state.last_rebalance_unix.store(now, Ordering::Relaxed);
+        let _ = state.model.rebalance_expert_residency(24, 2.0);
+    }
+}
+
+fn resolve_request_output_lang(
+    state: &ServerState,
+    v: &json::Val,
+    is_chat: bool,
+    fallback_prompt: &str,
+) -> Option<ResolvedLangConstraint> {
+    let req_spec = v
+        .get("output_lang")
+        .or_else(|| v.get("chat_template_kwargs").and_then(|k| k.get("output_lang")))
+        .and_then(|x| x.as_str());
+    let req_strict = v
+        .get("output_lang_strict")
+        .or_else(|| v.get("chat_template_kwargs").and_then(|k| k.get("output_lang_strict")))
+        .and_then(|x| x.as_bool());
+    let pol = if let Some(spec) = req_spec {
+        let base_strict = req_strict.unwrap_or_else(|| state.output_lang_policy.read().unwrap().strict);
+        OutputLangPolicy::parse(spec, base_strict).unwrap_or_default()
+    } else {
+        let mut p = state.output_lang_policy.read().unwrap().clone();
+        if let Some(st) = req_strict {
+            p.strict = st;
+        }
+        p
+    };
+    if !pol.is_active() {
+        return None;
+    }
+    if is_chat {
+        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let mut user_text = String::new();
+        let mut system_text = String::new();
+        let mut visible_ctx = String::new();
+        for m in msgs {
+            let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
+            let txt = msg_visible_text(m);
+            if txt.is_empty() {
+                continue;
+            }
+            if role == "system" {
+                system_text.push_str(&txt);
+                system_text.push('\n');
+            } else if role == "user" {
+                user_text = txt.clone();
+            }
+            visible_ctx.push_str(&txt);
+            visible_ctx.push('\n');
+        }
+        pol.resolve_for_request(&user_text, &system_text, &visible_ctx)
+    } else {
+        pol.resolve_for_request(fallback_prompt, "", fallback_prompt)
+    }
 }
 
 fn expert_residency_to_json(er: &crate::gpu_stream::ExpertResidencyStats) -> json::Val {
@@ -889,6 +1211,8 @@ fn expert_residency_to_json(er: &crate::gpu_stream::ExpertResidencyStats) -> jso
     m.insert("optimal_covered_pct".to_string(), json::Val::Num((er.optimal_covered_pct * 100.0).round() / 100.0));
     m.insert("drift_pct".to_string(), json::Val::Num((er.drift_pct * 100.0).round() / 100.0));
     m.insert("dump_count".to_string(), json::Val::Num(er.dump_count as f64));
+    m.insert("rebalance_count".to_string(), json::Val::Num(er.rebalance_count as f64));
+    m.insert("rebalance_swaps".to_string(), json::Val::Num(er.rebalance_swaps as f64));
     json::Val::Obj(m)
 }
 
@@ -916,6 +1240,9 @@ fn build_ferrum_telemetry_json(g: &GenResult) -> json::Val {
         "checkpoint_positions".to_string(),
         json::Val::Arr(g.checkpoint_positions.iter().map(|&p| json::Val::Num(p as f64)).collect()),
     );
+    if let Some(ref ol) = g.output_lang_label {
+        t.insert("output_lang".to_string(), json::Val::Str(ol.clone()));
+    }
     json::Val::Obj(t)
 }
 
@@ -956,6 +1283,465 @@ fn build_timings_json(g: &GenResult) -> json::Val {
     json::Val::Obj(timings)
 }
 
+fn best_of_batch_enabled() -> bool {
+    !matches!(
+        std::env::var("FERRUM_BESTOF_BATCH").ok().as_deref().map(|s| s.trim()),
+        Some("0" | "false" | "FALSE" | "no" | "NO")
+    )
+}
+
+fn should_consensus_early_stop(
+    target_n: usize,
+    prev: &[(Option<&str>, &str, f64)],
+    cur_sig: Option<&str>,
+    cur_fr: &str,
+    cur_score: f64,
+) -> bool {
+    if target_n < 3 || prev.len() + 1 >= target_n || cur_fr == "length" || cur_score <= 0.0 {
+        return false;
+    }
+    let Some(sig) = cur_sig else {
+        return false;
+    };
+    prev.iter()
+        .any(|&(psig, pfr, pscore)| pfr != "length" && pscore > 0.0 && psig == Some(sig))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_best_of_n_batched(
+    state: &ServerState,
+    prompt: &str,
+    started_in_think: bool,
+    params_list: &[SamplingParams],
+    slot_role: SlotRole,
+    lang_constraint: Option<&ResolvedLangConstraint>,
+) -> Result<Option<Vec<GenResult>>, String> {
+    let req_k = params_list.len().min(4);
+    if req_k < 2 || !state.model.has_gpu_stream() || !state.model.cfg.arch.is_qwen4() || !best_of_batch_enabled() {
+        return Ok(None);
+    }
+    let prompt_ids = state.encode_prompt_cached(prompt);
+    let prompt_n = prompt_ids.len().max(1);
+    let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
+
+    let task_id0 = state.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let (slot_ids, reuse_n, fork0, mut slots_taken) = {
+        let mut pool = state.kv_pool.lock().unwrap();
+        state.model.sync_kv_pool_before_acquire(&mut pool);
+        let free_n = pool.slots.iter().filter(|s| !s.busy).count();
+        if free_n < 2 {
+            return Ok(None);
+        }
+        let acq = match pool.acquire_slot_with_role(&prompt_ids, slot_role) {
+            Some(a) => a,
+            None => return Ok(None),
+        };
+        let fork0 = pool.take_last_fork();
+        let s0 = acq.0;
+        let mut reuse_n = acq.1;
+        let ram_lcp = state.model.ram_peek_lcp(&prompt_ids);
+        if ram_lcp > reuse_n {
+            state.model.notify_slot_acquired(s0, 0);
+            if let Some(lcp) = state.model.ram_try_restore(s0, &prompt_ids, reuse_n) {
+                let sl = &mut pool.slots[s0];
+                sl.tokens = prompt_ids[..lcp].to_vec();
+                sl.ple_token_hist = prompt_ids[..lcp].to_vec();
+                sl.n_past = lcp;
+                sl.n_decoded = 0;
+                sl.pending_mtp_refresh.clear();
+                sl.checkpoints.retain(|c| c.pos <= lcp);
+                state.model.notify_slot_acquired(s0, lcp);
+                reuse_n = lcp;
+            } else if let Some(f) = fork0 {
+                let shared = state.model.notify_slot_forked(f);
+                if shared < reuse_n {
+                    reuse_n = if pool.slots[s0].has_recurrent { 0 } else { shared };
+                    if reuse_n == 0 { state.model.notify_slot_acquired(s0, 0); }
+                }
+            } else {
+                state.model.notify_slot_acquired(s0, reuse_n);
+            }
+        } else if let Some(f) = fork0 {
+            let shared = state.model.notify_slot_forked(f);
+            if shared < reuse_n {
+                reuse_n = if pool.slots[s0].has_recurrent { 0 } else { shared };
+                if reuse_n == 0 { state.model.notify_slot_acquired(s0, 0); }
+            }
+        } else {
+            state.model.notify_slot_acquired(s0, acq.1);
+        }
+
+        let mut picked = vec![s0];
+        for cand_id in 0..pool.slots.len() {
+            if picked.len() >= req_k {
+                break;
+            }
+            if cand_id != s0 && !pool.slots[cand_id].busy {
+                pool.clock = pool.clock.wrapping_add(1);
+                pool.slots[cand_id].busy = true;
+                pool.slots[cand_id].last_used_seq = pool.clock;
+                picked.push(cand_id);
+            }
+        }
+        if picked.len() < 2 {
+            pool.clock = pool.clock.wrapping_add(1);
+            pool.slots[s0].busy = false;
+            pool.slots[s0].last_used_seq = pool.clock;
+            state.model.notify_slot_released(s0);
+            return Ok(None);
+        }
+
+        let mut taken = Vec::with_capacity(picked.len());
+        for (idx, &sid) in picked.iter().enumerate() {
+            let slot_n_ctx = pool.slots[sid].n_ctx;
+            let mut placeholder = crate::kv_cache::Slot::new(
+                sid, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false,
+            );
+            placeholder.busy = true;
+            let tid = if idx == 0 { task_id0 } else { state.next_task_id.fetch_add(1, Ordering::Relaxed) };
+            let mut t = std::mem::replace(&mut pool.slots[sid], placeholder);
+            if idx == 0 && t.n_past > reuse_n {
+                t.n_past = reuse_n;
+                t.tokens.truncate(reuse_n);
+                t.ple_token_hist.truncate(reuse_n);
+                t.checkpoints.retain(|c| c.pos <= reuse_n);
+                if reuse_n == 0 { t.reset(); }
+            } else if idx > 0 {
+                t.reset();
+            }
+            t.id_task = tid;
+            t.n_prompt_tokens = prompt_n;
+            t.n_prompt_tokens_cache = if idx == 0 { reuse_n } else { prompt_n };
+            t.n_decoded = 0;
+            pool.slots[sid].id_task = tid;
+            pool.slots[sid].n_prompt_tokens = prompt_n;
+            pool.slots[sid].n_prompt_tokens_cache = t.n_prompt_tokens_cache;
+            let live = &state.slot_live[sid];
+            live.n_ctx.store(slot_n_ctx as u64, Ordering::Relaxed);
+            live.id_task.store(tid, Ordering::Relaxed);
+            live.n_prompt_tokens.store(prompt_n as u64, Ordering::Relaxed);
+            live.n_prompt_tokens_cache.store(t.n_prompt_tokens_cache as u64, Ordering::Relaxed);
+            live.n_prompt_tokens_processed.store(reuse_n as u64, Ordering::Relaxed);
+            live.n_past.store(reuse_n as u64, Ordering::Relaxed);
+            live.n_decoded.store(0, Ordering::Relaxed);
+            live.n_remain.store(params_list[idx].max_tokens as u64, Ordering::Relaxed);
+            live.busy.store(true, Ordering::Relaxed);
+            taken.push(t);
+        }
+        (picked, reuse_n, fork0, taken)
+    };
+    state.total_requests.fetch_add(1, Ordering::Relaxed);
+    let k_cnt = slot_ids.len();
+    let lang_mask = lang_constraint.map(|c| state.model.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars));
+    let output_lang_label = lang_constraint.map(|c| c.label.clone());
+
+    let res: Result<Vec<GenResult>, String> = (|| {
+        let t_prompt0 = Instant::now();
+        if let Some(f) = fork0.filter(|_| reuse_n > 0) {
+            state.model.sync_gpu_slot_after_fork(&slots_taken[0], f, reuse_n);
+        } else {
+            state.model.sync_gpu_slot_after_acquire(&slots_taken[0], reuse_n);
+        }
+        if let Some(ref bm) = lang_mask {
+            for &sid in &slot_ids {
+                state.model.set_slot_vocab_mask(sid, Some(bm));
+                state.model.set_slot_vocab_mask_active(sid, !started_in_think);
+            }
+        } else {
+            for &sid in &slot_ids {
+                state.model.set_slot_vocab_mask_active(sid, false);
+            }
+        }
+        let max_req_topk = params_list[..k_cnt].iter().map(|p| p.top_k).max().unwrap_or(40).max(1);
+        let all_topk_ok = params_list[..k_cnt].iter().all(|p| p.temperature <= 1e-5 || p.can_use_gpu_topk(crate::gpu_stream::MAX_GPU_TOPK));
+        let mut p_prefill = params_list[0].clone();
+        p_prefill.temperature = p_prefill.temperature.max(0.5);
+        p_prefill.top_k = max_req_topk.min(crate::gpu_stream::MAX_GPU_TOPK);
+        let want_full_prefill = !all_topk_ok;
+        let eval_slice = &prompt_ids[reuse_n..];
+        let (_fid, first_topk, first_logits) = state.model.eval_tokens_prefill_with_params(
+            &mut slots_taken[0],
+            eval_slice,
+            Some(&p_prefill),
+            true,
+            false,
+        );
+        let exact_tokens = slots_taken[0].n_past;
+        let s0_id = slot_ids[0];
+        let s0_tokens = slots_taken[0].tokens.clone();
+        let s0_ple = slots_taken[0].ple_token_hist.clone();
+        for i in 1..k_cnt {
+            if !state.model.fork_slot_exact_gpu(slot_ids[i], s0_id, exact_tokens) {
+                return Err("fork_slot_exact_gpu failed".to_string());
+            }
+            let sl = &mut slots_taken[i];
+            sl.tokens = s0_tokens.clone();
+            sl.ple_token_hist = s0_ple.clone();
+            sl.n_past = exact_tokens;
+            sl.shared_prefix_tokens = (exact_tokens / crate::gpu_stream::KV_PAGE_SIZE) * crate::gpu_stream::KV_PAGE_SIZE;
+            sl.pending_mtp_refresh.clear();
+        }
+        let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
+        let pp_tps_done = calc_pp_tps(prompt_n, reuse_n, prompt_ms);
+        for &sid in &slot_ids {
+            let live = &state.slot_live[sid];
+            live.n_prompt_tokens_processed.store(prompt_n as u64, Ordering::Relaxed);
+            live.n_past.store(exact_tokens as u64, Ordering::Relaxed);
+            SlotLive::set_f64(&live.prompt_ms_bits, prompt_ms);
+            SlotLive::set_f64(&live.pp_tps_bits, pp_tps_done);
+        }
+
+        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
+        let is_gemma4 = state.model.cfg.arch.is_gemma4();
+        let (think_end_tok, mut close_seq) = if is_muse {
+            (state.model.tok.eom_id, state.model.tok.encode("<|eom|><|start|>assistant ", false))
+        } else if is_gemma4 {
+            (state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id), state.model.tok.encode("\n<channel|>", false))
+        } else {
+            (state.model.tok.think_end_id, state.model.tok.encode("\n</think>\n", false))
+        };
+        if close_seq.is_empty() {
+            if let Some(tid) = think_end_tok { close_seq.push(tid); }
+        }
+
+        struct CandState {
+            sampler: Sampler,
+            guard: ThinkingGuard,
+            utf8_dec: crate::tokenizer::Utf8StreamDecoder,
+            history: Vec<u32>,
+            gen_ids: Vec<u32>,
+            raw_text: String,
+            cur_tok: u32,
+            finish_reason: &'static str,
+            eval_ms: f64,
+            done: bool,
+        }
+
+        let t_eval0 = Instant::now();
+        let mut cands: Vec<CandState> = Vec::with_capacity(k_cnt);
+        let mut active: Vec<usize> = Vec::with_capacity(k_cnt);
+        for i in 0..k_cnt {
+            let p = &params_list[i];
+            let mut sampler = Sampler::new(p.seed);
+            let mut guard = ThinkingGuard::new(
+                started_in_think, p.reasoning_budget, state.model.tok.think_start_id, think_end_tok, close_seq.clone(),
+            );
+            let cur_tok = if let Some(forced) = guard.next_forced() {
+                forced
+            } else if !first_topk.is_empty() && !want_full_prefill {
+                if p.temperature <= 1e-5 {
+                    first_topk[0].0
+                } else {
+                    sampler.sample_from_topk(&first_topk, p)
+                }
+            } else if !first_logits.is_empty() {
+                let mut lg = first_logits.clone();
+                if !guard.in_think {
+                    if let Some(ref bm) = lang_mask {
+                        VocabLangTable::apply_bitmask_to_logits(bm, &mut lg);
+                    }
+                }
+                sampler.sample(&mut lg, &prompt_ids, p)
+            } else {
+                0
+            };
+            let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
+            let mut history = prompt_ids.clone();
+            let mut gen_ids = Vec::with_capacity(p.max_tokens.min(1024));
+            let mut raw_text = String::new();
+            let mut finish_reason = "length";
+            let mut done = p.max_tokens == 0;
+            if !done {
+                guard.observe(cur_tok);
+                if state.model.tok.is_stop(cur_tok) {
+                    finish_reason = "stop";
+                    done = true;
+                } else {
+                    let piece = utf8_dec.push_token(&state.model.tok, cur_tok);
+                    if is_muse && !piece.is_empty() { guard.observe_piece_muse(&piece); }
+                    if lang_mask.is_some() {
+                        state.model.set_slot_vocab_mask_active(slot_ids[i], !guard.in_think);
+                    }
+                    if !piece.is_empty() { raw_text.push_str(&piece); }
+                    gen_ids.push(cur_tok);
+                    history.push(cur_tok);
+                    slots_taken[i].n_decoded += 1;
+                    if p.stop.iter().any(|s| !s.is_empty() && raw_text.ends_with(s)) {
+                        for s in &p.stop {
+                            if !s.is_empty() && raw_text.ends_with(s) {
+                                let nl = raw_text.len() - s.len();
+                                raw_text.truncate(nl);
+                                break;
+                            }
+                        }
+                        finish_reason = "stop";
+                        done = true;
+                    } else if gen_ids.len() >= p.max_tokens {
+                        done = true;
+                    }
+                }
+            }
+            if !done && slots_taken[i].n_past < slots_taken[i].n_ctx {
+                active.push(i);
+            }
+            cands.push(CandState {
+                sampler, guard, utf8_dec, history, gen_ids, raw_text, cur_tok, finish_reason, eval_ms: 0.0, done,
+            });
+        }
+
+        while !active.is_empty() {
+            let need_full = active.iter().any(|&i| {
+                let p = &params_list[i];
+                let mid_u8 = lang_constraint.is_some() && !cands[i].guard.in_think && cands[i].utf8_dec.has_pending();
+                mid_u8 || (p.temperature > 1e-5 && !p.can_use_gpu_topk(crate::gpu_stream::MAX_GPU_TOPK))
+            });
+            let mut temporarily_unmasked = Vec::new();
+            let lm = if need_full {
+                for &i in &active {
+                    if lang_mask.is_some() && !cands[i].guard.in_think && cands[i].utf8_dec.has_pending() {
+                        state.model.set_slot_vocab_mask_active(slot_ids[i], false);
+                        temporarily_unmasked.push(i);
+                    }
+                }
+                crate::gpu_stream::LogitMode::Full
+            } else if active.iter().all(|&i| params_list[i].temperature <= 1e-5) {
+                crate::gpu_stream::LogitMode::Argmax
+            } else {
+                let mk = active.iter().map(|&i| params_list[i].top_k).max().unwrap_or(40).min(crate::gpu_stream::MAX_GPU_TOPK);
+                crate::gpu_stream::LogitMode::TopK(mk.max(1))
+            };
+            let cur_toks: Vec<u32> = active.iter().map(|&i| cands[i].cur_tok).collect();
+            // Gather `&mut Slot` slice for `active` indices safely via index sorting.
+            let mut active_refs: Vec<(usize, &mut crate::kv_cache::Slot)> = Vec::with_capacity(active.len());
+            for (j, sl) in slots_taken.iter_mut().enumerate() {
+                if active.contains(&j) {
+                    active_refs.push((j, sl));
+                }
+            }
+            active_refs.sort_by_key(|(j, _)| active.iter().position(|&a| a == *j).unwrap_or(0));
+            let mut slot_muts: Vec<&mut crate::kv_cache::Slot> = active_refs.into_iter().map(|(_, s)| s).collect();
+            let step_out = state.model.forward_multi_slot_lockstep(&mut slot_muts, &cur_toks, lm)?;
+            for i in temporarily_unmasked {
+                state.model.set_slot_vocab_mask_active(slot_ids[i], !cands[i].guard.in_think);
+            }
+            let vocab = state.model.cfg.vocab_size;
+            let mut next_active = Vec::with_capacity(active.len());
+            for (ai, &i) in active.iter().enumerate() {
+                let p = &params_list[i];
+                let c = &mut cands[i];
+                let next_tok = if let Some(forced) = c.guard.next_forced() {
+                    forced
+                } else if !step_out.argmax_ids.is_empty() {
+                    step_out.argmax_ids[ai]
+                } else if !step_out.topk.is_empty() {
+                    if p.temperature <= 1e-5 {
+                        step_out.topk[ai][0].0
+                    } else {
+                        c.sampler.sample_from_topk(&step_out.topk[ai], p)
+                    }
+                } else {
+                    let mut lg = step_out.logits[ai * vocab..(ai + 1) * vocab].to_vec();
+                    if let (Some(lc), false) = (lang_constraint, c.guard.in_think) {
+                        if c.utf8_dec.has_pending() {
+                            state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                &state.model.tok, c.utf8_dec.pending_bytes(), lc.allowed_scripts, &lc.exempt_chars, &mut lg,
+                            );
+                        }
+                    }
+                    c.sampler.sample(&mut lg, &c.history, p)
+                };
+                c.cur_tok = next_tok;
+                c.guard.observe(next_tok);
+                if state.model.tok.is_stop(next_tok) {
+                    c.finish_reason = "stop";
+                    c.done = true;
+                    c.eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    let piece = c.utf8_dec.push_token(&state.model.tok, next_tok);
+                    if is_muse && !piece.is_empty() { c.guard.observe_piece_muse(&piece); }
+                    if lang_mask.is_some() {
+                        state.model.set_slot_vocab_mask_active(slot_ids[i], !c.guard.in_think);
+                    }
+                    if !piece.is_empty() { c.raw_text.push_str(&piece); }
+                    c.gen_ids.push(next_tok);
+                    c.history.push(next_tok);
+                    slots_taken[i].n_decoded += 1;
+                    if p.stop.iter().any(|s| !s.is_empty() && c.raw_text.ends_with(s)) {
+                        for s in &p.stop {
+                            if !s.is_empty() && c.raw_text.ends_with(s) {
+                                let nl = c.raw_text.len() - s.len();
+                                c.raw_text.truncate(nl);
+                                break;
+                            }
+                        }
+                        c.finish_reason = "stop";
+                        c.done = true;
+                        c.eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+                    } else if c.gen_ids.len() >= p.max_tokens || slots_taken[i].n_past >= slots_taken[i].n_ctx {
+                        c.done = true;
+                        c.eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
+                if !c.done {
+                    next_active.push(i);
+                }
+                let live = &state.slot_live[slot_ids[i]];
+                live.n_decoded.store(slots_taken[i].n_decoded as u64, Ordering::Relaxed);
+                live.n_past.store(slots_taken[i].n_past as u64, Ordering::Relaxed);
+                live.n_remain.store(p.max_tokens.saturating_sub(c.gen_ids.len()) as u64, Ordering::Relaxed);
+            }
+            active = next_active;
+        }
+        let wall_eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
+        let mut out = Vec::with_capacity(k_cnt);
+        for (i, mut c) in cands.into_iter().enumerate() {
+            if c.finish_reason == "length" {
+                c.utf8_dec.drop_incomplete_trailing_prefix();
+            }
+            let rem = c.utf8_dec.flush();
+            if !rem.is_empty() { c.raw_text.push_str(&rem); }
+            let ev_ms = if c.eval_ms > 0.0 { c.eval_ms } else { wall_eval_ms };
+            out.push(GenResult {
+                text: c.raw_text,
+                prompt_n,
+                eval_n: c.gen_ids.len(),
+                reuse_n: if i == 0 { reuse_n } else { prompt_n },
+                prompt_ms: if i == 0 { prompt_ms } else { 0.0 },
+                eval_ms: ev_ms,
+                finish_reason: c.finish_reason,
+                draft_accepted: 0,
+                draft_proposed: 0,
+                use_gpu_stream: true,
+                slot_id: slot_ids[i],
+                slot_n_ctx: slots_taken[i].n_ctx,
+                n_past_end: slots_taken[i].n_past,
+                mtp_accept_ema: slots_taken[i].mtp_accept_ema,
+                checkpoint_positions: slots_taken[i].checkpoint_positions(),
+                output_lang_label: output_lang_label.clone(),
+            });
+        }
+        state.model.save_prefill_checkpoint_from_mapped(&mut slots_taken[0]);
+        state.model.save_slot_checkpoint_gpu(&mut slots_taken[0]);
+        state.model.ram_snapshot_slot(&slots_taken[0]);
+        Ok(out)
+    })();
+
+    {
+        let mut pool = state.kv_pool.lock().unwrap();
+        for (i, mut sl) in slots_taken.into_iter().enumerate() {
+            let sid = slot_ids[i];
+            pool.clock = pool.clock.wrapping_add(1);
+            sl.busy = false;
+            sl.last_used_seq = pool.clock;
+            pool.slots[sid] = sl;
+            state.model.set_slot_vocab_mask_active(sid, false);
+            state.model.notify_slot_released(sid);
+            state.slot_live[sid].busy.store(false, Ordering::Relaxed);
+        }
+    }
+    res.map(Some)
+}
+
 /// How long a request may wait for a free slot.
 const SLOT_WAIT: Duration = Duration::from_secs(600);
 
@@ -966,6 +1752,7 @@ fn generate_for_prompt(
     started_in_think: bool,
     params: &SamplingParams,
     slot_role: SlotRole,
+    lang_constraint: Option<&ResolvedLangConstraint>,
     mut on_delta: Option<&mut dyn FnMut(&str) -> bool>,
 ) -> Result<GenResult, String> {
     let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
@@ -1129,11 +1916,19 @@ fn generate_for_prompt(
         taken
     };
     let use_gpu_stream = state.model.has_gpu_stream();
+    let lang_mask = lang_constraint.map(|c| state.model.vocab_lang.build_mask(c.allowed_scripts, &c.exempt_chars));
+    let output_lang_label = lang_constraint.map(|c| c.label.clone());
     let mut res = (|| {
         if let Some(f) = fork.filter(|_| reuse_n > 0) {
             state.model.sync_gpu_slot_after_fork(&slot, f, reuse_n);
         } else {
             state.model.sync_gpu_slot_after_acquire(&slot, reuse_n);
+        }
+        if let Some(ref bm) = lang_mask {
+            state.model.set_slot_vocab_mask(slot.id, Some(bm));
+            state.model.set_slot_vocab_mask_active(slot.id, !started_in_think);
+        } else {
+            state.model.set_slot_vocab_mask_active(slot.id, false);
         }
         state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
@@ -1261,6 +2056,11 @@ fn generate_for_prompt(
             } else if !first_topk.is_empty() {
                 sampler.sample_from_topk(&first_topk, params)
             } else {
+                if !guard.in_think {
+                    if let Some(ref bm) = lang_mask {
+                        VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                    }
+                }
                 sampler.sample(&mut logits, &history, params)
             };
             let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
@@ -1271,6 +2071,12 @@ fn generate_for_prompt(
                     return true;
                 }
                 let piece = utf8_dec.push_token(&state.model.tok, tid);
+                if is_muse && !piece.is_empty() {
+                    guard.observe_piece_muse(&piece);
+                }
+                if lang_mask.is_some() {
+                    state.model.set_slot_vocab_mask_active(slot.id, !guard.in_think);
+                }
                 if !piece.is_empty() {
                     raw_text.push_str(&piece);
                     if let Some(cb) = on_delta.as_deref_mut() {
@@ -1300,9 +2106,16 @@ fn generate_for_prompt(
                 let stop0 = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                 record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                 if !stop0 {
+                    let mut step_params = params.clone();
                     while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+                        step_params.stop_spec_after_tok = if lang_mask.is_some() && guard.in_think {
+                            guard.think_end_id
+                        } else {
+                            None
+                        };
+                        step_params.stop_spec_on_partial_utf8 = lang_mask.is_some() && !guard.in_think;
                         if let Some(forced) = guard.next_forced() {
-                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &step_params);
                             cur_tok = forced;
                             let stp = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                             record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
@@ -1311,14 +2124,33 @@ fn generate_for_prompt(
                             }
                             continue;
                         }
-                        let step = if want_dflash {
+                        let step = if let (Some(c), true) = (lang_constraint, !guard.in_think && utf8_dec.has_pending()) {
+                            // Mid-character multi-byte UTF-8 continuation (e.g. split Hangul/Emoji):
+                            // disable the clean-boundary GPU mask for this 1-token step while keeping
+                            // MTP/DFlash KV contiguous, then mask continuation bytes accurately on CPU.
+                            let mut lg = state.model.forward_single_unmasked_with_spec_refresh(
+                                &mut slot,
+                                cur_tok,
+                                want_mtp,
+                                want_dflash,
+                                !guard.in_think,
+                            );
+                            state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                &state.model.tok,
+                                utf8_dec.pending_bytes(),
+                                c.allowed_scripts,
+                                &c.exempt_chars,
+                                &mut lg,
+                            );
+                            Ok((0, 0, vec![sampler.sample(&mut lg, &history, &step_params)]))
+                        } else if want_dflash {
                             state.model.gpu_dflash_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &step_params,
                             )
                         } else if want_mtp {
                             state.model.gpu_mtp_step_with_sampler(
@@ -1327,7 +2159,7 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &step_params,
                             )
                         } else if want_ngram {
                             state.model.gpu_ngram_step_with_sampler(
@@ -1336,10 +2168,10 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &step_params,
                             )
                         } else {
-                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &step_params);
                             Ok((0, 0, no.into_iter().collect()))
                         };
                         match step {
@@ -1366,6 +2198,9 @@ fn generate_for_prompt(
                         }
                     }
                 }
+            }
+            if finish_reason == "length" {
+                utf8_dec.drop_incomplete_trailing_prefix();
             }
             let rem = utf8_dec.flush();
             if !rem.is_empty() {
@@ -1395,14 +2230,31 @@ fn generate_for_prompt(
                 n_past_end: slot.n_past,
                 mtp_accept_ema: slot.mtp_accept_ema,
                 checkpoint_positions: slot.checkpoint_positions(),
+                output_lang_label: output_lang_label.clone(),
             });
         }
 
         let mut utf8_dec_cpu = crate::tokenizer::Utf8StreamDecoder::default();
-        while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+        let mut client_left = false;
+        while !client_left && gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
             let next_id = if let Some(forced) = guard.next_forced() {
                 forced
             } else {
+                if !guard.in_think {
+                    if let (Some(c), Some(ref bm)) = (lang_constraint, &lang_mask) {
+                        if utf8_dec_cpu.has_pending() {
+                            state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                &state.model.tok,
+                                utf8_dec_cpu.pending_bytes(),
+                                c.allowed_scripts,
+                                &c.exempt_chars,
+                                &mut logits,
+                            );
+                        } else {
+                            VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                        }
+                    }
+                }
                 sampler.sample(&mut logits, &history, params)
             };
             guard.observe(next_id);
@@ -1412,6 +2264,9 @@ fn generate_for_prompt(
                 break;
             }
             let piece = utf8_dec_cpu.push_token(&state.model.tok, next_id);
+            if is_muse && !piece.is_empty() {
+                guard.observe_piece_muse(&piece);
+            }
             if !piece.is_empty() {
                 raw_text.push_str(&piece);
                 if let Some(cb) = on_delta.as_deref_mut() {
@@ -1461,6 +2316,21 @@ fn generate_for_prompt(
                         break;
                     }
                     draft_proposed += 1;
+                    if !guard.in_think {
+                        if let (Some(c), Some(ref bm)) = (lang_constraint, &lang_mask) {
+                            if utf8_dec_cpu.has_pending() {
+                                state.model.vocab_lang.apply_mid_utf8_cpu_mask(
+                                    &state.model.tok,
+                                    utf8_dec_cpu.pending_bytes(),
+                                    c.allowed_scripts,
+                                    &c.exempt_chars,
+                                    &mut logits,
+                                );
+                            } else {
+                                VocabLangTable::apply_bitmask_to_logits(bm, &mut logits);
+                            }
+                        }
+                    }
                     let argmax = logits
                         .iter()
                         .enumerate()
@@ -1469,6 +2339,7 @@ fn generate_for_prompt(
                         .unwrap_or(0);
                     if argmax == d_tok && params.temperature <= 1e-5 {
                         draft_accepted += 1;
+                        let was_in_think = guard.in_think;
                         guard.observe(d_tok);
                         if state.model.tok.is_stop(d_tok) {
                             finish_reason = "stop";
@@ -1488,25 +2359,39 @@ fn generate_for_prompt(
                                 n_past_end: slot.n_past,
                                 mtp_accept_ema: slot.mtp_accept_ema,
                                 checkpoint_positions: slot.checkpoint_positions(),
+                                output_lang_label: output_lang_label.clone(),
                             });
                         }
                         let dp = utf8_dec_cpu.push_token(&state.model.tok, d_tok);
+                        if is_muse && !dp.is_empty() {
+                            guard.observe_piece_muse(&dp);
+                        }
                         if !dp.is_empty() {
                             raw_text.push_str(&dp);
                             if let Some(cb) = on_delta.as_deref_mut() {
-                                cb(&dp);
+                                client_left = !cb(&dp);
                             }
                         }
                         gen_ids.push(d_tok);
                         history.push(d_tok);
                         slot.n_decoded += 1;
                         record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, false);
+                        if client_left {
+                            finish_reason = "stop";
+                            break;
+                        }
                         logits = state.model.eval_tokens(&mut slot, &[d_tok]);
+                        if was_in_think && !guard.in_think && lang_mask.is_some() {
+                            break;
+                        }
                     } else {
                         break;
                     }
                 }
             }
+        }
+        if finish_reason == "length" {
+            utf8_dec_cpu.drop_incomplete_trailing_prefix();
         }
         let rem_cpu = utf8_dec_cpu.flush();
         if !rem_cpu.is_empty() {
@@ -1534,6 +2419,7 @@ fn generate_for_prompt(
             n_past_end: slot.n_past,
             mtp_accept_ema: slot.mtp_accept_ema,
             checkpoint_positions: slot.checkpoint_positions(),
+            output_lang_label,
         })
     })();
 
@@ -1594,6 +2480,7 @@ fn generate_for_prompt(
         slot.busy = false;
         slot.last_used_seq = pool.clock;
         pool.slots[slot_id] = slot;
+        state.model.set_slot_vocab_mask_active(slot_id, false);
         state.model.notify_slot_released(slot_id);
         live.busy.store(false, Ordering::Relaxed);
         eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past_final);
@@ -1832,6 +2719,216 @@ impl ChatSseSplitter {
     }
 }
 
+pub fn classify_prompt_complexity(msgs: &[json::Val], has_tools: bool) -> (usize, &'static str) {
+    let mut text = String::new();
+    for m in msgs.iter().rev().take(3) {
+        let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(role, "user" | "tool") {
+            let vis = msg_visible_text(m);
+            if !vis.is_empty() {
+                text.push_str(&vis);
+                text.push('\n');
+            }
+        }
+    }
+    let low = text.to_ascii_lowercase();
+    let hard_markers = [
+        "[ans:", "prove", "step by step", "점화식", "경우의 수", "복잡도",
+        "[auto-diagnostics]", "[quality gate]", "compile error", "panicked at",
+        "borrow checker", "off-by-one", "deadlock", "fix this", "버그", "오류 수정",
+        "implement", "알고리즘", "구현해", "underflow", "mod ", "cycle detection",
+        "supersedes", "rollback",
+        "```", "fn ", "def ", "binary search", "closure", "mutable default",
+        "intervals", "utf-8", "utf8",
+    ];
+    let hit = hard_markers.iter().any(|k| low.contains(k));
+    if hit {
+        (3, "deliberate_hard")
+    } else if has_tools && text.len() > 600 && (low.contains("error:") || low.contains("failed")) {
+        (3, "deliberate_recovery")
+    } else {
+        (1, "fast_simple")
+    }
+}
+
+fn canonical_answer_signature(content: &str, tool_calls: &[crate::chat::ToolCall], user_text: &str) -> Option<String> {
+    if !tool_calls.is_empty() {
+        let tc = &tool_calls[0];
+        let primary = json::parse(&tc.arguments)
+            .ok()
+            .and_then(|v| {
+                v.get("path")
+                    .or_else(|| v.get("command"))
+                    .or_else(|| v.get("cmd"))
+                    .or_else(|| v.get("pattern"))
+                    .or_else(|| v.get("text"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        return Some(format!("tool:{}:{}", tc.name, primary));
+    }
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pos) = trimmed.rfind("[ANS:") {
+        let rest = &trimmed[pos + 5..];
+        if let Some(end) = rest.find(']') {
+            let inner = rest[..end].trim().to_ascii_lowercase();
+            if !inner.is_empty() {
+                return Some(format!("ans:{}", inner));
+            }
+        }
+    }
+    if let Some(a) = trimmed.find('{') {
+        if let Some(b) = trimmed.rfind('}') {
+            if b >= a {
+                if let Ok(json::Val::Obj(map)) = json::parse(&trimmed[a..=b]) {
+                    let mut parts = Vec::new();
+                    for (k, v) in map {
+                        parts.push(format!("{}={}", k, v.to_json()));
+                    }
+                    return Some(format!("json:{}", parts.join(",")));
+                }
+            }
+        }
+    }
+    let ulow = user_text.to_ascii_lowercase();
+    if ulow.contains("[ans:") || ulow.contains("how many") || ulow.contains("compute") || ulow.contains("smallest") {
+        let mut last_num = None;
+        let mut cur = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_ascii_digit() || (ch == '-' && cur.is_empty()) {
+                cur.push(ch);
+            } else {
+                if !cur.is_empty() && cur != "-" {
+                    last_num = Some(std::mem::take(&mut cur));
+                } else {
+                    cur.clear();
+                }
+            }
+        }
+        if !cur.is_empty() && cur != "-" {
+            last_num = Some(cur);
+        }
+        return last_num.map(|n| format!("num:{}", n));
+    }
+    None
+}
+
+fn check_fenced_blocks_syntax(content: &str) -> (bool, usize) {
+    let mut defects = 0usize;
+    let mut rest = content;
+    while let Some(a) = rest.find("```") {
+        let after = &rest[a + 3..];
+        let nl = after.find('\n');
+        let lang = nl.map(|p| after[..p].trim().to_ascii_lowercase()).unwrap_or_default();
+        let body_start = nl.map(|p| p + 1).unwrap_or(0);
+        let after_lang = &after[body_start..];
+        let Some(b) = after_lang.find("```") else {
+            defects += 1;
+            break;
+        };
+        let block = after_lang[..b].trim();
+        if lang == "json" {
+            if json::parse(block).is_err() {
+                defects += 1;
+            }
+        } else if matches!(lang.as_str(), "rust" | "rs" | "python" | "py" | "js" | "javascript" | "ts" | "typescript") {
+            if !crate::bench_intel::has_balanced_delimiters(block) {
+                defects += 1;
+            }
+        }
+        rest = &after_lang[b + 3..];
+    }
+    (defects == 0, defects)
+}
+
+fn score_candidate(
+    content: &str,
+    tool_calls: &[crate::chat::ToolCall],
+    finish_reason: &str,
+    lang_c: Option<&ResolvedLangConstraint>,
+    user_text: &str,
+) -> f64 {
+    let mut score = 0.0f64;
+    let ufffd = content.chars().filter(|&c| c == '\u{FFFD}').count();
+    score += if ufffd == 0 { 30.0 } else { -200.0 };
+    if finish_reason != "length" && (!content.trim().is_empty() || !tool_calls.is_empty()) {
+        score += 25.0;
+    } else {
+        score -= 60.0;
+    }
+    let mut lang_ok = true;
+    if let Some(lc) = lang_c {
+        for ch in content.chars() {
+            let s = crate::lang_guard::char_script(ch);
+            if s != crate::lang_guard::SCRIPT_COMMON && (s & lc.allowed_scripts) == 0 && !lc.exempt_chars.contains(&ch) {
+                lang_ok = false;
+                break;
+            }
+        }
+    }
+    score += if lang_ok { 15.0 } else { -80.0 };
+
+    let mut syntax_defects = 0usize;
+    let (_, code_def) = check_fenced_blocks_syntax(content);
+    syntax_defects += code_def;
+    for tc in tool_calls {
+        if json::parse(&tc.arguments).is_err() {
+            syntax_defects += 1;
+        }
+    }
+    let ulow = user_text.to_ascii_lowercase();
+    if tool_calls.is_empty() && ulow.contains("json") && ulow.contains("only") {
+        let s = content.trim();
+        let ok = json::parse(s).is_ok()
+            || s.find('{')
+                .and_then(|a| s.rfind('}').map(|b| b >= a && json::parse(&s[a..=b]).is_ok()))
+                .unwrap_or(false);
+        if !ok {
+            syntax_defects += 1;
+        }
+    }
+    if syntax_defects == 0 {
+        score += 20.0;
+    } else {
+        score -= 45.0 * (syntax_defects as f64);
+    }
+    score
+}
+
+fn is_clean_readonly_tool_call(content: &str, tool_calls: &[crate::chat::ToolCall]) -> bool {
+    if tool_calls.is_empty() || content.contains('\u{FFFD}') {
+        return false;
+    }
+    tool_calls.iter().all(|tc| {
+        matches!(tc.name.as_str(), "read_file" | "list_dir" | "grep" | "find_files")
+            && json::parse(&tc.arguments).is_ok()
+    })
+}
+
+fn parse_best_of_mode(v: &json::Val, msgs: &[json::Val], has_tools: bool) -> (usize, String, bool) {
+    let raw = v.get("best_of");
+    let adaptive_flag = v.get("adaptive_compute").and_then(|x| x.as_bool()).unwrap_or(false);
+    match raw {
+        Some(json::Val::Str(s)) if s.eq_ignore_ascii_case("auto") => {
+            let (n, reason) = classify_prompt_complexity(msgs, has_tools);
+            (n, format!("auto:{}", reason), true)
+        }
+        Some(json::Val::Num(n)) => {
+            let k = (*n as isize).clamp(1, 4) as usize;
+            (k, format!("fixed:{}", k), false)
+        }
+        _ if adaptive_flag => {
+            let (n, reason) = classify_prompt_complexity(msgs, has_tools);
+            (n, format!("auto:{}", reason), true)
+        }
+        _ => (1, "off".to_string(), false),
+    }
+}
+
 /// Execute a non-streaming OpenAI chat/completion request directly in-process
 /// with zero HTTP/TCP serialization overhead.
 pub fn complete_chat_value(
@@ -1862,16 +2959,22 @@ pub fn complete_chat_value(
         v.get("tools").and_then(|x| x.as_arr())
     };
     let known_tools = collect_tool_names(raw_tools);
+    let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+    let (target_n, mut best_of_mode, is_auto_mode) = if is_chat {
+        parse_best_of_mode(v, msgs_slice, raw_tools.map(|t| !t.is_empty()).unwrap_or(false))
+    } else {
+        (1, "off".to_string(), false)
+    };
 
     let (prompt, started_in_think) = if is_chat {
-        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let exp_msgs = expand_multimodal_messages(msgs_slice);
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
         format_chat_prompt(
             &state.model.cfg.arch_str,
             has_im,
             has_l3,
-            msgs,
+            &exp_msgs,
             raw_tools,
             enable_thinking,
             effort,
@@ -1881,29 +2984,204 @@ pub fn complete_chat_value(
         (v.get("prompt").and_then(|x| x.as_str()).unwrap_or("").to_string(), false)
     };
 
+    let user_text = if is_chat {
+        msgs_slice
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(|x| x.as_str()) == Some("user"))
+            .map(msg_visible_text)
+            .unwrap_or_default()
+    } else {
+        prompt.clone()
+    };
+
     let model_name = primary_alias(&state.model.model_alias);
     let req_id = format!("ferrum-{}", unix_now());
-    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, None)
-        .map_err(|e| (503u16, e))?;
+    let lang_c = resolve_request_output_lang(state, v, is_chat, &prompt);
+
+    struct Cand {
+        gen: GenResult,
+        reasoning: String,
+        content: String,
+        tcs: Vec<crate::chat::ToolCall>,
+        fr: &'static str,
+        base_score: f64,
+        sig: Option<String>,
+    }
+
+    let mut cands: Vec<Cand> = Vec::with_capacity(target_n);
+    let mut total_search_tokens = 0usize;
+    let has_tools_nonempty = raw_tools.map(|t| !t.is_empty()).unwrap_or(false);
+    let mut params_all: Vec<SamplingParams> = Vec::with_capacity(target_n);
+    for idx in 0..target_n {
+        let mut p_i = params.clone();
+        if idx > 0 {
+            p_i.temperature = (params.temperature.max(0.35) + 0.12 * (idx - 1) as f32).min(1.0);
+            p_i.top_k = params.top_k.max(20);
+            p_i.top_p = 0.95;
+            p_i.seed = params.seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(idx as u64));
+            if target_n > 1 && p_i.reasoning_budget.is_none() && started_in_think && p_i.max_tokens >= 256 {
+                let pct = if idx == 1 { 58 } else { 45 };
+                p_i.reasoning_budget = Some(((p_i.max_tokens * pct) / 100).max(96) as i64);
+            }
+        }
+        params_all.push(p_i);
+    }
+
+    let mut batched_done = false;
+    let mut stop_search = false;
+    if target_n >= 2 && target_n <= 4 && (!is_auto_mode || !has_tools_nonempty) {
+        if let Ok(Some(batch_gens)) = generate_best_of_n_batched(
+            state, &prompt, started_in_think, &params_all, slot_role, lang_c.as_ref(),
+        ) {
+            batched_done = true;
+            for gen in batch_gens {
+                total_search_tokens += gen.eval_n;
+                let (reasoning, content, tcs, fr) = if is_chat {
+                    let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+                    let fr_s = if !tc.is_empty() { "tool_calls" } else { gen.finish_reason };
+                    (r, c, tc, fr_s)
+                } else {
+                    (String::new(), gen.text.clone(), Vec::new(), gen.finish_reason)
+                };
+                let base_score = score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text);
+                let sig = canonical_answer_signature(&content, &tcs, &user_text);
+                cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
+            }
+            if target_n >= 3 && cands.len() == 2 {
+                let prev = [(cands[0].sig.as_deref(), cands[0].fr, cands[0].base_score)];
+                if should_consensus_early_stop(target_n, &prev, cands[1].sig.as_deref(), cands[1].fr, cands[1].base_score) {
+                    stop_search = true;
+                }
+            }
+        }
+    }
+
+    let start_idx = if batched_done { cands.len() } else { 0 };
+    if !stop_search {
+        for idx in start_idx..target_n {
+            let p_i = &params_all[idx];
+            let gen = generate_for_prompt(state, &prompt, started_in_think, p_i, slot_role, lang_c.as_ref(), None)
+                .map_err(|e| (503u16, e))?;
+            total_search_tokens += gen.eval_n;
+            let (reasoning, content, tcs, fr) = if is_chat {
+                let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+                let fr_s = if !tc.is_empty() { "tool_calls" } else { gen.finish_reason };
+                (r, c, tc, fr_s)
+            } else {
+                (String::new(), gen.text.clone(), Vec::new(), gen.finish_reason)
+            };
+            let base_score = if target_n > 1 {
+                score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text)
+            } else {
+                0.0
+            };
+            let sig = if target_n > 1 {
+                canonical_answer_signature(&content, &tcs, &user_text)
+            } else {
+                None
+            };
+            let prev_meta: Vec<(Option<&str>, &str, f64)> = cands
+                .iter()
+                .map(|c| (c.sig.as_deref(), c.fr, c.base_score))
+                .collect();
+            let consensus_exit = should_consensus_early_stop(target_n, &prev_meta, sig.as_deref(), fr, base_score);
+            let early_exit = (is_auto_mode && idx == 0 && target_n > 1 && is_clean_readonly_tool_call(&content, &tcs))
+                || consensus_exit;
+            cands.push(Cand { gen, reasoning, content, tcs, fr, base_score, sig });
+            if early_exit {
+                break;
+            }
+        }
+    }
+
+    if is_auto_mode
+        && target_n == 1
+        && started_in_think
+        && params.reasoning_budget.is_none()
+        && params.max_tokens >= 192
+        && cands.len() == 1
+        && cands[0].fr == "length"
+        && cands[0].content.trim().is_empty()
+        && cands[0].tcs.is_empty()
+    {
+        let mut p_rescue = params.clone();
+        p_rescue.reasoning_budget = Some((params.max_tokens / 2).max(64) as i64);
+        p_rescue.temperature = params.temperature.max(0.2);
+        p_rescue.top_k = params.top_k.max(20);
+        p_rescue.top_p = 0.95;
+        p_rescue.seed = params.seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64);
+        if let Ok(gen_r) = generate_for_prompt(state, &prompt, started_in_think, &p_rescue, slot_role, lang_c.as_ref(), None) {
+            total_search_tokens += gen_r.eval_n;
+            let (reasoning, content, tcs, fr) = if is_chat {
+                let (r, c, tc) = extract_reasoning_and_tools_with_known(&gen_r.text, started_in_think, &known_tools);
+                let fr_s = if !tc.is_empty() { "tool_calls" } else { gen_r.finish_reason };
+                (r, c, tc, fr_s)
+            } else {
+                (String::new(), gen_r.text.clone(), Vec::new(), gen_r.finish_reason)
+            };
+            cands[0].base_score = score_candidate(&cands[0].content, &cands[0].tcs, cands[0].fr, lang_c.as_ref(), &user_text);
+            let r_score = score_candidate(&content, &tcs, fr, lang_c.as_ref(), &user_text);
+            let sig = canonical_answer_signature(&content, &tcs, &user_text);
+            cands.push(Cand { gen: gen_r, reasoning, content, tcs, fr, base_score: r_score, sig });
+            best_of_mode = "auto:trunc_rescue".to_string();
+        }
+    }
+
+    let evaluated = cands.len();
+    let mut sig_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for c in &cands {
+        if let Some(ref s) = c.sig {
+            *sig_counts.entry(s.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut winner_idx = 0usize;
+    let mut winner_score = f64::NEG_INFINITY;
+    let mut consensus_count = 1usize;
+    for (idx, c) in cands.iter().enumerate() {
+        let cluster = c.sig.as_ref().and_then(|s| sig_counts.get(s).copied()).unwrap_or(1);
+        let total = c.base_score + 22.0 * (cluster.saturating_sub(1) as f64);
+        if total > winner_score {
+            winner_score = total;
+            winner_idx = idx;
+            consensus_count = cluster;
+        }
+    }
+    let win = cands.swap_remove(winner_idx);
+    let gen = win.gen;
+    let reasoning_out = win.reasoning;
+    let content_out = win.content;
+    let tcs = win.tcs;
+    let final_fr = win.fr;
 
     let mut usage = BTreeMap::new();
     usage.insert("prompt_tokens".to_string(), json::Val::Num(gen.prompt_n as f64));
     usage.insert("completion_tokens".to_string(), json::Val::Num(gen.eval_n as f64));
     usage.insert("total_tokens".to_string(), json::Val::Num((gen.prompt_n + gen.eval_n) as f64));
+    if evaluated > 1 {
+        usage.insert("total_completion_tokens_search".to_string(), json::Val::Num(total_search_tokens as f64));
+    }
 
     let timings_val = build_timings_json(&gen);
-    let telemetry_val = build_ferrum_telemetry_json(&gen);
+    let mut telemetry_map = match build_ferrum_telemetry_json(&gen) {
+        json::Val::Obj(m) => m,
+        _ => BTreeMap::new(),
+    };
+    telemetry_map.insert("best_of_mode".to_string(), json::Val::Str(best_of_mode));
+    telemetry_map.insert("candidates_evaluated".to_string(), json::Val::Num(evaluated as f64));
+    telemetry_map.insert("winner_index".to_string(), json::Val::Num(winner_idx as f64));
+    telemetry_map.insert("winner_score".to_string(), json::Val::Num(winner_score));
+    telemetry_map.insert("consensus_count".to_string(), json::Val::Num(consensus_count as f64));
+    let telemetry_val = json::Val::Obj(telemetry_map);
 
     let mut choice = BTreeMap::new();
     choice.insert("index".to_string(), json::Val::Num(0.0));
-    let (reasoning_out, content_out, tool_calls_json_out, final_fr) = if is_chat {
-        let (reasoning, content, tcs) =
-            extract_reasoning_and_tools_with_known(&gen.text, started_in_think, &known_tools);
+    let tool_calls_json_out = if is_chat {
         let mut msg = BTreeMap::new();
         msg.insert("role".to_string(), json::Val::Str("assistant".to_string()));
-        msg.insert("content".to_string(), json::Val::Str(content.clone()));
-        if !reasoning.is_empty() {
-            msg.insert("reasoning_content".to_string(), json::Val::Str(reasoning.clone()));
+        msg.insert("content".to_string(), json::Val::Str(content_out.clone()));
+        if !reasoning_out.is_empty() {
+            msg.insert("reasoning_content".to_string(), json::Val::Str(reasoning_out.clone()));
         }
         let tc_vals: Vec<json::Val> = tcs.iter().map(|t| t.to_openai_json()).collect();
         let tc_json = if tc_vals.is_empty() {
@@ -1911,22 +3189,18 @@ pub fn complete_chat_value(
         } else {
             json::Val::Arr(tc_vals.clone()).to_json()
         };
-        let fr = if !tcs.is_empty() {
+        if !tcs.is_empty() {
             msg.insert("tool_calls".to_string(), json::Val::Arr(tc_vals));
-            "tool_calls"
-        } else {
-            gen.finish_reason
-        };
+        }
         choice.insert("message".to_string(), json::Val::Obj(msg));
-        choice.insert("finish_reason".to_string(), json::Val::Str(fr.to_string()));
-        (reasoning, content, tc_json, fr)
+        choice.insert("finish_reason".to_string(), json::Val::Str(final_fr.to_string()));
+        tc_json
     } else {
         choice.insert("text".to_string(), json::Val::Str(gen.text.clone()));
         choice.insert("finish_reason".to_string(), json::Val::Str(gen.finish_reason.to_string()));
-        (String::new(), gen.text.clone(), "[]".to_string(), gen.finish_reason)
+        "[]".to_string()
     };
     if let Some(ref fw) = state.flywheel {
-        let msgs_slice = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
         let messages_json = if is_chat {
             json::Val::Arr(msgs_slice.to_vec()).to_json()
         } else {
@@ -1969,6 +3243,7 @@ pub fn complete_chat_value(
     root.insert("usage".to_string(), json::Val::Obj(usage));
     root.insert("timings".to_string(), timings_val);
     root.insert("ferrum_telemetry".to_string(), telemetry_val);
+    maybe_auto_rebalance_experts(state);
     Ok(json::Val::Obj(root))
 }
 
@@ -2021,14 +3296,15 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
         v.get("tools").and_then(|x| x.as_arr())
     };
     let (prompt, started_in_think) = if is_chat {
-        let msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let raw_msgs = v.get("messages").and_then(|x| x.as_arr()).unwrap_or(&[]);
+        let exp_msgs = expand_multimodal_messages(raw_msgs);
         let has_im = state.model.tok.token_to_id.contains_key("<|im_start|>");
         let has_l3 = state.model.tok.token_to_id.contains_key("<|start_header_id|>");
         format_chat_prompt(
             &state.model.cfg.arch_str,
             has_im,
             has_l3,
-            msgs,
+            &exp_msgs,
             raw_tools,
             enable_thinking,
             effort,
@@ -2046,6 +3322,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     let mut sock_clone = writer.try_clone().ok();
     let mut splitter = ChatSseSplitter::new(started_in_think);
     let mut alive = true;
+    let mut last_probe = Instant::now();
     let mut cb = |piece: &str| -> bool {
         if let Some(ref mut s) = sock_clone {
             if piece.is_empty() {
@@ -2055,13 +3332,19 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
                 splitter.push(piece, |r, c| {
                     alive &= write_sse_delta(s, &req_id, &model_name, true, r, c, None);
                 });
+                // A tool call is held back until it is whole, so nothing else would notice a closed connection.
+                if splitter.in_tool_call && last_probe.elapsed().as_millis() >= 1000 {
+                    last_probe = Instant::now();
+                    alive &= s.write_all(b": tool call\n\n").is_ok();
+                }
             } else {
                 alive &= write_sse_delta(s, &req_id, &model_name, false, None, Some(piece), None);
             }
         }
         alive
     };
-    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, Some(&mut cb));
+    let lang_c = resolve_request_output_lang(state, &v, is_chat, &prompt);
+    let gen = generate_for_prompt(state, &prompt, started_in_think, &params, slot_role, lang_c.as_ref(), Some(&mut cb));
     let mut fr = gen.as_ref().map(|g| g.finish_reason).unwrap_or("stop");
     let mut sse_tc_json = "[]".to_string();
     if is_chat {
@@ -2157,6 +3440,7 @@ fn handle_completion(writer: &mut TcpStream, state: &ServerState, body: &str, is
     }
     let _ = writer.write_all(format!("data: {}\n\ndata: [DONE]\n\n", json::Val::Obj(done).to_json()).as_bytes());
     let _ = writer.flush();
+    maybe_auto_rebalance_experts(state);
     true
 }
 
@@ -2312,8 +3596,101 @@ mod tests {
     }
 
     #[test]
+    fn v024_cluster_continuum_rebalance_and_multimodal_ui() {
+        let p = std::env::temp_dir().join(format!("ferrum_srv_v024_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-v024".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, false, None));
+        let srv = spawn_ephemeral_server(Arc::clone(&st)).unwrap();
+        let http_req = |raw: &str| -> String {
+            let mut s = TcpStream::connect(format!("127.0.0.1:{}", srv.port)).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let ui = http_req("GET /ui HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(ui.contains("200 OK") && ui.contains("Engine, Residency &amp; Cluster") && ui.contains("Continuum 4-Tier Memory"));
+        let ctm = http_req("GET /v1/continuum/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(ctm.contains("200 OK") && ctm.contains("\"l0_tokens\""));
+        let cl = http_req("GET /v1/cluster/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        assert!(cl.contains("200 OK") && cl.contains("\"peers\""));
+        let reb = http_req("POST /v1/experts/rebalance HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        assert!(reb.contains("200 OK") && reb.contains("\"swaps_performed\""));
+        maybe_auto_rebalance_experts(&st);
+
+        let mut bmp = vec![0u8; 54 + 8];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54..60].copy_from_slice(&[255, 255, 255, 0, 0, 0]);
+        let uri = format!("data:image/bmp;base64,{}", crate::vision::base64_encode(&bmp));
+        let msg = json::parse(&format!(
+            r#"{{"role":"user","content":[{{"type":"text","text":"look"}},{{"type":"image_url","image_url":{{"url":"{}"}}}}]}}"#,
+            uri
+        )).unwrap();
+        let msgs_in = [msg];
+        let exp = expand_multimodal_messages(&msgs_in);
+        let txt = exp[0].get("content").and_then(|v| v.as_str()).unwrap();
+        assert!(txt.contains("BMP 2x1") && txt.contains("look"), "{}", txt);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v025_adaptive_best_of_n_complexity_and_consensus() {
+        let simple = vec![json::parse(r#"{"role":"user","content":"안녕하세요, 오늘 날씨 어때요?"}"#).unwrap()];
+        assert_eq!(classify_prompt_complexity(&simple, false), (1, "fast_simple"));
+
+        let hard = vec![json::parse(r#"{"role":"user","content":"Fix this compile error in Rust step by step. End with [ANS:32]."}"#).unwrap()];
+        assert_eq!(classify_prompt_complexity(&hard, false), (3, "deliberate_hard"));
+
+        let s_good = score_candidate("```rust\nfn f() { let x = 1; }\n```\n[ANS:32]", &[], "stop", None, "End with [ANS:32].");
+        let s_bad = score_candidate("```rust\nfn f() { let x = 1;\n```", &[], "length", None, "End with [ANS:32].");
+        assert!(s_good > s_bad + 80.0, "good={} bad={}", s_good, s_bad);
+        assert_eq!(canonical_answer_signature("Result [ANS: 32]", &[], "compute").as_deref(), Some("ans:32"));
+
+        let p = std::env::temp_dir().join(format!("ferrum_srv_v025_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-v025".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, true, None));
+        let req_simple = json::parse(r#"{"messages":[{"role":"user","content":"hi"}],"best_of":"auto","max_tokens":4,"temperature":0.0}"#).unwrap();
+        let r_s = complete_chat_value(&st, &req_simple, true).unwrap();
+        assert_eq!(r_s.get("ferrum_telemetry").and_then(|t| t.get("candidates_evaluated")).and_then(|x| x.as_usize()), Some(1));
+        assert_eq!(r_s.get("ferrum_telemetry").and_then(|t| t.get("best_of_mode")).and_then(|x| x.as_str()), Some("auto:fast_simple"));
+
+        let req_hard = json::parse(r#"{"messages":[{"role":"user","content":"Compute step by step [ANS:1]"}],"best_of":3,"max_tokens":4,"temperature":0.0}"#).unwrap();
+        let r_h = complete_chat_value(&st, &req_hard, true).unwrap();
+        assert_eq!(r_h.get("ferrum_telemetry").and_then(|t| t.get("candidates_evaluated")).and_then(|x| x.as_usize()), Some(3));
+        assert!(r_h.get("usage").and_then(|u| u.get("total_completion_tokens_search")).and_then(|x| x.as_usize()).unwrap_or(0) >= 3);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v026_bestof_consensus_early_stop_unit() {
+        let clean0 = [(Some("ans:42"), "stop", 15.0)];
+        assert!(should_consensus_early_stop(3, &clean0, Some("ans:42"), "stop", 12.0));
+        assert!(!should_consensus_early_stop(3, &clean0, Some("ans:99"), "stop", 12.0));
+        assert!(!should_consensus_early_stop(3, &clean0, Some("ans:42"), "length", 12.0));
+        assert!(!should_consensus_early_stop(3, &clean0, Some("ans:42"), "stop", 0.0));
+        assert!(!should_consensus_early_stop(3, &clean0, None, "stop", 12.0));
+        assert!(!should_consensus_early_stop(2, &clean0, Some("ans:42"), "stop", 12.0));
+        let trunc0 = [(Some("ans:42"), "length", 15.0)];
+        assert!(!should_consensus_early_stop(3, &trunc0, Some("ans:42"), "stop", 12.0));
+    }
+
+    #[test]
     fn full_slots_queue_and_a_client_that_left_frees_its_slot() {
-        let p = std::env::temp_dir().join("ferrum_srv_queue_test.gguf");
+        let p = std::env::temp_dir().join(format!("ferrum_srv_queue_{}.gguf", std::process::id()));
         std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
         let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
         let mut opts = LoadOptions::default();
@@ -2327,13 +3704,13 @@ mod tests {
         st.kv_pool.lock().unwrap().slots[0].busy = true;
         let waiting = {
             let (st, sp) = (Arc::clone(&st), sp.clone());
-            std::thread::spawn(move || generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, None).map(|g| g.eval_n))
+            std::thread::spawn(move || generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, None, None).map(|g| g.eval_n))
         };
         std::thread::sleep(Duration::from_millis(300));
         assert!(!waiting.is_finished());
         // One whose client goes away meanwhile gives up its place.
         let mut gone = |_: &str| false;
-        let r = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, Some(&mut gone));
+        let r = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, None, Some(&mut gone));
         assert!(r.is_err());
         st.kv_pool.lock().unwrap().slots[0].busy = false;
         let full = waiting.join().unwrap().unwrap();
@@ -2345,10 +3722,31 @@ mod tests {
             calls += 1;
             false
         };
-        let g = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, Some(&mut leave)).unwrap();
+        let g = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, None, Some(&mut leave)).unwrap();
         assert!(g.eval_n < full, "{} of {}", g.eval_n, full);
         assert_eq!(calls, 1);
         assert!(!st.kv_pool.lock().unwrap().slots[0].busy);
+
+        // With drafts too, nothing is written after the piece that failed.
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        opts.spec_type = SpecType::Ngram;
+        opts.spec_draft_n_max = 4;
+        let st = ServerState::new(Arc::new(Model::load(&p, eng, opts, None).unwrap()), None);
+        let mut drafted = 0;
+        for n in 1..=30 {
+            let mut calls = 0;
+            let mut leave = |_: &str| {
+                calls += 1;
+                calls < n
+            };
+            let g = generate_for_prompt(&st, "ab", false, &sp, SlotRole::Main, None, Some(&mut leave)).unwrap();
+            drafted += g.draft_accepted;
+            assert!(calls <= n, "{} calls after leaving at {}", calls, n);
+        }
+        assert!(drafted > 0);
         let _ = std::fs::remove_file(&p);
     }
 }

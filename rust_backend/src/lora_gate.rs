@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::chat::{format_chat_prompt, json};
-use crate::hybrid::{BackendChoice, HybridEngine};
+use crate::hybrid::{parse_tensor_split, parse_tensor_split_weights, BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+use crate::kv_cache::KvQuant;
 use crate::lora::{parse_lora_scaled_args, LoraSpec};
 use crate::model::{LoadOptions, Model};
 
@@ -38,8 +39,18 @@ pub struct GateConfig {
     pub min_val_loss_gain: f64,
     pub min_speed_ratio: f64,
     pub backend: BackendChoice,
+    pub device_spec: DeviceSpec,
+    pub multi_gpu_mode: MultiGpuMode,
+    pub tensor_split: Option<f32>,
+    pub tensor_split_weights: Option<Vec<f32>>,
+    pub n_ctx: usize,
+    pub ctk: KvQuant,
+    pub ctv: KvQuant,
+    pub vram_reserve_mb: usize,
+    pub output_lang: String,
     pub n_threads: usize,
     pub enforce: bool,
+    pub no_intel_suite: bool,
 }
 
 impl Default for GateConfig {
@@ -56,8 +67,18 @@ impl Default for GateConfig {
             min_val_loss_gain: 0.0,
             min_speed_ratio: 0.85,
             backend: BackendChoice::Auto,
+            device_spec: DeviceSpec::Auto,
+            multi_gpu_mode: MultiGpuMode::Auto,
+            tensor_split: None,
+            tensor_split_weights: None,
+            n_ctx: 2048,
+            ctk: KvQuant::F16,
+            ctv: KvQuant::F16,
+            vram_reserve_mb: 512,
+            output_lang: String::new(),
             n_threads: crate::os::cpu_threads(),
             enforce: false,
+            no_intel_suite: false,
         }
     }
 }
@@ -77,6 +98,9 @@ pub struct GateReport {
     pub suite_total: usize,
     pub suite_pass_before: usize,
     pub suite_pass_after: usize,
+    pub intel_total: usize,
+    pub intel_pass_before: usize,
+    pub intel_pass_after: usize,
     pub ufffd_after: usize,
     pub tg_before: f64,
     pub tg_after: f64,
@@ -102,6 +126,9 @@ impl GateReport {
         m.insert("suite_total".to_string(), json::Val::Num(self.suite_total as f64));
         m.insert("suite_pass_before".to_string(), json::Val::Num(self.suite_pass_before as f64));
         m.insert("suite_pass_after".to_string(), json::Val::Num(self.suite_pass_after as f64));
+        m.insert("intel_total".to_string(), json::Val::Num(self.intel_total as f64));
+        m.insert("intel_pass_before".to_string(), json::Val::Num(self.intel_pass_before as f64));
+        m.insert("intel_pass_after".to_string(), json::Val::Num(self.intel_pass_after as f64));
         m.insert("ufffd_after".to_string(), json::Val::Num(self.ufffd_after as f64));
         m.insert("tg_before".to_string(), json::Val::Num(self.tg_before));
         m.insert("tg_after".to_string(), json::Val::Num(self.tg_after));
@@ -123,6 +150,8 @@ struct SuiteCase {
     must_not_contain: Vec<String>,
     expect_json: bool,
     expect_tool_call: bool,
+    expect_korean_pure: bool,
+    is_intel: bool,
     max_tokens: usize,
 }
 
@@ -135,6 +164,8 @@ fn builtin_suite() -> Vec<SuiteCase> {
             must_not_contain: Vec::new(),
             expect_json: false,
             expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: false,
             max_tokens: 24,
         },
         SuiteCase {
@@ -144,6 +175,8 @@ fn builtin_suite() -> Vec<SuiteCase> {
             must_not_contain: Vec::new(),
             expect_json: false,
             expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: false,
             max_tokens: 24,
         },
         SuiteCase {
@@ -153,6 +186,8 @@ fn builtin_suite() -> Vec<SuiteCase> {
             must_not_contain: Vec::new(),
             expect_json: false,
             expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: false,
             max_tokens: 24,
         },
         SuiteCase {
@@ -162,9 +197,79 @@ fn builtin_suite() -> Vec<SuiteCase> {
             must_not_contain: Vec::new(),
             expect_json: false,
             expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: false,
             max_tokens: 24,
         },
     ]
+}
+
+fn builtin_intelligence_suite(real_model: bool) -> Vec<SuiteCase> {
+    if !real_model {
+        return Vec::new();
+    }
+    vec![
+        SuiteCase {
+            prompt: "Compute step by step: A ring buffer starts with 12 items. Producer pushes 19 items, consumer pops 7 items, then another producer pushes 8 items. How many items remain? End with [ANS:32].".to_string(),
+            messages: Vec::new(),
+            must_contain: vec!["32".to_string()],
+            must_not_contain: Vec::new(),
+            expect_json: false,
+            expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: true,
+            max_tokens: 384,
+        },
+        SuiteCase {
+            prompt: "Fix this Rust compile error in one short code snippet and explain briefly: fn first_word(s: String) -> &str { &s[..1] }".to_string(),
+            messages: Vec::new(),
+            must_contain: vec!["&str".to_string()],
+            must_not_contain: Vec::new(),
+            expect_json: false,
+            expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: true,
+            max_tokens: 384,
+        },
+        SuiteCase {
+            prompt: r#"Return ONLY valid JSON: {"tool":"edit_file","ok":true,"lines":3}"#.to_string(),
+            messages: Vec::new(),
+            must_contain: vec!["edit_file".to_string()],
+            must_not_contain: Vec::new(),
+            expect_json: true,
+            expect_tool_call: false,
+            expect_korean_pure: false,
+            is_intel: true,
+            max_tokens: 256,
+        },
+        SuiteCase {
+            prompt: "러스트(Rust)에서 Mutex와 RwLock의 차이를 한국어 두 문장으로 설명해줘.".to_string(),
+            messages: Vec::new(),
+            must_contain: Vec::new(),
+            must_not_contain: Vec::new(),
+            expect_json: false,
+            expect_tool_call: false,
+            expect_korean_pure: true,
+            is_intel: true,
+            max_tokens: 384,
+        },
+    ]
+}
+
+fn visible_answer(raw: &str) -> &str {
+    if let Some(pos) = raw.rfind("</think>") {
+        raw[pos + "</think>".len()..].trim()
+    } else {
+        raw.trim()
+    }
+}
+
+fn is_cjk_han(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+fn is_hangul(ch: char) -> bool {
+    matches!(ch as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F)
 }
 
 fn parse_str_list(v: Option<&json::Val>) -> Vec<String> {
@@ -197,6 +302,8 @@ fn load_suite_file(path: &Path) -> Result<Vec<SuiteCase>, String> {
             must_not_contain: parse_str_list(v.get("must_not_contain")),
             expect_json: v.get("expect_json").and_then(|x| x.as_bool()).unwrap_or(false),
             expect_tool_call: v.get("expect_tool_call").and_then(|x| x.as_bool()).unwrap_or(false),
+            expect_korean_pure: v.get("expect_korean_pure").and_then(|x| x.as_bool()).unwrap_or(false),
+            is_intel: v.get("is_intel").and_then(|x| x.as_bool()).unwrap_or(false),
             max_tokens: v.get("max_tokens").and_then(|x| x.as_usize()).unwrap_or(32).max(1),
         });
     }
@@ -235,6 +342,127 @@ fn log_softmax_nll(logits: &[f32], target: u32) -> f64 {
     (lse - (logits[idx] as f64)).max(0.0)
 }
 
+fn render_sft_tool_calls(arch_str: &str, tcs: &[json::Val]) -> String {
+    let alow = arch_str.to_ascii_lowercase();
+    let xml_fn = alow.contains("qwen4") || alow.contains("glm4");
+    let mut out = String::new();
+    for tc in tcs {
+        let fn_obj = tc.get("function");
+        let name = fn_obj
+            .and_then(|f| f.get("name"))
+            .or_else(|| tc.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let args_raw = fn_obj
+            .and_then(|f| f.get("arguments"))
+            .or_else(|| tc.get("arguments"));
+        if xml_fn {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("<tool_call>\n<function=");
+            out.push_str(name);
+            out.push_str(">\n");
+            let parsed_obj = match args_raw {
+                Some(json::Val::Obj(m)) => Some(m.clone()),
+                Some(json::Val::Str(s)) => match json::parse(s) {
+                    Ok(json::Val::Obj(m)) => Some(m),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(map) = parsed_obj {
+                for (k, v) in map {
+                    out.push_str("<parameter=");
+                    out.push_str(&k);
+                    out.push_str(">\n");
+                    match v {
+                        json::Val::Str(sv) => out.push_str(&sv),
+                        other => out.push_str(&other.to_json()),
+                    }
+                    out.push_str("\n</parameter>\n");
+                }
+            }
+            out.push_str("</function>\n</tool_call>");
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let args_json = match args_raw {
+                Some(json::Val::Str(s)) => s.clone(),
+                Some(other) => other.to_json(),
+                None => "{}".to_string(),
+            };
+            out.push_str(&format!("<tool_call>\n{{\"name\":\"{}\",\"arguments\":{}}}\n</tool_call>", name, args_json));
+        }
+    }
+    out
+}
+
+/// Format a chat trajectory ending in an `assistant` turn into `(prompt_str, target_str)`,
+/// aligning Qwen4 post-`</think>\n\n` visible answers and rendering `tool_calls` surfaces.
+pub fn format_assistant_sft_pair(
+    arch_str: &str,
+    has_im: bool,
+    has_l3: bool,
+    msgs_with_asst: &[json::Val],
+) -> Option<(String, String)> {
+    if msgs_with_asst.len() < 2 {
+        return None;
+    }
+    let asst = msgs_with_asst.last()?;
+    if asst.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+        return None;
+    }
+    let (mut p_str, started_in_think) = format_chat_prompt(
+        arch_str,
+        has_im,
+        has_l3,
+        &msgs_with_asst[..msgs_with_asst.len() - 1],
+        None,
+        None,
+        None,
+        true,
+    );
+    let reasoning = asst
+        .get("reasoning_content")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    let content = asst.get("content").and_then(|x| x.as_str()).unwrap_or("");
+    let tc_rendered = asst
+        .get("tool_calls")
+        .and_then(|x| x.as_arr())
+        .filter(|a| !a.is_empty())
+        .map(|a| render_sft_tool_calls(arch_str, a))
+        .unwrap_or_default();
+    let mut target = String::new();
+    if !content.trim().is_empty() {
+        target.push_str(content);
+    }
+    if !tc_rendered.is_empty() {
+        if !target.is_empty() {
+            target.push('\n');
+        }
+        target.push_str(&tc_rendered);
+    }
+    if target.trim().is_empty() {
+        return None;
+    }
+    if started_in_think && p_str.ends_with("<think>\n") {
+        if !reasoning.is_empty() {
+            p_str.push_str(reasoning);
+            p_str.push_str("\n</think>\n\n");
+        } else {
+            p_str.push_str("</think>\n\n");
+        }
+    }
+    Some((p_str, target))
+}
+
 fn load_val_examples(path: &Path) -> Result<Vec<(Vec<json::Val>, String, String)>, String> {
     let f = fs::File::open(path).map_err(|e| format!("open val {}: {}", path.display(), e))?;
     let mut out = Vec::new();
@@ -246,9 +474,11 @@ fn load_val_examples(path: &Path) -> Result<Vec<(Vec<json::Val>, String, String)
         let Ok(v) = json::parse(lt) else { continue; };
         if let Some(arr) = v.get("messages").and_then(|x| x.as_arr()) {
             if arr.len() >= 2 && arr.last().and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("assistant") {
-                let target = arr.last().and_then(|m| m.get("content")).and_then(|c| c.as_str()).unwrap_or("").to_string();
-                if !target.is_empty() {
-                    out.push((arr[..arr.len() - 1].to_vec(), String::new(), target));
+                let last = arr.last().unwrap();
+                let has_content = !last.get("content").and_then(|c| c.as_str()).unwrap_or("").trim().is_empty();
+                let has_tc = last.get("tool_calls").and_then(|t| t.as_arr()).map(|a| !a.is_empty()).unwrap_or(false);
+                if has_content || has_tc {
+                    out.push((arr.to_vec(), String::new(), String::new()));
                 }
             }
         } else if let (Some(p), Some(t)) = (
@@ -271,14 +501,17 @@ fn eval_val_nll(model: &Model, examples: &[(Vec<json::Val>, String, String)]) ->
     let mut n_tokens = 0usize;
     let mut nll_sum = 0.0f64;
 
-    for (msgs, raw_prompt, target) in examples {
-        let p_str = if !msgs.is_empty() {
-            format_chat_prompt(&model.cfg.arch_str, has_im, has_l3, msgs, None, None, None, true).0
+    for (msgs, raw_prompt, raw_target) in examples {
+        let (p_str, target) = if !msgs.is_empty() {
+            let Some(pair) = format_assistant_sft_pair(&model.cfg.arch_str, has_im, has_l3, msgs) else {
+                continue;
+            };
+            pair
         } else {
-            raw_prompt.clone()
+            (raw_prompt.clone(), raw_target.clone())
         };
         let p_toks = model.tok.encode(&p_str, model.tok.add_bos);
-        let t_toks = model.tok.encode(target, false);
+        let t_toks = model.tok.encode(&target, false);
         if p_toks.is_empty() || t_toks.is_empty() {
             continue;
         }
@@ -287,7 +520,9 @@ fn eval_val_nll(model: &Model, examples: &[(Vec<json::Val>, String, String)]) ->
             continue;
         }
         pool.slots[0].reset();
-        let mut logits = model.eval_tokens(&mut pool.slots[0], &p_toks);
+        model.notify_slot_acquired(0, 0);
+        model.sync_gpu_slot_after_acquire(&pool.slots[0], 0);
+        let (_, mut logits) = model.eval_tokens_prefill(&mut pool.slots[0], &p_toks, true, false);
         let mut sample_ok = false;
         for (i, &tid) in t_toks.iter().enumerate() {
             if (tid as usize) >= model.cfg.vocab_size {
@@ -311,11 +546,12 @@ fn eval_val_nll(model: &Model, examples: &[(Vec<json::Val>, String, String)]) ->
     (n_samples, n_tokens, mean_nll)
 }
 
-fn eval_suite(model: &Model, cases: &[SuiteCase]) -> (usize, usize, f64) {
+fn eval_suite(model: &Model, cases: &[SuiteCase]) -> (usize, usize, usize, f64) {
     let has_im = has_special_tok(model, "<|im_start|>");
     let has_l3 = has_special_tok(model, "<|start_header_id|>");
     let mut pool = model.new_kv_pool();
     let mut passed = 0usize;
+    let mut intel_passed = 0usize;
     let mut ufffd_total = 0usize;
     let mut gen_total = 0usize;
     let mut gen_secs = 0.0f64;
@@ -335,7 +571,9 @@ fn eval_suite(model: &Model, cases: &[SuiteCase]) -> (usize, usize, f64) {
         if ids.len() >= max_ctx {
             ids.truncate(max_ctx.saturating_sub(1).max(1));
         }
-        let mut logits = model.eval_tokens(&mut pool.slots[0], &ids);
+        model.notify_slot_acquired(0, 0);
+        model.sync_gpu_slot_after_acquire(&pool.slots[0], 0);
+        let (_, mut logits) = model.eval_tokens_prefill(&mut pool.slots[0], &ids, true, false);
         let mut out_text = String::new();
         let mut utf8 = crate::tokenizer::Utf8StreamDecoder::default();
         let t0 = Instant::now();
@@ -366,20 +604,28 @@ fn eval_suite(model: &Model, cases: &[SuiteCase]) -> (usize, usize, f64) {
 
         let uf = out_text.chars().filter(|&ch| ch == '\u{FFFD}').count();
         ufffd_total += uf;
+        let vis = visible_answer(&out_text);
 
         let mut ok = uf == 0 && (!out_text.trim().is_empty() || gen_n == 0);
         for mc in &c.must_contain {
-            if !out_text.contains(mc.as_str()) {
+            if !vis.contains(mc.as_str()) {
                 ok = false;
             }
         }
         for mn in &c.must_not_contain {
-            if out_text.contains(mn.as_str()) {
+            if vis.contains(mn.as_str()) {
+                ok = false;
+            }
+        }
+        if c.expect_korean_pure {
+            let has_ko = vis.chars().any(is_hangul);
+            let han_leak = vis.chars().filter(|&ch| is_cjk_han(ch)).count();
+            if !has_ko || han_leak > 0 {
                 ok = false;
             }
         }
         if c.expect_json {
-            let s = out_text.trim();
+            let s = vis.trim();
             let parsed_ok = json::parse(s).is_ok()
                 || s.find('{')
                     .and_then(|a| s.rfind('}').map(|b| (a, b)))
@@ -390,13 +636,16 @@ fn eval_suite(model: &Model, cases: &[SuiteCase]) -> (usize, usize, f64) {
             }
         }
         if c.expect_tool_call {
-            let lower = out_text.to_ascii_lowercase();
+            let lower = vis.to_ascii_lowercase();
             if !lower.contains("tool_call") && !lower.contains("<arg_key>") && !lower.contains("call:") {
                 ok = false;
             }
         }
         if ok {
             passed += 1;
+            if c.is_intel {
+                intel_passed += 1;
+            }
         }
     }
     let tg = if gen_secs > 1e-6 && gen_total > 0 {
@@ -404,7 +653,7 @@ fn eval_suite(model: &Model, cases: &[SuiteCase]) -> (usize, usize, f64) {
     } else {
         0.0
     };
-    (passed, ufffd_total, tg)
+    (passed, intel_passed, ufffd_total, tg)
 }
 
 fn update_ota_json_atomic(ota_path: &Path, cfg: &GateConfig) -> Result<(), String> {
@@ -451,17 +700,53 @@ pub fn run_gate(cfg: &GateConfig) -> Result<GateReport, String> {
     }
 
     let mut base_opts = LoadOptions::default();
-    base_opts.n_ctx = 2048;
+    base_opts.n_ctx = cfg.n_ctx.max(256);
     base_opts.n_slots = 1;
-    let base_eng = HybridEngine::init(cfg.backend, None, cfg.n_threads.max(1), None);
-    let base_m = Model::load(&cfg.model_path, base_eng, base_opts.clone(), None)?;
+    base_opts.ctk = cfg.ctk;
+    base_opts.ctv = cfg.ctv;
+    base_opts.vram_reserve_mb = cfg.vram_reserve_mb as u64;
+    base_opts.output_lang = cfg.output_lang.clone();
+
+    let make_engine = || {
+        let mut eng = HybridEngine::init_multi(
+            cfg.backend,
+            cfg.device_spec.clone(),
+            cfg.multi_gpu_mode,
+            cfg.tensor_split,
+            cfg.n_threads.max(1),
+            None,
+        );
+        if let Some(ref ws) = cfg.tensor_split_weights {
+            eng.stage_splits = ws.clone();
+            eng.explicit_tensor_split = true;
+        }
+        eng
+    };
+
+    // Sequential load/eval/drop lifecycle halves peak VRAM on 16GB/22GB hosts!
+    let (base_val, base_suite, real_model) = {
+        let base_m = Model::load(&cfg.model_path, make_engine(), base_opts.clone(), None)?;
+        let real = base_m.cfg.n_layers >= 8;
+        if !cfg.no_intel_suite {
+            cases.extend(builtin_intelligence_suite(real));
+        }
+        let bv = if !val_examples.is_empty() {
+            eval_val_nll(&base_m, &val_examples)
+        } else {
+            (0, 0, 0.0)
+        };
+        let bs = eval_suite(&base_m, &cases);
+        drop(base_m);
+        (bv, bs, real)
+    };
+    let _ = real_model;
+    let intel_total = cases.iter().filter(|c| c.is_intel).count();
 
     let mut reasons = Vec::new();
     let mut cand_opts = base_opts;
     cand_opts.lora_adapters = cfg.lora_adapters.clone();
     cand_opts.mtp_patch_path = cfg.mtp_patch.clone();
-    let cand_eng = HybridEngine::init(cfg.backend, None, cfg.n_threads.max(1), None);
-    let cand_m = match Model::load(&cfg.model_path, cand_eng, cand_opts, None) {
+    let cand_m = match Model::load(&cfg.model_path, make_engine(), cand_opts, None) {
         Ok(m) => m,
         Err(e) => {
             reasons.push(format!("gate_a_load_failed: {}", e));
@@ -479,6 +764,9 @@ pub fn run_gate(cfg: &GateConfig) -> Result<GateReport, String> {
                 suite_total: cases.len(),
                 suite_pass_before: 0,
                 suite_pass_after: 0,
+                intel_total,
+                intel_pass_before: 0,
+                intel_pass_after: 0,
                 ufffd_after: 0,
                 tg_before: 0.0,
                 tg_after: 0.0,
@@ -508,7 +796,7 @@ pub fn run_gate(cfg: &GateConfig) -> Result<GateReport, String> {
     // Gate B: Held-out Teacher-Forcing NLL / PPL
     let (val_samples, val_tokens, val_nll_before, val_nll_after, val_ppl_before, val_ppl_after, ppl_change_pct, gate_b_ok) =
         if !val_examples.is_empty() {
-            let (sb, tb, nb) = eval_val_nll(&base_m, &val_examples);
+            let (sb, tb, nb) = base_val;
             let (sa, ta, na) = eval_val_nll(&cand_m, &val_examples);
             let samples = sb.min(sa);
             let toks = tb.min(ta);
@@ -540,20 +828,27 @@ pub fn run_gate(cfg: &GateConfig) -> Result<GateReport, String> {
             (0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
         };
 
-    // Gate C: Deterministic Greedy Suite
-    let (pass_b, _uf_b, tg_b) = eval_suite(&base_m, &cases);
-    let (pass_a, uf_a, tg_a) = eval_suite(&cand_m, &cases);
+    // Gate C: Deterministic Greedy + Intelligence Suite
+    let (pass_b, ipass_b, _uf_b, tg_b) = base_suite;
+    let (pass_a, ipass_a, uf_a, tg_a) = eval_suite(&cand_m, &cases);
+    drop(cand_m);
     let speed_ratio = if tg_b > 1e-6 && tg_a > 0.0 {
         tg_a / tg_b
     } else {
         1.0
     };
-    let gate_c_ok = uf_a == 0 && pass_a >= pass_b && speed_ratio >= cfg.min_speed_ratio;
+    let gate_c_ok = uf_a == 0
+        && pass_a >= pass_b
+        && ipass_a >= ipass_b
+        && speed_ratio >= cfg.min_speed_ratio;
     if uf_a > 0 {
         reasons.push(format!("gate_c_ufffd_detected: {}", uf_a));
     }
     if pass_a < pass_b {
         reasons.push(format!("gate_c_suite_regressed: {} < {}", pass_a, pass_b));
+    }
+    if ipass_a < ipass_b {
+        reasons.push(format!("gate_c_intel_regressed: {} < {}", ipass_a, ipass_b));
     }
     if speed_ratio < cfg.min_speed_ratio {
         reasons.push(format!(
@@ -585,6 +880,9 @@ pub fn run_gate(cfg: &GateConfig) -> Result<GateReport, String> {
         suite_total: cases.len(),
         suite_pass_before: pass_b,
         suite_pass_after: pass_a,
+        intel_total,
+        intel_pass_before: ipass_b,
+        intel_pass_after: ipass_a,
         ufffd_after: uf_a,
         tg_before: tg_b,
         tg_after: tg_a,
@@ -682,14 +980,33 @@ pub fn run_cli(args: &[String]) -> i32 {
                 cfg.min_speed_ratio = next(&mut i).parse().unwrap_or(cfg.min_speed_ratio);
             }
             "--backend" => cfg.backend = BackendChoice::parse(&next(&mut i)),
+            "--device" | "--devices" => {
+                if let Some(ds) = DeviceSpec::parse(&next(&mut i)) {
+                    cfg.device_spec = ds;
+                }
+            }
+            "--multi-gpu" => cfg.multi_gpu_mode = MultiGpuMode::parse(&next(&mut i)),
+            "--tensor-split" => {
+                let ts = next(&mut i);
+                cfg.tensor_split = parse_tensor_split(&ts);
+                cfg.tensor_split_weights = parse_tensor_split_weights(&ts);
+            }
+            "-c" | "--ctx-size" => cfg.n_ctx = next(&mut i).parse().unwrap_or(cfg.n_ctx).max(256),
+            "-ctk" | "--cache-type-k" => cfg.ctk = KvQuant::parse(&next(&mut i)),
+            "-ctv" | "--cache-type-v" => cfg.ctv = KvQuant::parse(&next(&mut i)),
+            "--vram-reserve-mb" => cfg.vram_reserve_mb = next(&mut i).parse().unwrap_or(cfg.vram_reserve_mb),
+            "--output-lang" => cfg.output_lang = next(&mut i),
             "-t" | "--threads" => cfg.n_threads = next(&mut i).parse().unwrap_or(cfg.n_threads).max(1),
             "--enforce" => cfg.enforce = true,
+            "--no-intel-suite" => cfg.no_intel_suite = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ferrum lora-gate -m <base.gguf> --lora <cand.gguf> [--lora-scaled P S] \
-                     [--mtp-patch P] [--val sft_val.jsonl] [--suite suite.jsonl] [--out report.json] \
+                     [--mtp-patch P] [--devices 0,1] [--multi-gpu auto|tp|pp|off] [--tensor-split A,B] \
+                     [-c CTX] [-ctk Q] [-ctv Q] [--vram-reserve-mb N] [--output-lang SPEC] \
+                     [--val sft_val.jsonl] [--suite suite.jsonl] [--out report.json] \
                      [--promote-ota ota.json] [--max-ppl-regression-pct F] [--min-val-loss-gain F] \
-                     [--min-speed-ratio F] [--backend MODE] [--enforce]"
+                     [--min-speed-ratio F] [--backend MODE] [--enforce] [--no-intel-suite]"
                 );
                 return 0;
             }

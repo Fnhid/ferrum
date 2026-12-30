@@ -1695,3 +1695,129 @@ pub fn score_memory_query(entries: &[String], query: &str, limit: usize) -> Vec<
     scored.truncate(limit);
     scored
 }
+
+struct EphemeralDirGuard(PathBuf);
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Execute a snippet inside an isolated, auto-cleaned temporary directory with zero workspace
+/// side effects. Supports `python`, `rust`, `node`, and read-only pure-Rust `lsh`.
+pub fn exec_verify_hypothesis(
+    args: &BTreeMap<String, json::Val>,
+    default_timeout_ms: u64,
+) -> Result<String, String> {
+    let lang = args
+        .get("lang")
+        .or_else(|| args.get("kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("python")
+        .trim()
+        .to_ascii_lowercase();
+    let code = args
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if code.trim().is_empty() {
+        return Err("verify_hypothesis requires non-empty 'code'".to_string());
+    }
+    if code.len() > 12_000 {
+        return Err(format!("verify_hypothesis code too large ({} > 12000 bytes)", code.len()));
+    }
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as u64)
+        .unwrap_or(default_timeout_ms)
+        .clamp(500, 15_000);
+    let timeout_s = ((timeout_ms + 999) / 1000).max(1);
+    let stdin_data = args.get("stdin").and_then(|v| v.as_str()).unwrap_or("");
+
+    static HYP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = HYP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ferrum_hyp_{}_{}", std::process::id(), seq));
+    fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {}", e))?;
+    let _guard = EphemeralDirGuard(dir.clone());
+    let t0 = std::time::Instant::now();
+
+    let (eff_lang, rc, stdout, stderr) = match lang.as_str() {
+        "lsh" | "sh" | "shell" => {
+            let mut roots = BTreeMap::new();
+            roots.insert("scratch".to_string(), dir.clone());
+            let mut sh = crate::llm_shell::LlmShell::new(
+                dir.clone(), roots, dir.clone(), true, false, true, false,
+            );
+            let out_s = sh.execute(code, None, timeout_s, 4000);
+            let exit_rc = if out_s.contains("exit=0") { 0 } else { 1 };
+            ("lsh", exit_rc, out_s, String::new())
+        }
+        "rust" | "rs" => {
+            let src = dir.join("main.rs");
+            let bin = dir.join(if cfg!(windows) { "hyp_bin.exe" } else { "hyp_bin" });
+            let wrapped = if code.contains("fn main") {
+                code.to_string()
+            } else {
+                format!("fn main() {{\n{}\n}}\n", code)
+            };
+            fs::write(&src, wrapped).map_err(|e| format!("write main.rs: {}", e))?;
+            let mut ccmd = headless_command("rustc");
+            ccmd.args(["--edition", "2021", "-O"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .current_dir(&dir);
+            let (crc, cout, cerr) = run_process_with_timeout(ccmd, None, timeout_s)?;
+            if crc != 0 {
+                ("rust", crc, cout, cerr)
+            } else {
+                let mut rcmd = headless_command(&bin.to_string_lossy());
+                rcmd.current_dir(&dir);
+                let sin = if stdin_data.is_empty() { None } else { Some(stdin_data.as_bytes()) };
+                let (rrc, rout, rerr) = run_process_with_timeout(rcmd, sin, timeout_s)?;
+                ("rust", rrc, rout, rerr)
+            }
+        }
+        "node" | "js" | "javascript" => {
+            let src = dir.join("hyp.js");
+            fs::write(&src, code).map_err(|e| format!("write hyp.js: {}", e))?;
+            let mut cmd = headless_command("node");
+            cmd.arg(&src).current_dir(&dir);
+            let sin = if stdin_data.is_empty() { None } else { Some(stdin_data.as_bytes()) };
+            let (rc, out, err) = run_process_with_timeout(cmd, sin, timeout_s)?;
+            ("node", rc, out, err)
+        }
+        _ => {
+            let src = dir.join("hyp.py");
+            fs::write(&src, code).map_err(|e| format!("write hyp.py: {}", e))?;
+            let py = if cfg!(windows) { "python" } else { "python3" };
+            let mut cmd = headless_command(py);
+            cmd.args(["-I"]).arg(&src).current_dir(&dir);
+            let sin = if stdin_data.is_empty() { None } else { Some(stdin_data.as_bytes()) };
+            let res = run_process_with_timeout(cmd, sin, timeout_s);
+            let (rc, out, err) = match res {
+                Ok(v) => v,
+                Err(_) if !cfg!(windows) => {
+                    let mut c2 = headless_command("python");
+                    c2.args(["-I"]).arg(&src).current_dir(&dir);
+                    run_process_with_timeout(c2, sin, timeout_s)?
+                }
+                Err(e) => return Err(e),
+            };
+            ("python", rc, out, err)
+        }
+    };
+    let ms = t0.elapsed().as_millis();
+    let mut body = format!("[verify_hypothesis lang={} exit={} ms={}]\n", eff_lang, rc, ms);
+    if !stdout.trim().is_empty() {
+        body.push_str(&truncate_chars(stdout.trim(), 2400));
+        body.push('\n');
+    }
+    if !stderr.trim().is_empty() {
+        body.push_str("stderr:\n");
+        body.push_str(&truncate_chars(stderr.trim(), 1600));
+        body.push('\n');
+    }
+    Ok(redact_secrets(body.trim_end()))
+}

@@ -514,6 +514,169 @@ pub fn read_hardneg_records(dir: &Path, max_records: usize) -> Result<Vec<Hardne
     Ok(recs)
 }
 
+fn hash_u32_slice(ids: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &id in ids {
+        for b in id.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+/// Write `FRMF` v1 binary speculative mismatch records cleanly into shard 0 of `dir`.
+pub fn write_hardneg_records_to_dir(dir: &Path, recs: &[HardnegRecord]) -> Result<u64, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+    let path = hardneg_shard_path(dir, 0);
+    let f = File::create(&path).map_err(|e| format!("create {}: {}", path.display(), e))?;
+    let mut w = BufWriter::with_capacity(64 * 1024, f);
+    let mut written = 0u64;
+    for r in recs {
+        let ctx_len = r.ctx_tail.len().min(u16::MAX as usize);
+        let n_draft = r.drafts.len().min(u8::MAX as usize);
+        let n_ver = r.verified.len().min(u8::MAX as usize);
+        w.write_all(FLYWHEEL_MAGIC).map_err(|e| e.to_string())?;
+        w.write_all(&FLYWHEEL_HARDNEG_VER.to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&r.ts.to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&(ctx_len as u16).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&[n_draft as u8, r.accepted, n_ver as u8, 0]).map_err(|e| e.to_string())?;
+        w.write_all(&f32_to_f16(r.d1_margin).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&f32_to_f16(r.d2_margin).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&r.cur_tok.to_le_bytes()).map_err(|e| e.to_string())?;
+        for &id in &r.ctx_tail[..ctx_len] {
+            w.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for &id in &r.drafts[..n_draft] {
+            w.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for &id in &r.verified[..n_ver] {
+            w.write_all(&id.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        written += 1;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(written)
+}
+
+/// Deduplicated, context-stratified hard-negative sampling for unbiased MTP distillation.
+/// Deduplicates identical `(ctx_hash, cur_tok, accepted, pos_tok, neg_tok)` tuples, caps each
+/// context prefix bucket (`first 16 tokens`) to `max_per_ctx`, and interleaves distinct buckets
+/// round-robin so held-out `80/20` splits evaluate generalization across unseen contexts.
+pub fn read_hardneg_records_stratified(
+    dir: &Path,
+    max_records: usize,
+    max_per_ctx: usize,
+) -> Result<Vec<HardnegRecord>, String> {
+    let all = read_hardneg_records(dir, 0)?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = max_per_ctx.max(1);
+    let mut seen: std::collections::HashSet<(u64, u32, u8, u32, u32)> = std::collections::HashSet::new();
+    let mut buckets: BTreeMap<u64, Vec<HardnegRecord>> = BTreeMap::new();
+    for r in all {
+        let acc = r.accepted as usize;
+        if r.ctx_tail.is_empty() || acc >= r.drafts.len() || acc >= r.verified.len() {
+            continue;
+        }
+        let pos_tok = r.verified[acc];
+        let neg_tok = r.drafts[acc];
+        if pos_tok == neg_tok {
+            continue;
+        }
+        let ctx_hash = hash_u32_slice(&r.ctx_tail);
+        if !seen.insert((ctx_hash, r.cur_tok, r.accepted, pos_tok, neg_tok)) {
+            continue;
+        }
+        let prefix_len = r.ctx_tail.len().min(16);
+        let bucket_key = hash_u32_slice(&r.ctx_tail[..prefix_len]);
+        let b = buckets.entry(bucket_key).or_default();
+        if b.len() < cap {
+            b.push(r);
+        }
+    }
+    let mut ordered_buckets: Vec<VecDeque<HardnegRecord>> =
+        buckets.into_values().map(VecDeque::from).collect();
+    let mut out = Vec::new();
+    loop {
+        let mut progressed = false;
+        for b in &mut ordered_buckets {
+            if let Some(rec) = b.pop_front() {
+                out.push(rec);
+                progressed = true;
+                if max_records > 0 && out.len() >= max_records {
+                    return Ok(out);
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Merge & deduplicate `FRMF` v1 `mtp_hardneg-*.bin` shards from multiple hosts into `out_dir`.
+pub fn merge_hardneg_dirs(
+    src_dirs: &[PathBuf],
+    out_dir: &Path,
+    max_per_ctx: usize,
+) -> Result<json::Val, String> {
+    let mut seen: std::collections::HashSet<(u64, u32, u8, u32, u32)> = std::collections::HashSet::new();
+    let mut buckets: BTreeMap<u64, Vec<HardnegRecord>> = BTreeMap::new();
+    let mut total_in = 0usize;
+    let cap = max_per_ctx.max(1);
+    for sd in src_dirs {
+        let Ok(recs) = read_hardneg_records(sd, 0) else { continue };
+        total_in += recs.len();
+        for r in recs {
+            let acc = r.accepted as usize;
+            if r.ctx_tail.is_empty() || acc >= r.drafts.len() || acc >= r.verified.len() {
+                continue;
+            }
+            let pos_tok = r.verified[acc];
+            let neg_tok = r.drafts[acc];
+            if pos_tok == neg_tok {
+                continue;
+            }
+            let ctx_hash = hash_u32_slice(&r.ctx_tail);
+            if !seen.insert((ctx_hash, r.cur_tok, r.accepted, pos_tok, neg_tok)) {
+                continue;
+            }
+            let prefix_len = r.ctx_tail.len().min(16);
+            let bucket_key = hash_u32_slice(&r.ctx_tail[..prefix_len]);
+            let b = buckets.entry(bucket_key).or_default();
+            if b.len() < cap {
+                b.push(r);
+            }
+        }
+    }
+    let ctx_buckets = buckets.len();
+    let mut merged = Vec::new();
+    let mut queues: Vec<VecDeque<HardnegRecord>> = buckets.into_values().map(VecDeque::from).collect();
+    loop {
+        let mut progressed = false;
+        for q in &mut queues {
+            if let Some(r) = q.pop_front() {
+                merged.push(r);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let written = write_hardneg_records_to_dir(out_dir, &merged)?;
+    let mut m = BTreeMap::new();
+    m.insert("sources".to_string(), json::Val::Num(src_dirs.len() as f64));
+    m.insert("records_in".to_string(), json::Val::Num(total_in as f64));
+    m.insert("context_buckets".to_string(), json::Val::Num(ctx_buckets as f64));
+    m.insert("records_out".to_string(), json::Val::Num(written as f64));
+    m.insert("out_dir".to_string(), json::Val::Str(out_dir.to_string_lossy().into_owned()));
+    Ok(json::Val::Obj(m))
+}
+
 fn open_append_writer(path: &Path) -> Option<(BufWriter<File>, u64)> {
     let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let f = OpenOptions::new().create(true).append(true).open(path).ok()?;
@@ -1528,11 +1691,24 @@ pub fn mix_trajectories(cfg: &MixConfig) -> Result<json::Val, String> {
         if t.quality == "gold" {
             if let Some(rejs) = rej_by_prefix.remove(&t.pair_key) {
                 for rv in rejs {
+                    let chosen_txt = if t.content.trim().is_empty() && !t.tool_calls.is_empty() {
+                        json::Val::Arr(t.tool_calls.clone()).to_json()
+                    } else {
+                        t.content.clone()
+                    };
+                    let rej_txt = if rv.content.trim().is_empty() && !rv.tool_calls.is_empty() {
+                        json::Val::Arr(rv.tool_calls.clone()).to_json()
+                    } else {
+                        rv.content.clone()
+                    };
+                    if chosen_txt.trim().is_empty() || rej_txt.trim().is_empty() || chosen_txt == rej_txt {
+                        continue;
+                    }
                     let mut pair = BTreeMap::new();
                     pair.insert("conv_prefix_hash".to_string(), json::Val::Str(t.pair_key.clone()));
                     pair.insert("messages".to_string(), json::Val::Arr(t.messages.clone()));
-                    pair.insert("chosen".to_string(), json::Val::Str(t.content.clone()));
-                    pair.insert("rejected".to_string(), json::Val::Str(rv.content.clone()));
+                    pair.insert("chosen".to_string(), json::Val::Str(chosen_txt));
+                    pair.insert("rejected".to_string(), json::Val::Str(rej_txt));
                     pair.insert("chosen_source".to_string(), json::Val::Str(t.source_label.clone()));
                     pair.insert("rejected_source".to_string(), json::Val::Str(rv.source_label.clone()));
                     pair.insert("reject_reason".to_string(), json::Val::Str(rv.reject_reason.clone()));
@@ -1832,12 +2008,22 @@ pub fn run_cli(args: &[String]) -> i32 {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(512);
     let mut mix_cfg = MixConfig::default();
+    let mut merge_srcs: Vec<PathBuf> = Vec::new();
+    let mut max_per_ctx = 8usize;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "--dir" | "-d" if i + 1 < args.len() => {
                 i += 1;
                 dir = PathBuf::from(&args[i]);
+            }
+            "--src" if i + 1 < args.len() => {
+                i += 1;
+                merge_srcs.push(PathBuf::from(&args[i]));
+            }
+            "--max-per-ctx" if i + 1 < args.len() => {
+                i += 1;
+                max_per_ctx = args[i].parse().unwrap_or(max_per_ctx).max(1);
             }
             "--source" if i + 1 < args.len() => {
                 i += 1;
@@ -1848,6 +2034,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 for part in args[i].split(',') {
                     if !part.trim().is_empty() {
                         mix_cfg.sources.push(parse_mix_source(part));
+                        merge_srcs.push(PathBuf::from(part.trim()));
                     }
                 }
             }
@@ -1917,6 +2104,21 @@ pub fn run_cli(args: &[String]) -> i32 {
                 1
             }
         },
+        "merge-hardneg" => {
+            if merge_srcs.is_empty() {
+                merge_srcs.push(dir.clone());
+            }
+            match merge_hardneg_dirs(&merge_srcs, &out_dir, max_per_ctx) {
+                Ok(v) => {
+                    println!("{}", v.to_json());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ferrum flywheel merge-hardneg: {}", e);
+                    1
+                }
+            }
+        }
         "flush" => {
             if let Some(p) = port {
                 match post_flush_http(p) {
@@ -1936,7 +2138,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         _ => {
             eprintln!(
-                "Usage: ferrum flywheel <status|export|flush|mix> [--dir DIR] [--source [label=]PATH] [--sources A,B] [--out OUT_DIR] [--port N]"
+                "Usage: ferrum flywheel <status|export|flush|mix|merge-hardneg> [--dir DIR] [--src DIR] [--source [label=]PATH] [--sources A,B] [--max-per-ctx N] [--out OUT_DIR] [--port N]"
             );
             2
         }
@@ -2161,6 +2363,43 @@ mod tests {
         let vf = load_vocab_freq(&out_dir.join("vocab_freq_merged.txt")).unwrap();
         assert_eq!(vf[0], (5, 3));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v024_hardneg_stratified_dedup_and_merge() {
+        let base = std::env::temp_dir().join(format!("ferrum_v024_hn_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let d1 = base.join("host_a");
+        let d2 = base.join("host_b");
+        let out = base.join("merged");
+        let mk = |ts: u64, ctx: Vec<u32>, cur: u32, d: u32, v: u32| HardnegRecord {
+            ts, ctx_tail: ctx, cur_tok: cur, drafts: vec![d], verified: vec![v], accepted: 0, d1_margin: 0.2, d2_margin: 0.0,
+        };
+        // Host A: 6 records on context 1 (2 exact duplicates) + 1 record on context 2
+        let recs_a = vec![
+            mk(1, vec![1, 2, 3], 10, 20, 30),
+            mk(2, vec![1, 2, 3], 10, 20, 30), // dup
+            mk(3, vec![1, 2, 3], 11, 21, 31),
+            mk(4, vec![1, 2, 3], 12, 22, 32),
+            mk(5, vec![1, 2, 3], 13, 23, 33),
+            mk(6, vec![9, 8, 7], 10, 20, 30),
+        ];
+        // Host B: 1 dup of Host A + 1 new context 3
+        let recs_b = vec![
+            mk(7, vec![9, 8, 7], 10, 20, 30), // cross-host dup
+            mk(8, vec![5, 5, 5], 10, 20, 30),
+        ];
+        write_hardneg_records_to_dir(&d1, &recs_a).unwrap();
+        write_hardneg_records_to_dir(&d2, &recs_b).unwrap();
+
+        // Cap 2 per ctx bucket on host_a -> yields 2 from ctx1 + 1 from ctx2 = 3 unique interleaved!
+        let strat = read_hardneg_records_stratified(&d1, 10, 2).unwrap();
+        assert_eq!(strat.len(), 3, "got {:?}", strat);
+
+        let rep = merge_hardneg_dirs(&[d1, d2], &out, 2).unwrap();
+        assert_eq!(rep.get("context_buckets").and_then(|v| v.as_usize()), Some(3));
+        assert_eq!(rep.get("records_out").and_then(|v| v.as_usize()), Some(4));
         let _ = fs::remove_dir_all(&base);
     }
 }

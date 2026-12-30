@@ -278,7 +278,12 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
     if !cfg.model_path.is_file() {
         return Err(format!("model not found: {}", cfg.model_path.display()));
     }
-    let records = flywheel::read_hardneg_records(&cfg.flywheel_dir, cfg.max_records)?;
+    let stratified = flywheel::read_hardneg_records_stratified(&cfg.flywheel_dir, cfg.max_records, 8)?;
+    let records = if stratified.len() >= 4 {
+        stratified
+    } else {
+        flywheel::read_hardneg_records(&cfg.flywheel_dir, cfg.max_records)?
+    };
     let records_loaded = records.len();
     let usable: Vec<&flywheel::HardnegRecord> = records
         .iter()
@@ -407,8 +412,17 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
     let mut adam_up = AdamBuf::new(hw.up.len());
     let inv_hc = 1.0f32 / (hc as f32);
     let inv_bs = 1.0f32 / (train_set.len().max(1) as f32);
+    let total_steps = cfg.steps.max(1);
+    let mut best_val_loss = val_loss_before;
+    let mut best_val_win = val_win_before;
+    let mut best_norm = hw.norm.clone();
+    let mut best_down = hw.down.clone();
+    let mut best_up = hw.up.clone();
 
-    for step in 1..=cfg.steps.max(1) {
+    for step in 1..=total_steps {
+        let progress = (step - 1) as f32 / total_steps as f32;
+        let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
+        let step_lr = cfg.lr * (0.1 + 0.9 * cosine);
         let mut g_norm = vec![0.0f32; hw.norm.len()];
         let mut g_down = vec![0.0f32; hw.down.len()];
         let mut g_up = vec![0.0f32; hw.up.len()];
@@ -477,7 +491,7 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
             }
         }
         l2_anchor_grad(&hw.norm, &hw.norm0, &mut g_norm, cfg.l2_anchor);
-        adam_norm.step(&mut hw.norm, &g_norm, cfg.lr, step);
+        adam_norm.step(&mut hw.norm, &g_norm, step_lr, step);
         if has_hc_proj {
             // Only anchor/update rows 0..lr_rows (preserve optional inject rows if total_down_rows > lr_rows).
             let active_down = hw.lr_rows * n;
@@ -487,11 +501,25 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
                     *v = 0.0;
                 }
             }
-            adam_down.step(&mut hw.down, &g_down, cfg.lr, step);
+            adam_down.step(&mut hw.down, &g_down, step_lr, step);
             l2_anchor_grad(&hw.up, &hw.up0, &mut g_up, cfg.l2_anchor);
-            adam_up.step(&mut hw.up, &g_up, cfg.lr, step);
+            adam_up.step(&mut hw.up, &g_up, step_lr, step);
+        }
+        // Snapshot best held-out validation checkpoint so extra steps never degrade generalization.
+        let (vl, vw) = eval_split(&hw, eval_val, cfg.margin);
+        if (vl < best_val_loss - 1e-7 && vw >= val_win_before)
+            || ((vl - best_val_loss).abs() <= 1e-7 && vw > best_val_win)
+        {
+            best_val_loss = vl;
+            best_val_win = vw;
+            best_norm = hw.norm.clone();
+            best_down = hw.down.clone();
+            best_up = hw.up.clone();
         }
     }
+    hw.norm = best_norm;
+    hw.down = best_down;
+    hw.up = best_up;
 
     let (train_loss_after, _) = eval_split(&hw, train_set, cfg.margin);
     let (val_loss_after, val_win_after) = eval_split(&hw, eval_val, cfg.margin);

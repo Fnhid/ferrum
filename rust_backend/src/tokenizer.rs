@@ -464,6 +464,7 @@ impl Tokenizer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn decode_token(&self, id: u32) -> String {
         String::from_utf8_lossy(&self.decode_token_bytes(id)).into_owned()
     }
@@ -544,6 +545,26 @@ impl Utf8StreamDecoder {
 
     pub fn push_token(&mut self, tok: &Tokenizer, id: u32) -> String {
         self.push_bytes(&tok.decode_token_bytes(id))
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    #[inline]
+    pub fn pending_bytes(&self) -> &[u8] {
+        &self.pending
+    }
+
+    /// If `pending` is solely a valid incomplete trailing UTF-8 scalar prefix (1..=3 bytes)
+    /// cut off by a hard `max_tokens` limit, clear it without emitting a spurious `U+FFFD`.
+    pub fn drop_incomplete_trailing_prefix(&mut self) {
+        if !self.pending.is_empty()
+            && crate::lang_guard::partial_utf8_scalar_range(&self.pending).is_some()
+        {
+            self.pending.clear();
+        }
     }
 
     pub fn flush(&mut self) -> String {
